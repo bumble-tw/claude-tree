@@ -320,3 +320,10 @@ body.resizing-v { cursor: row-resize; user-select: none; }
 .composer.newboard .row, .composer.newboard #statusLine, .composer.newboard #ctxReset { display: none; }
 .composer.newboard .target { margin-bottom: 0; }
 .composer.newboard #ctxChip { background: none; color: var(--muted); padding-left: 0; }
+
+/* 排隊中的訊息 */
+.status .queue { color: var(--cmd); }
+.status .qi { display: inline-flex; align-items: center; gap: 2px; margin-left: 6px; padding: 0 2px 0 7px; border: 1px dashed color-mix(in srgb, var(--cmd) 50%, transparent);
+  border-radius: 999px; font-size: 11.5px; }
+.status .qi button { border: none; background: none; padding: 0 4px; font-size: 10px; color: inherit; cursor: pointer; }
+.status { white-space: nowrap; overflow-x: auto; }

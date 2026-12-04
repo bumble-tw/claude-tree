@@ -129,6 +129,10 @@ function getState(file) {
 function withExternal(st, ids) {
   const live = liveElsewhere();
   for (const id of ids) if (live.has(id)) st[id] = { ...(st[id] || { running: false }), external: live.get(id) };
+  for (const id of ids) {
+    const q = queues.get(id);
+    if (q && q.length) st[id] = { ...(st[id] || { running: false }), queue: q.map(it => ({ id: it.id, text: it.text.slice(0, 300) })) };
+  }
   return st;
 }
 
@@ -239,6 +243,33 @@ function cleanImages(list) {
 }
 
 // 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
+// 排隊中的訊息：某條分支正在回覆時送出的內容，等回合結束後自動送出（和 Claude Code CLI 一樣）
+// sessionId -> [{ id, text, images, opts, file, at }]
+const queues = new Map();
+let queueSeq = 0;
+
+function enqueue(s, text, opts) {
+  const q = queues.get(s.id) || [];
+  const item = { id: String(++queueSeq), text, opts, file: s.file, at: Date.now() };
+  q.push(item);
+  queues.set(s.id, q);
+  return item;
+}
+
+// 回合結束：被使用者停止就保留佇列（由停止動作取回），否則把排隊的訊息合併成一則送出
+runner.onFinish((sessionId, result) => {
+  const q = queues.get(sessionId);
+  if (!q || !q.length || (result && result.stopped)) return;
+  queues.delete(sessionId);
+  const s = getState(q[0].file);
+  const last = q[q.length - 1];
+  const opts = { ...last.opts, images: q.flatMap(it => it.opts.images || []) };
+  setTimeout(() => {  // 等 claude 把檔案寫完、程序完全結束
+    try { runner.start({ sessionId, resume: true, cwd: s.launchCwd, text: q.map(it => it.text).join('\n\n'), ...opts }); }
+    catch (e) { console.error('送出排隊訊息失敗', e.message); }
+  }, 300);
+});
+
 const recentSends = new Map();  // 防止重複送出：`${群組}|${節點}|${內容}` -> 時間
 
 async function sendInGroup(key, body) {
@@ -257,9 +288,11 @@ async function sendInGroup(key, body) {
 
   const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
   const atLeaf = byRecent.filter(s => s.leaf === from);
-  // 這條分支正在回覆中：沒有明確要開分支（節點上的「⑂ 新分支」）就不要偷偷分岔
+  // 這條分支正在回覆中：先排隊，回合結束後自動送出（要另開分支請用節點上的「⑂ 新分支」）
   if (!body.branch && atLeaf.length && atLeaf.every(s => runner.isRunning(s.id))) {
-    throw Object.assign(new Error('這條分支正在回覆中，請等它完成或按「停止」；要另開分支請用節點上的「⑂ 新分支」'), { code: 409 });
+    recentSends.set(dupKey, Date.now());
+    const item = enqueue(atLeaf[0], text, opts);
+    return { sessionId: atLeaf[0].id, forked: false, queued: true, queueId: item.id };
   }
   // 在終端機開著的 session 不能同時從這裡寫入，否則兩邊會各自接在自己記得的位置，檔案裡憑空長出分支
   const live = liveElsewhere();
@@ -304,7 +337,19 @@ async function handleAction(req, res, action, key) {
   try { body = await readBody(req); } catch (e) { return json(res, e.code || 400, { error: String(e.message || e) }); }
   try {
     if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
-    if (action === 'stop') return json(res, 200, { ok: runner.stop(String(body.sessionId || '')) });
+    if (action === 'stop') {
+      // 停止時取回排隊中的訊息，讓介面放回輸入框
+      const id = String(body.sessionId || '');
+      const q = queues.get(id) || [];
+      queues.delete(id);
+      return json(res, 200, { ok: runner.stop(id), returned: q.map(it => it.text) });
+    }
+    if (action === 'unqueue') {
+      const id = String(body.sessionId || '');
+      const q = (queues.get(id) || []).filter(it => it.id !== String(body.queueId || ''));
+      if (q.length) queues.set(id, q); else queues.delete(id);
+      return json(res, 200, { ok: true });
+    }
     if (action === 'info') return json(res, 200, await runInfo(key, body));
     if (action === 'annotate') return json(res, 200, { ok: true, ann: annotations.set(String(body.id || ''), body) });
     if (action === 'new') {
@@ -340,11 +385,11 @@ const server = http.createServer(async (req, res) => {
       const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
       return ready ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop|info)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop|info|unqueue)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
-      if (m[2] === 'send' || m[2] === 'stop' || m[2] === 'info') return await handleAction(req, res, m[2], key);
+      if (['send', 'stop', 'info', 'unqueue'].includes(m[2])) return await handleAction(req, res, m[2], key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       const { a } = buildGroup(key);
       const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');

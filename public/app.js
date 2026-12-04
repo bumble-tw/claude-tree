@@ -212,8 +212,9 @@ function renderTree() {
       const st = tree.status[id];
       const run = st && st.running;
       const ext = st && st.external;
+      const qn = st && st.queue ? st.queue.length : 0;
       const extTitle = ext ? ` · 正在 ${ext.entrypoint === 'claude-vscode' ? 'VS Code' : '終端機'} 中開著（pid ${ext.pid}）` : '';
-      return (multi || run || ext) ? `<span class="tag ${run ? 'run' : ''} ${ext ? 'ext' : ''}" title="session ${esc(id)}${extTitle}">${run ? '⏳ ' : ext ? '🖥 ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ext ? ' 終端機' : ''}</span>` : '';
+      return (multi || run || ext) ? `<span class="tag ${run ? 'run' : ''} ${ext ? 'ext' : ''}" title="session ${esc(id)}${extTitle}">${run ? '⏳ ' : ext ? '🖥 ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ext ? ' 終端機' : ''}${qn ? ` · ⧗${qn}` : ''}</span>` : '';
     }).join('');
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
@@ -880,6 +881,21 @@ function ctxTurn() {
   return state.tree.turns.find(t => t.id === id) || null;
 }
 
+// 排隊中的訊息（狀態列上，可個別取消）
+function queueHtml(st) {
+  const items = Object.entries(st).flatMap(([sid, v]) => (v.queue || []).map(q => ({ sid, ...q })));
+  if (!items.length) return '';
+  return ` · <span class="queue">⧗ 排隊 ${items.length} 則：${items.map(q =>
+    `<span class="qi" title="${esc(q.text)}">${esc(oneLine(q.text, 24))}<button type="button" data-unq="${esc(q.sid)}|${esc(q.id)}" title="取消這則">✕</button></span>`).join('')}</span>`;
+}
+$('statusLine').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-unq]');
+  if (!b || !state.current) return;
+  const [sessionId, queueId] = b.dataset.unq.split('|');
+  await post(groupUrl('unqueue'), { sessionId, queueId }).catch(() => {});
+  toast('已取消這則排隊訊息');
+});
+
 function renderComposer() {
   const chip = $('ctxChip');
   if (state.newBoard) {
@@ -903,7 +919,7 @@ function renderComposer() {
   $('stopBtn').classList.toggle('hidden', running.length === 0);
   if (running.length) {
     const secs = Math.round((Date.now() - running[0][1].since) / 1000);
-    line.innerHTML = `<span class="spin">◐</span> Claude 執行中（${running.map(([id]) => sessionLabel(id)).join('、')}，${secs} 秒）`;
+    line.innerHTML = `<span class="spin">◐</span> Claude 執行中（${running.map(([id]) => sessionLabel(id)).join('、')}，${secs} 秒）` + queueHtml(st);
   } else if (state.watching && st[state.watching]) {
     const r = st[state.watching];
     if (r.error) { line.textContent = '✗ ' + oneLine(r.error, 200); line.classList.add('err'); }
@@ -1024,7 +1040,18 @@ $('input').addEventListener('keydown', (e) => {
 
 $('stopBtn').addEventListener('click', async () => {
   const st = state.tree ? state.tree.status : {};
-  for (const [id, v] of Object.entries(st)) if (v.running) await post(groupUrl('stop'), { sessionId: id }).catch(() => {});
+  const back = [];
+  for (const [id, v] of Object.entries(st)) {
+    if (!v.running && !(v.queue && v.queue.length)) continue;
+    const d = await post(groupUrl('stop'), { sessionId: id }).catch(() => null);
+    if (d && d.returned) back.push(...d.returned);
+  }
+  if (back.length) {
+    const cur = $('input').value.trim();
+    $('input').value = [...back, cur].filter(Boolean).join('\n\n');
+    $('input').dispatchEvent(new Event('input'));
+    toast(`已停止，${back.length} 則排隊中的訊息放回輸入框`);
+  }
 });
 
 // ---------- 查詢類指令（/usage、/context…）：結果顯示在浮動視窗，不在樹上新增節點 ----------
@@ -1098,6 +1125,7 @@ $('composer').addEventListener('submit', async (e) => {
       const d = await post(groupUrl('send'), { ...opts, from: state.ctx || undefined });
       clearComposer();
       state.watching = d.sessionId;
+      if (d.queued) toast('這條分支正在回覆中，訊息已排隊，這個回合結束後會自動送出', 4000);
       if (d.forked) toast(forkMsg(d, '已從這個節點分岔出新的 session，回覆會出現在新分支上'), 5000);
       state.ctx = null;
       state.followLive = true;

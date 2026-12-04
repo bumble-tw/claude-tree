@@ -55,7 +55,7 @@ Claude Tree 本身就是對話介面：送出訊息時在背景執行 `claude -p
 | 貼上長文字、圖片 | 和 Claude Code 一樣：超過 10 行或 800 字的文字會變成 `[Pasted text #1 +42 lines]`，貼上或拖進來的圖片變成 `[Image #2]`，輸入框上方列出附件（可按 ✕ 移除）。送出時文字換回原文，圖片以 `--input-format stream-json` 一起送給 claude。有圖片的提問在節點上顯示 🖼，詳細內容可看到圖片。 |
 | 查詢類指令 | `/usage`、`/context`、`/cost`、`/help` 等只看資訊的指令（選單上標「查詢」）不會寫進對話：用 `--resume --fork-session --no-session-persistence` 在不存檔的分身裡執行，結果顯示在輸入框上方的浮動視窗（Esc 或點外面關閉）。舊紀錄裡的這類指令也不會在樹上顯示成節點。 |
 | 節點標註 | 點節點後，右側面板最上方可以替節點取標題、加 tags（Enter 或逗號新增）、寫備註，打字後自動儲存。有標題的節點在樹上顯示標題（🏷），原提問移到滑鼠提示；tags 和 📝 顯示在卡片底部。上方的「Tag」選單可以突顯有某個 tag 的節點。資料存在 `~/.claude-tree/annotations.json`，以節點 uuid 為 key，所以分岔出來的 session 共用同一份標註。 |
-| 防止誤開分支 | 同一段內容 10 秒內重複送出會被擋下（連按 Enter）；某條分支正在回覆時，從輸入框再送會提示等待，要另開分支請用節點上的「⑂ 新分支」。若 session 正在 WezTerm、VS Code 等其他 Claude Code 程序中開著（讀取 `~/.claude/sessions/<pid>.json` 判斷），從 app 送出會自動分岔成新的 session，不會兩邊同時寫入同一個檔案；這類 session 在節點上標「🖥 終端機」。 |
+| 防止誤開分支 | 同一段內容 10 秒內重複送出會被擋下（連按 Enter）；某條分支正在回覆時，從輸入框送出的訊息會排隊（像 Claude Code CLI），回合結束後合併成一則自動送出；狀態列列出排隊中的訊息可個別取消，按「停止」則把它們放回輸入框。要另開分支請用節點上的「⑂ 新分支」。若 session 正在 WezTerm、VS Code 等其他 Claude Code 程序中開著（讀取 `~/.claude/sessions/<pid>.json` 判斷），從 app 送出會自動分岔成新的 session，不會兩邊同時寫入同一個檔案；這類 session 在節點上標「🖥 終端機」。 |
 
 ### 「/」指令
 
