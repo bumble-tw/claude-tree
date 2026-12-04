@@ -113,6 +113,8 @@ function openGroup(g) {
   state.lastCurrentId = null;
   state.ctx = null;
   state.watching = null;
+  if (state.draftEl) state.draftEl.remove();
+  state.draft = null; state.draftEl = null;
   setNewMode(false);
   closeDetail();
   history.replaceState(null, '', '#' + g.key);
@@ -171,13 +173,19 @@ function renderTree() {
   $('empty').style.display = tree && tree.turns.length > 1 ? 'none' : 'flex';
   if (!tree) return;
   const onlyActive = $('onlyActive').checked;
-  const turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
-  const { nodes, byId } = layout(turns);
+  let turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
+  // 草稿卡當成一個虛擬子節點參與排版（排在最後 → 長在新的一欄，像一條新分支）
+  const draft = state.draft && turns.some(t => t.id === state.draft.from) ? state.draft : null;
+  if (draft) turns = turns.concat([{ id: '__draft', parent: draft.from, kind: 'draft', ts: '9999', active: false, current: false,
+    leaves: [], toolNames: [], text: '', reply: '' }]);
+  const { nodes: allNodes, byId } = layout(turns);
+  const nodes = allNodes.filter(n => n.kind !== 'draft');
+  const draftNode = allNodes.find(n => n.kind === 'draft');
   const multi = tree.sessions.length > 1;
 
-  const cols = [...new Set(nodes.map(n => n.col))].sort((a, b) => a - b);
+  const cols = [...new Set(allNodes.map(n => n.col))].sort((a, b) => a - b);
   const colIdx = new Map(cols.map((c, i) => [c, i]));
-  for (const n of nodes) { n.x = colIdx.get(n.col) * COL_GAP; n.y = n.row * ROW_GAP; }
+  for (const n of allNodes) { n.x = colIdx.get(n.col) * COL_GAP; n.y = n.row * ROW_GAP; }
 
   $('nodes').innerHTML = nodes.map(n => {
     const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '',
@@ -197,8 +205,8 @@ function renderTree() {
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
     const acts = n.kind === 'root' ? '' : `<div class="acts">
-        <button class="act-continue" data-act="continue" title="從這個回合之後接續（不是最新回合時會自動分岔出新 session）">＋ 接續</button>
-        ${n.kind === 'prompt' ? '<button data-act="edit" title="回到這個提問之前，把原文字放進輸入框修改後重問">✎ 重問</button>' : ''}
+        <button class="act-branch" data-act="branch" title="在這個節點下開一條新分支，直接在樹上輸入問題">⑂ 新分支</button>
+        ${n.kind === 'prompt' ? '<button data-act="edit" title="在這個提問旁開一條新分支，帶入原文字讓你修改後重問">✎ 重問</button>' : ''}
       </div>`;
     return `<div class="${cls}" data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px">
       ${badge}<div class="q">${icon}${esc(n.text)}</div>
@@ -209,17 +217,27 @@ function renderTree() {
   const els = new Map([...$('nodes').children].map(el => [el.dataset.id, el]));
   let maxX = 0, maxY = 0;
   const paths = [];
-  for (const n of nodes) {
-    n.h = els.get(n.id).offsetHeight;
+  // 草稿卡在獨立圖層，重畫時不會被清掉（保留輸入中的文字與游標）
+  const dEl = state.draftEl;
+  if (dEl && draftNode) {
+    dEl.style.left = draftNode.x + 'px';
+    dEl.style.top = draftNode.y + 'px';
+    if (!dEl.isConnected) $('draftLayer').appendChild(dEl);
+    els.set('__draft', dEl);
+  } else if (dEl && !draftNode && dEl.isConnected) dEl.remove();
+  for (const n of allNodes) {
+    const el = els.get(n.id);
+    n.h = el ? el.offsetHeight : 60;
     maxX = Math.max(maxX, n.x + NODE_W); maxY = Math.max(maxY, n.y + n.h);
   }
-  for (const n of nodes) {
+  for (const n of allNodes) {
     const p = n.parent && byId.get(n.parent);
     if (!p || p.x === undefined) continue;
     const x1 = p.x + NODE_W / 2, y1 = p.y + p.h, x2 = n.x + NODE_W / 2, y2 = n.y;
     const my = (y1 + y2) / 2;
     const d = x1 === x2 ? `M${x1},${y1} L${x2},${y2}` : `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
-    paths.push(`<path class="${n.active && p.active ? 'active' : ''}" d="${d}"/>`);
+    const cls = n.kind === 'draft' ? 'draft' : (n.active && p.active ? 'active' : '');
+    paths.push(`<path class="${cls}" d="${d}"/>`);
   }
   const svg = $('edges');
   svg.setAttribute('width', maxX + 40); svg.setAttribute('height', maxY + 40);
@@ -247,31 +265,95 @@ $('nodes').addEventListener('click', (e) => {
   if (!el || dragMoved) return;
   const id = el.dataset.id;
   const act = e.target.closest('[data-act]');
+  if (act && act.dataset.act === 'branch') { openDraft(id, ''); return; }
   if (act && act.dataset.act === 'edit') { reAsk(id); return; }
-  if (id !== 'root') continueFrom(id, !act);
+  if (id !== 'root') continueFrom(id);
   else { state.ctx = null; renderComposer(); }
   selectTurn(id);
 });
 
-function continueFrom(id, quiet) {
+function continueFrom(id) {
   state.ctx = id;
   setNewMode(false);
   renderTree(); renderComposer();
-  if (!quiet) $('input').focus();
 }
 
 async function reAsk(id) {
   const t = state.tree && state.tree.turns.find(x => x.id === id);
   if (!t) return;
-  if (t.parent === 'root') { toast('這是第一個提問，重問等於開新對話'); state.ctx = null; setNewMode(true); }
-  else { state.ctx = t.parent; setNewMode(false); }
-  renderTree(); renderComposer();
-  selectTurn(id);
+  let text = t.text;
+  try { text = (await (await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`)).json()).text || t.text; } catch { /* 用摘要 */ }
+  if (t.parent === 'root') {
+    // 第一個提問沒有上一個回合可接，重問等於開新對話
+    toast('這是第一個提問，重問等於開新對話');
+    state.ctx = null; setNewMode(true);
+    $('input').value = text; $('input').focus();
+    return;
+  }
+  openDraft(t.parent, text, id);
+}
+
+// ---------- 節點上的草稿卡（在這裡開新分支提問） ----------
+function openDraft(from, text, sourceId) {
+  closeDraft();
+  const t = state.tree.turns.find(x => x.id === from);
+  state.draft = { from };
+  const el = document.createElement('div');
+  el.className = 'draftcard';
+  el.innerHTML = `
+    <div class="dh">${sourceId ? '✎ 重問' : '⑂ 新分支'}：接在「${esc(oneLine(t.kind === 'root' ? '開頭' : t.text, 22))}」之後</div>
+    <textarea rows="3" placeholder="輸入問題，Enter 送出、Shift+Enter 換行、Esc 取消"></textarea>
+    <div class="db"><span class="hint muted"></span><button type="button" data-d="cancel">取消</button><button type="button" data-d="send" class="primary">送出</button></div>`;
+  const ta = el.querySelector('textarea');
+  ta.value = text || '';
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendDraft(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeDraft(); }
+  });
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (b && b.dataset.d === 'cancel') closeDraft();
+    if (b && b.dataset.d === 'send') sendDraft();
+  });
+  state.draftEl = el;
+  if ($('onlyActive').checked && !t.active) $('onlyActive').checked = false;
+  renderTree();
+  ensureVisible(el);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+function closeDraft() {
+  if (state.draftEl) state.draftEl.remove();
+  state.draft = null;
+  state.draftEl = null;
+  if (state.tree) renderTree();
+}
+
+async function sendDraft() {
+  const el = state.draftEl;
+  if (!el || !state.draft) return;
+  const ta = el.querySelector('textarea');
+  const text = ta.value.trim();
+  if (!text) { ta.focus(); return; }
+  const btn = el.querySelector('[data-d="send"]');
+  btn.disabled = true;
+  el.querySelector('.hint').textContent = '送出中…';
   try {
-    const d = await (await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`)).json();
-    $('input').value = d.text || t.text;
-  } catch { $('input').value = t.text; }
-  $('input').focus();
+    const d = await post(groupUrl('send'), {
+      text, from: state.draft.from, model: $('modelSel').value || undefined, permissionMode: $('permSel').value,
+    });
+    state.watching = d.sessionId;
+    state.ctx = null;
+    $('followNode').checked = true;
+    closeDraft();
+    renderComposer();
+    if (d.forked) toast('已開新分支（新的 session），回覆會出現在這條分支上', 4000);
+  } catch (err) {
+    btn.disabled = false;
+    el.querySelector('.hint').textContent = '';
+    toast('送出失敗：' + err.message, 6000);
+  }
 }
 $('onlyActive').addEventListener('change', renderTree);
 $('fitBtn').addEventListener('click', () => {
@@ -288,7 +370,7 @@ function applyView() {
 }
 let drag = null, dragMoved = false;
 $('canvas').addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || e.target.closest('.draftcard')) return;
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
 });
@@ -307,6 +389,7 @@ window.addEventListener('pointerup', () => {
   setTimeout(() => { dragMoved = false; }, 0);
 });
 $('canvas').addEventListener('wheel', (e) => {
+  if (e.target.closest('.draftcard textarea')) return;  // 讓草稿卡裡的文字可以捲動
   e.preventDefault();
   if (e.ctrlKey) {
     const r = $('canvas').getBoundingClientRect();
@@ -393,7 +476,9 @@ function closeDetail() {
   document.querySelectorAll('.node.sel').forEach(el => el.classList.remove('sel'));
 }
 $('closeDetail').addEventListener('click', closeDetail);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== $('input')) closeDetail(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.activeElement !== $('input') && !e.target.closest('.draftcard')) closeDetail();
+});
 
 // ---------- 右側面板拖拉寬度 ----------
 const DETAIL_W = 460;
