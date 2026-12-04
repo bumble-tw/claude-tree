@@ -220,7 +220,7 @@ function renderTree() {
         ? `<div class="q" title="${esc(n.text.slice(0, 300))}">${icon}<span class="nt">${esc(n.ann.title)}</span></div>`
         : `<div class="q">${icon}${esc(n.text)}</div>`}
       ${n.reply ? `<div class="a">${esc(n.reply.replace(/```\w*|[#*`]/g, '').replace(/\s+/g, ' '))}</div>` : ''}
-      ${foot}${tags ? `<div class="tags">${tags}</div>` : ''}${acts}</div>`;
+      ${foot && tags ? foot.replace(/<\/div>\s*$/,`<span class="tags">${tags}</span></div>`) : foot + (tags ? `<div class="tags">${tags}</div>` : '')}${acts}</div>`;
   }).join('');
 
   const els = new Map([...$('nodes').children].map(el => [el.dataset.id, el]));
@@ -733,6 +733,39 @@ function makeResizable({ panel, handle, key, def, min, dir }) {
 }
 makeResizable({ panel: 'detail', handle: 'detailResizer', key: 'ct.detailW', def: 460, min: 280, dir: -1 });
 makeResizable({ panel: 'side', handle: 'sideResizer', key: 'ct.sideW', def: 290, min: 180, dir: 1 });
+
+// 輸入框高度：拖拉輸入區上緣，往上拉變高
+(() => {
+  const DEF = 52, ta = $('input'), h = $('inputResizer');
+  const set = (px) => {
+    const max = Math.max(DEF, Math.round(window.innerHeight * 0.6));
+    px = Math.min(max, Math.max(44, Math.round(px)));
+    ta.style.height = px + 'px';
+    return px;
+  };
+  const saved = Number(store.get('ct.inputH', 0));
+  if (saved) set(saved);
+  let start = null;
+  h.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    start = { y: e.clientY, h: ta.offsetHeight };
+    h.setPointerCapture(e.pointerId);
+    h.classList.add('dragging');
+    document.body.classList.add('resizing-v');
+  });
+  h.addEventListener('pointermove', (e) => { if (start) set(start.h - (e.clientY - start.y)); });
+  const end = () => {
+    if (!start) return;
+    start = null;
+    h.classList.remove('dragging');
+    document.body.classList.remove('resizing-v');
+    store.set('ct.inputH', String(ta.offsetHeight));
+  };
+  h.addEventListener('pointerup', end);
+  h.addEventListener('pointercancel', end);
+  h.addEventListener('dblclick', () => { ta.style.height = ''; store.set('ct.inputH', ''); });
+  window.addEventListener('resize', () => { if (ta.style.height) set(ta.offsetHeight); });
+})();
 
 // ---------- 輸入框 ----------
 $('modelSel').value = store.get('ct.model', '');
