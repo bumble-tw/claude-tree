@@ -263,3 +263,27 @@ body.resizing { cursor: col-resize; user-select: none; }
 .im-more th { color: var(--muted); font-weight: 500; }
 .im-line { color: var(--muted); font-size: 12.5px; }
 .im-sec:has(h4) { border-top: 1px solid var(--line); padding-top: 12px; }
+
+/* 節點標註 */
+.annot { padding: 10px 14px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--panel); }
+.annot.hidden { display: none; }
+.annot input, .annot textarea { font: inherit; color: var(--text); background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 6px; }
+.annot input:hover, .annot textarea:hover { background: var(--panel2); }
+.annot input:focus, .annot textarea:focus { outline: none; background: var(--bg); border-color: var(--line); }
+.ann-title { font-size: 15px; font-weight: 600; }
+.ann-title::placeholder, .ann-note::placeholder, #annTagInput::placeholder { color: var(--muted); font-weight: 400; }
+.ann-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; cursor: text; }
+.ann-tags input { flex: 1; min-width: 80px; font-size: 12.5px; padding: 1px 6px; }
+.chip-tag { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--cmd); background: color-mix(in srgb, var(--cmd) 12%, transparent);
+  border-radius: 999px; padding: 1px 4px 1px 9px; }
+.chip-tag button { border: none; background: none; padding: 0 4px; font-size: 10px; color: inherit; opacity: .6; }
+.chip-tag button:hover { opacity: 1; }
+.ann-note { resize: none; font-size: 13px; line-height: 1.5; min-height: 28px; }
+.ann-state { font-size: 11px; min-height: 14px; padding-left: 6px; }
+.node .nt { color: var(--text); }
+.node.named .q::before { content: '🏷 '; font-size: 12px; }
+.node .ntags { display: inline-flex; gap: 4px; overflow: hidden; }
+.node .ntags i { font-style: normal; color: var(--cmd); white-space: nowrap; }
+.node.tagoff { opacity: .28; }
+.node.tagon { box-shadow: 0 0 0 2px var(--cmd); }
+#tagFilter { font: inherit; font-size: 12.5px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; max-width: 160px; }

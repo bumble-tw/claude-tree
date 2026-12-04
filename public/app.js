@@ -185,12 +185,18 @@ function renderTree() {
   for (const n of allNodes) { n.x = colIdx.get(n.col) * COL_GAP; n.y = n.row * ROW_GAP; }
 
   $('nodes').innerHTML = nodes.map(n => {
-    const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '',
+    const tagOff = state.tagFilter && !(n.ann && n.ann.tags.some(t => t.toLowerCase() === state.tagFilter.toLowerCase()));
+    const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '', n.ann && n.ann.title ? 'named' : '',
+      tagOff ? 'tagoff' : '', state.tagFilter && !tagOff ? 'tagon' : '',
       n.leaves.some(id => tree.status[id] && tree.status[id].running) ? 'running' : '',
       state.selected === n.id ? 'sel' : '', state.ctx === n.id ? 'ctx' : ''].join(' ');
     const tools = n.toolNames.map(([k, v]) => `${esc(k)}×${v}`).join(' ');
-    const foot = n.kind === 'root' || n.kind === 'compact' ? '' : `<div class="f">
+    const ann = n.ann || null;
+    const annTags = ann && ann.tags.length ? `<span class="ntags">${ann.tags.map(t => `<i>#${esc(t)}</i>`).join('')}</span>` : '';
+    const foot = n.kind === 'root' || n.kind === 'compact' ? (annTags ? `<div class="f">${annTags}</div>` : '') : `<div class="f">
         <span>${fmtTime(n.ts)}</span>
+        ${ann && ann.note ? `<span title="${esc(ann.note.slice(0, 400))}">📝</span>` : ''}
+        ${annTags}
         ${n.images ? `<span title="附加的圖片">🖼 ${n.images}</span>` : ''}
         ${n.tools ? `<span title="${tools}">🔧 ${n.tools}</span>` : ''}
         ${n.errors ? `<span class="err">✗ ${n.errors}</span>` : ''}
@@ -208,7 +214,9 @@ function renderTree() {
         ${n.kind === 'prompt' ? '<button data-act="edit" title="在這個提問旁開一條新分支，帶入原文字讓你修改後重問">✎ 重問</button>' : ''}
       </div>`;
     return `<div class="${cls}" data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px">
-      ${badge}<div class="q">${icon}${esc(n.text)}</div>
+      ${badge}${n.ann && n.ann.title
+        ? `<div class="q" title="${esc(n.text.slice(0, 300))}">${icon}<span class="nt">${esc(n.ann.title)}</span></div>`
+        : `<div class="q">${icon}${esc(n.text)}</div>`}
       ${n.reply ? `<div class="a">${esc(n.reply.replace(/```\w*|[#*`]/g, '').replace(/\s+/g, ' '))}</div>` : ''}
       ${foot}${tags ? `<div class="tags">${tags}</div>` : ''}${acts}</div>`;
   }).join('');
@@ -548,6 +556,7 @@ async function loadDetail(id, scrollTop) {
   if (sig === detailSig && !scrollTop) return;
   detailSig = sig;
   $('detailKind').textContent = { prompt: '提問', command: '指令', compact: '壓縮', root: '開頭' }[d.kind] || d.kind;
+  fillAnnot(id);
   $('detailTime').textContent = fmtTime(d.ts);
   const parts = [];
   const imgs = (d.images || []).filter(src => /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(src))
@@ -577,7 +586,104 @@ function refreshDetailIfLive() {
   if (t && t.leaves.some(id => state.tree.status[id] && state.tree.status[id].running)) loadDetail(state.selected, false);
 }
 
+// ---------- 節點標註（標題、備註、tags） ----------
+const annState = { id: null, tags: [], timer: null, dirty: false };
+function turnAnn(id) {
+  const t = state.tree && state.tree.turns.find(x => x.id === id);
+  return (t && t.ann) || { title: '', note: '', tags: [] };
+}
+// 切換節點時填入；正在編輯同一個節點時不覆蓋（避免即時更新蓋掉輸入中的文字）
+function fillAnnot(id) {
+  const root = id === 'root';
+  $('annot').classList.toggle('hidden', root);
+  if (root) { annState.id = null; return; }
+  if (annState.id === id && (annState.dirty || $('annot').contains(document.activeElement))) return;
+  if (annState.id && annState.id !== id && annState.dirty) saveAnnot();
+  const a = turnAnn(id);
+  annState.id = id;
+  annState.tags = [...a.tags];
+  annState.dirty = false;
+  $('annTitle').value = a.title;
+  $('annNote').value = a.note;
+  autoGrow($('annNote'));
+  renderAnnTags();
+  $('annState').textContent = a.updatedAt ? `已儲存 · ${fmtTime(a.updatedAt)}` : '';
+}
+function renderAnnTags() {
+  const box = $('annTags');
+  box.querySelectorAll('.chip-tag').forEach(el => el.remove());
+  const input = $('annTagInput');
+  for (const t of annState.tags) {
+    const el = document.createElement('span');
+    el.className = 'chip-tag';
+    el.innerHTML = `#${esc(t)}<button type="button" title="移除">✕</button>`;
+    el.querySelector('button').addEventListener('click', () => {
+      annState.tags = annState.tags.filter(x => x !== t);
+      renderAnnTags(); queueSave(0);
+    });
+    box.insertBefore(el, input);
+  }
+}
+function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(220, ta.scrollHeight + 2) + 'px'; }
+function queueSave(ms = 600) {
+  annState.dirty = true;
+  $('annState').textContent = '編輯中…';
+  clearTimeout(annState.timer);
+  annState.timer = setTimeout(saveAnnot, ms);
+}
+async function saveAnnot() {
+  clearTimeout(annState.timer);
+  const id = annState.id;
+  if (!id || !annState.dirty) return;
+  annState.dirty = false;
+  const body = { id, title: $('annTitle').value, note: $('annNote').value, tags: annState.tags };
+  try {
+    const d = await post('/api/annotate', body);
+    const t = state.tree && state.tree.turns.find(x => x.id === id);
+    if (t) { t.ann = d.ann; renderTree(); }
+    if (annState.id === id) $('annState').textContent = d.ann ? `已儲存 · ${fmtTime(d.ann.updatedAt)}` : '已清除';
+    loadTags();
+  } catch (err) {
+    annState.dirty = true;
+    $('annState').textContent = '儲存失敗：' + err.message;
+  }
+}
+function addTagFromInput() {
+  const v = $('annTagInput').value.trim().replace(/^#/, '');
+  $('annTagInput').value = '';
+  if (!v || annState.tags.some(t => t.toLowerCase() === v.toLowerCase())) return;
+  annState.tags.push(v);
+  renderAnnTags(); queueSave(0);
+}
+$('annTitle').addEventListener('input', () => queueSave());
+$('annNote').addEventListener('input', () => { autoGrow($('annNote')); queueSave(); });
+$('annTitle').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $('annTitle').blur(); } });
+$('annTagInput').addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter' || e.key === ',' || e.key === '，') { e.preventDefault(); addTagFromInput(); }
+  else if (e.key === 'Backspace' && !$('annTagInput').value && annState.tags.length) { annState.tags.pop(); renderAnnTags(); queueSave(0); }
+});
+$('annTagInput').addEventListener('change', () => { if ($('annTagInput').value.trim()) addTagFromInput(); });
+['annTitle', 'annNote'].forEach(k => $(k).addEventListener('blur', () => { if (annState.dirty) saveAnnot(); }));
+$('annTags').addEventListener('click', (e) => { if (e.target === $('annTags')) $('annTagInput').focus(); });
+window.addEventListener('beforeunload', () => { if (annState.dirty) saveAnnot(); });
+
+// tag 清單：自動完成＋上方的篩選
+async function loadTags() {
+  let tags = [];
+  try { tags = await (await fetch('/api/tags')).json(); } catch { return; }
+  $('tagList').innerHTML = tags.map(t => `<option value="${esc(t.name)}">`).join('');
+  const sel = $('tagFilter'), cur = sel.value;
+  sel.innerHTML = '<option value="">Tag：全部</option>' + tags.map(t => `<option value="${esc(t.name)}">#${esc(t.name)}（${t.n}）</option>`).join('');
+  sel.value = tags.some(t => t.name === cur) ? cur : '';
+  if (sel.value !== cur) { state.tagFilter = sel.value; renderTree(); }
+}
+$('tagFilter').addEventListener('change', () => { state.tagFilter = $('tagFilter').value; renderTree(); });
+loadTags();
+
 function closeDetail() {
+  if (annState.dirty) saveAnnot();
+  annState.id = null;
   $('detail').classList.add('hidden');
   state.selected = null;
   detailSig = '';
@@ -585,6 +691,7 @@ function closeDetail() {
 }
 $('closeDetail').addEventListener('click', closeDetail);
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && e.target.closest && e.target.closest('#annot')) { e.target.blur(); return; }
   if (e.key === 'Escape' && document.activeElement !== $('input') && !e.target.closest('.draftcard')) closeDetail();
 });
 

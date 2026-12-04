@@ -10,6 +10,7 @@ const { SessionState, assemble, turnDetail } = require('./lib/parse');
 const { forkSession } = require('./lib/fork');
 const runner = require('./lib/runner');
 const commands = require('./lib/commands');
+const annotations = require('./lib/annotations');
 
 const PORT = Number(process.env.PORT) || 4317;
 const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
@@ -114,7 +115,7 @@ function buildGroup(key) {
       sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
       latestSession: a.latest ? a.latest.id : null,
       status: runner.status(ids),
-      turns: a.out,
+      turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     },
   };
 }
@@ -158,7 +159,7 @@ function streamGroup(req, res, key) {
   const tick = () => {
     try {
       const { payload } = buildGroup(key);
-      const sig = JSON.stringify([payload.sessions, payload.status, payload.turns.length,
+      const sig = JSON.stringify([annotations.rev(), payload.sessions, payload.status, payload.turns.length,
         payload.turns.map(t => t.lastTs).join()]);
       if (sig !== last) { last = sig; res.write(`event: tree\ndata: ${JSON.stringify(payload)}\n\n`); }
       else res.write(': ping\n\n');
@@ -257,6 +258,7 @@ async function handleAction(req, res, action, key) {
     if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
     if (action === 'stop') return json(res, 200, { ok: runner.stop(String(body.sessionId || '')) });
     if (action === 'info') return json(res, 200, await runInfo(key, body));
+    if (action === 'annotate') return json(res, 200, { ok: true, ann: annotations.set(String(body.id || ''), body) });
     if (action === 'new') {
       const cwd = String(body.cwd || '').trim();
       const text = String(body.text || '').trim();
@@ -281,6 +283,8 @@ const server = http.createServer(async (req, res) => {
     if (VENDOR[p]) return serveFile(res, VENDOR[p], 'text/javascript');
     if (p === '/api/new') return await handleAction(req, res, 'new');
     if (p === '/api/info') return await handleAction(req, res, 'info');
+    if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
+    if (p === '/api/tags') return json(res, 200, annotations.allTags());
     if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
       const id = url.searchParams.get('session');
       const s = listSessions().find(x => x.id === id);

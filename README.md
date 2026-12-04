@@ -54,6 +54,7 @@ Claude Tree 本身就是對話介面：送出訊息時在背景執行 `claude -p
 | 模型、effort、權限 | 模型與 effort（low～max，對應 `--model`、`--effort`）留空＝沿用 Claude Code 設定。介面上無法逐一核准工具，所以要先選權限模式（預設 `auto`）。被擋下的工具會顯示在狀態列。三者都記在瀏覽器裡。 |
 | 貼上長文字、圖片 | 和 Claude Code 一樣：超過 10 行或 800 字的文字會變成 `[Pasted text #1 +42 lines]`，貼上或拖進來的圖片變成 `[Image #2]`，輸入框上方列出附件（可按 ✕ 移除）。送出時文字換回原文，圖片以 `--input-format stream-json` 一起送給 claude。有圖片的提問在節點上顯示 🖼，詳細內容可看到圖片。 |
 | 查詢類指令 | `/usage`、`/context`、`/cost`、`/help` 等只看資訊的指令（選單上標「查詢」）不會寫進對話：用 `--resume --fork-session --no-session-persistence` 在不存檔的分身裡執行，結果顯示在輸入框上方的浮動視窗（Esc 或點外面關閉）。舊紀錄裡的這類指令也不會在樹上顯示成節點。 |
+| 節點標註 | 點節點後，右側面板最上方可以替節點取標題、加 tags（Enter 或逗號新增）、寫備註，打字後自動儲存。有標題的節點在樹上顯示標題（🏷），原提問移到滑鼠提示；tags 和 📝 顯示在卡片底部。上方的「Tag」選單可以突顯有某個 tag 的節點。資料存在 `~/.claude-tree/annotations.json`，以節點 uuid 為 key，所以分岔出來的 session 共用同一份標註。 |
 
 ### 「/」指令
 

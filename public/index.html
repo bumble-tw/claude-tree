@@ -14,6 +14,7 @@
     <div id="sessSub" class="muted"></div>
   </div>
   <button id="newBtn" title="在指定資料夾開一個全新的對話">＋ 新對話</button>
+  <select id="tagFilter" title="只突顯有這個 tag 的節點"><option value="">Tag：全部</option></select>
   <label class="chk" title="隱藏不在目前分支上的節點">
     <input type="checkbox" id="onlyActive"> 只看目前分支
   </label>
@@ -90,6 +91,15 @@
       <span id="detailKind" class="pill"></span>
       <span id="detailTime" class="muted"></span>
       <button id="closeDetail" class="icon" title="關閉">✕</button>
+    </div>
+    <div id="annot" class="annot">
+      <input id="annTitle" class="ann-title" placeholder="為這個節點命名…" maxlength="200" spellcheck="false">
+      <div id="annTags" class="ann-tags">
+        <input id="annTagInput" placeholder="＋ tag" list="tagList" maxlength="40" spellcheck="false">
+      </div>
+      <datalist id="tagList"></datalist>
+      <textarea id="annNote" class="ann-note" rows="1" placeholder="備註…" maxlength="20000"></textarea>
+      <div id="annState" class="ann-state muted"></div>
     </div>
     <div id="detailBody" class="detail-body"></div>
   </aside>
