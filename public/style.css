@@ -327,3 +327,12 @@ body.resizing-v { cursor: row-resize; user-select: none; }
   border-radius: 999px; font-size: 11.5px; }
 .status .qi button { border: none; background: none; padding: 0 4px; font-size: 10px; color: inherit; cursor: pointer; }
 .status { white-space: nowrap; overflow-x: auto; }
+
+/* 排隊中的訊息：畫在執行中節點的下方 */
+.node.queued { border: 1.5px dashed var(--cmd); background: color-mix(in srgb, var(--cmd) 5%, var(--panel)); cursor: default; opacity: .92; }
+.node.queued:hover { border-color: var(--cmd); }
+.node.queued .qh { display: flex; align-items: center; font-size: 11.5px; color: var(--cmd); font-weight: 600; margin-bottom: 2px; }
+.node.queued .qh button { margin-left: auto; border: none; background: none; padding: 0 4px; font-size: 11px; color: var(--muted); cursor: pointer; }
+.node.queued .qh button:hover { color: var(--err); }
+.node.queued .q { font-weight: 500; }
+.edges path.queued { stroke: var(--cmd); stroke-dasharray: 4 4; stroke-width: 1.5; fill: none; }

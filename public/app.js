@@ -181,6 +181,18 @@ function renderTree() {
   const draft = state.draft && turns.some(t => t.id === state.draft.from) ? state.draft : null;
   if (draft) turns = turns.concat([{ id: '__draft', parent: draft.from, kind: 'draft', ts: '9999', active: false, current: false,
     leaves: [], toolNames: [], text: '', reply: '' }]);
+  const shown = new Set(turns.map(t => t.id));
+  for (const s of tree.sessions) {
+    const q = (tree.status[s.id] && tree.status[s.id].queue) || [];
+    let parent = s.leaf;
+    if (!shown.has(parent)) continue;
+    q.forEach((item, i) => {
+      const id = `__q:${s.id}|${item.id}`;
+      turns = turns.concat([{ id, parent, kind: 'queued', ts: '9998', active: true, current: false, leaves: [], toolNames: [],
+        text: item.text, reply: '', qsid: s.id, qid: item.id, qn: q.length, qi: i }]);
+      parent = id;
+    });
+  }
   const { nodes: allNodes, byId } = layout(turns);
   const nodes = allNodes.filter(n => n.kind !== 'draft');
   const draftNode = allNodes.find(n => n.kind === 'draft');
@@ -191,6 +203,13 @@ function renderTree() {
   for (const n of allNodes) { n.x = colIdx.get(n.col) * COL_GAP; n.y = n.row * ROW_GAP; }
 
   $('nodes').innerHTML = nodes.map(n => {
+    if (n.kind === 'queued') {
+      return `<div class="node queued" data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px">
+        <div class="qh">⧗ 排隊中${n.qn > 1 ? `（${n.qi + 1}/${n.qn}）` : ''}<button type="button" data-act="unqueue" title="取消這則排隊訊息">✕</button></div>
+        <div class="q">${esc(n.text)}</div>
+        <div class="f"><span>${n.qn > 1 ? '回合結束後與其他排隊訊息合併送出' : '目前回合結束後自動送出'}</span></div>
+      </div>`;
+    }
     const tagOff = state.tagFilter && !(n.ann && n.ann.tags.some(t => t.toLowerCase() === state.tagFilter.toLowerCase()));
     const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '', n.ann && n.ann.title ? 'named' : '',
       tagOff ? 'tagoff' : '', state.tagFilter && !tagOff ? 'tagon' : '',
@@ -212,9 +231,8 @@ function renderTree() {
       const st = tree.status[id];
       const run = st && st.running;
       const ext = st && st.external;
-      const qn = st && st.queue ? st.queue.length : 0;
       const extTitle = ext ? ` · 正在 ${ext.entrypoint === 'claude-vscode' ? 'VS Code' : '終端機'} 中開著（pid ${ext.pid}）` : '';
-      return (multi || run || ext) ? `<span class="tag ${run ? 'run' : ''} ${ext ? 'ext' : ''}" title="session ${esc(id)}${extTitle}">${run ? '⏳ ' : ext ? '🖥 ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ext ? ' 終端機' : ''}${qn ? ` · ⧗${qn}` : ''}</span>` : '';
+      return (multi || run || ext) ? `<span class="tag ${run ? 'run' : ''} ${ext ? 'ext' : ''}" title="session ${esc(id)}${extTitle}">${run ? '⏳ ' : ext ? '🖥 ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ext ? ' 終端機' : ''}</span>` : '';
     }).join('');
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
@@ -252,7 +270,7 @@ function renderTree() {
     const x1 = p.x + NODE_W / 2, y1 = p.y + p.h, x2 = n.x + NODE_W / 2, y2 = n.y;
     const my = (y1 + y2) / 2;
     const d = x1 === x2 ? `M${x1},${y1} L${x2},${y2}` : `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
-    const cls = n.kind === 'draft' ? 'draft' : (n.active && p.active ? 'active' : '');
+    const cls = n.kind === 'draft' ? 'draft' : n.kind === 'queued' ? 'queued' : (n.active && p.active ? 'active' : '');
     paths.push(`<path class="${cls}" d="${d}"/>`);
   }
   const svg = $('edges');
@@ -281,6 +299,13 @@ $('nodes').addEventListener('click', (e) => {
   if (!el || dragMoved) return;
   const id = el.dataset.id;
   const act = e.target.closest('[data-act]');
+  if (el.classList.contains('queued')) {
+    if (act && act.dataset.act === 'unqueue') {
+      const [sessionId, queueId] = id.slice(4).split('|');
+      post(groupUrl('unqueue'), { sessionId, queueId }).then(() => toast('已取消這則排隊訊息')).catch(err => toast('取消失敗：' + err.message));
+    }
+    return;
+  }
   if (act && act.dataset.act === 'branch') { openDraft(id, ''); return; }
   if (act && act.dataset.act === 'edit') { reAsk(id); return; }
   if (id !== 'root') continueFrom(id);
@@ -885,8 +910,7 @@ function ctxTurn() {
 function queueHtml(st) {
   const items = Object.entries(st).flatMap(([sid, v]) => (v.queue || []).map(q => ({ sid, ...q })));
   if (!items.length) return '';
-  return ` · <span class="queue">⧗ 排隊 ${items.length} 則：${items.map(q =>
-    `<span class="qi" title="${esc(q.text)}">${esc(oneLine(q.text, 24))}<button type="button" data-unq="${esc(q.sid)}|${esc(q.id)}" title="取消這則">✕</button></span>`).join('')}</span>`;
+  return ` · <span class="queue">⧗ 排隊 ${items.length} 則（畫板上可取消）</span>`;
 }
 $('statusLine').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-unq]');
