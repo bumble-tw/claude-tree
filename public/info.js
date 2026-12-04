@@ -61,7 +61,7 @@ function enhanceMarkdown(root) {
   for (const p of root.querySelectorAll('p')) {
     const m = p.textContent.match(/Tokens:\s*([\d.]+[km]?)\s*\/\s*([\d.]+[km]?)\s*\((\d+(?:\.\d+)?)%\)/i);
     if (!m) continue;
-    const model = (p.textContent.match(/Model:\s*(\S+)/) || [])[1];
+    const model = ((p.textContent.match(/Model:\s*(.+?)\s*(?:Tokens:|$)/) || [])[1] || '').trim();
     const box = document.createElement('div');
     box.innerHTML = meter('Context 使用量', Number(m[3]), `${m[1]} / ${m[2]} tokens${model ? ` · ${model}` : ''}`);
     p.replaceWith(box.firstElementChild);
