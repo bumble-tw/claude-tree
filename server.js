@@ -172,7 +172,8 @@ function streamGroup(req, res, key) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let s = '';
-    req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
+    // 貼上的圖片會以 base64 夾帶，所以上限放寬到 60 MB
+    req.on('data', (c) => { s += c; if (s.length > 60e6) { reject(Object.assign(new Error('內容太大'), { code: 413 })); req.destroy(); } });
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
     req.on('error', reject);
   });
@@ -192,12 +193,26 @@ const runOpts = (body) => ({
   model: body.model ? String(body.model) : undefined,
   permissionMode: body.permissionMode ? String(body.permissionMode) : undefined,
   effort: body.effort ? String(body.effort) : undefined,
+  images: cleanImages(body.images),
 });
+
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+function cleanImages(list) {
+  if (!Array.isArray(list)) return [];
+  if (list.length > 20) throw Object.assign(new Error('一次最多 20 張圖片'), { code: 400 });
+  return list.map((im) => {
+    const mediaType = String(im && im.mediaType || '');
+    const data = String(im && im.data || '');
+    if (!IMAGE_TYPES.has(mediaType) || !/^[A-Za-z0-9+/=]+$/.test(data)) throw Object.assign(new Error('不支援的圖片格式'), { code: 400 });
+    return { mediaType, data };
+  });
+}
 
 // 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
 async function sendInGroup(key, body) {
   const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
   if (!text) throw Object.assign(new Error('沒有內容'), { code: 400 });
+  const opts = runOpts(body);  // 先驗證，避免分岔後才發現圖片格式不對
   const { a, sts } = buildGroup(key);
   const from = body.from || (a.latest && a.latest.leaf);
   if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
@@ -213,13 +228,14 @@ async function sendInGroup(key, body) {
     target = getState(f.file);
     forked = true;
   }
-  runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...runOpts(body) });
+  runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...opts });
   return { sessionId: target.id, forked };
 }
 
 async function handleAction(req, res, action, key) {
   if (!allowAction(req)) return json(res, 403, { error: 'forbidden' });
-  const body = await readBody(req);
+  let body;
+  try { body = await readBody(req); } catch (e) { return json(res, e.code || 400, { error: String(e.message || e) }); }
   try {
     if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
     if (action === 'stop') return json(res, 200, { ok: runner.stop(String(body.sessionId || '')) });

@@ -190,6 +190,7 @@ function renderTree() {
     const tools = n.toolNames.map(([k, v]) => `${esc(k)}×${v}`).join(' ');
     const foot = n.kind === 'root' || n.kind === 'compact' ? '' : `<div class="f">
         <span>${fmtTime(n.ts)}</span>
+        ${n.images ? `<span title="附加的圖片">🖼 ${n.images}</span>` : ''}
         ${n.tools ? `<span title="${tools}">🔧 ${n.tools}</span>` : ''}
         ${n.errors ? `<span class="err">✗ ${n.errors}</span>` : ''}
         ${n.interrupted ? '<span class="err">已中斷</span>' : ''}
@@ -291,6 +292,107 @@ async function reAsk(id) {
 }
 
 // ---------- 節點上的草稿卡（在這裡開新分支提問） ----------
+// ---------- 貼上：長文字與圖片用簡短代號表示（像 Claude Code 的 [Pasted text #1 +42 lines]） ----------
+const PASTE_LINES = 10, PASTE_CHARS = 800;
+const IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+function newPasteStore() { return { n: 0, texts: new Map(), images: new Map() }; }
+const textToken = (n, lines) => `[Pasted text #${n} +${lines} lines]`;
+const imageToken = (n) => `[Image #${n}]`;
+const textTokenRe = (n) => new RegExp(`\\[Pasted text #${n} \\+\\d+ lines\\]`, 'g');
+
+function insertAtCursor(ta, s) {
+  ta.setRangeText(s, ta.selectionStart, ta.selectionEnd, 'end');
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function readImage(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result));
+    fr.onerror = reject;
+    fr.readAsDataURL(file);
+  });
+}
+
+// 把 textarea 接上貼上／拖放處理；bar 顯示目前附加的項目。回傳重畫 bar 的函式。
+function attachPaste(ta, store, bar) {
+  const addImages = async (files) => {
+    for (const f of files) {
+      if (!IMG_TYPES.includes(f.type)) { toast(`不支援的圖片格式：${f.type || f.name}`); continue; }
+      if (f.size > 20e6) { toast('圖片太大（上限 20 MB）'); continue; }
+      const url = await readImage(f);
+      const n = ++store.n;
+      store.images.set(n, url);
+      insertAtCursor(ta, imageToken(n) + ' ');
+    }
+  };
+  ta.addEventListener('paste', (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const files = [...cd.items].filter(i => i.kind === 'file' && i.type.startsWith('image/')).map(i => i.getAsFile()).filter(Boolean);
+    if (files.length) { e.preventDefault(); addImages(files); return; }
+    const text = cd.getData('text/plain');
+    const lines = text.split(/\r\n|\r|\n/).length;
+    if (lines > PASTE_LINES || text.length > PASTE_CHARS) {
+      e.preventDefault();
+      const n = ++store.n;
+      store.texts.set(n, text.replace(/\r\n?/g, '\n'));
+      insertAtCursor(ta, textToken(n, lines));
+    }
+  });
+  ta.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+  ta.addEventListener('drop', (e) => {
+    const files = [...e.dataTransfer.files].filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    ta.focus();
+    addImages(files);
+  });
+  const render = () => renderAttach(ta, store, bar);
+  ta.addEventListener('input', render);
+  bar.addEventListener('click', (e) => {
+    const x = e.target.closest('[data-rm]');
+    if (!x) return;
+    const [kind, n] = x.dataset.rm.split(':');
+    if (kind === 'img') { ta.value = ta.value.split(imageToken(n) + ' ').join('').split(imageToken(n)).join(''); store.images.delete(Number(n)); }
+    else { ta.value = ta.value.replace(textTokenRe(n), ''); store.texts.delete(Number(n)); }
+    render();
+    ta.focus();
+  });
+  return render;
+}
+
+// 只列出輸入框裡還留著代號的項目（使用者刪掉代號就等於移除）
+function presentItems(text, store) {
+  const items = [];
+  for (const [n, url] of store.images) if (text.includes(imageToken(n))) items.push({ kind: 'img', n, url });
+  for (const [n, t] of store.texts) if (textTokenRe(n).test(text)) items.push({ kind: 'txt', n, t });
+  return items;
+}
+
+function renderAttach(ta, store, bar) {
+  const items = presentItems(ta.value, store);
+  bar.classList.toggle('hidden', !items.length);
+  bar.innerHTML = items.map(it => it.kind === 'img'
+    ? `<span class="att"><img src="${it.url}" alt=""><span>${imageToken(it.n)}</span><button type="button" data-rm="img:${it.n}" title="移除">✕</button></span>`
+    : `<span class="att" title="${esc(it.t.slice(0, 600))}"><span>📄 #${it.n} · ${it.t.split('\n').length} 行</span><button type="button" data-rm="txt:${it.n}" title="移除">✕</button></span>`).join('');
+}
+
+// 送出前：把文字代號換回原文，圖片依出現順序取出
+function expandPaste(text, store) {
+  const out = text.replace(/\[Pasted text #(\d+) \+\d+ lines\]/g, (m, n) => store.texts.has(Number(n)) ? store.texts.get(Number(n)) : m);
+  const images = [];
+  const re = /\[Image #(\d+)\]/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const url = store.images.get(Number(m[1]));
+    const p = url && url.match(/^data:([^;]+);base64,(.*)$/);
+    if (p) images.push({ mediaType: p[1], data: p[2] });
+  }
+  return { text: out, images };
+}
+function resetPaste(store) { store.n = 0; store.texts.clear(); store.images.clear(); }
+
 function openDraft(from, text, sourceId) {
   closeDraft();
   const t = state.tree.turns.find(x => x.id === from);
@@ -299,10 +401,13 @@ function openDraft(from, text, sourceId) {
   el.className = 'draftcard';
   el.innerHTML = `
     <div class="dh">${sourceId ? '✎ 重問' : '⑂ 新分支'}：接在「${esc(oneLine(t.kind === 'root' ? '開頭' : t.text, 22))}」之後</div>
-    <textarea rows="3" placeholder="輸入問題，Enter 送出、Shift+Enter 換行、Esc 取消"></textarea>
+    <textarea rows="3" placeholder="輸入問題，Enter 送出、Shift+Enter 換行、Esc 取消，可貼上圖片"></textarea>
+    <div class="attach hidden"></div>
     <div class="db"><span class="hint muted"></span><button type="button" data-d="cancel">取消</button><button type="button" data-d="send" class="primary">送出</button></div>`;
   const ta = el.querySelector('textarea');
   ta.value = text || '';
+  state.draft.paste = newPasteStore();
+  attachPaste(ta, state.draft.paste, el.querySelector('.attach'));
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendDraft(); }
     else if (e.key === 'Escape') { e.preventDefault(); closeDraft(); }
@@ -331,14 +436,14 @@ async function sendDraft() {
   const el = state.draftEl;
   if (!el || !state.draft) return;
   const ta = el.querySelector('textarea');
-  const text = ta.value.trim();
-  if (!text) { ta.focus(); return; }
+  const { text, images } = expandPaste(ta.value.trim(), state.draft.paste);
+  if (!text.trim()) { ta.focus(); return; }
   const btn = el.querySelector('[data-d="send"]');
   btn.disabled = true;
   el.querySelector('.hint').textContent = '送出中…';
   try {
     const d = await post(groupUrl('send'), {
-      text, from: state.draft.from, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
+      text, images, from: state.draft.from, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
     });
     state.watching = d.sessionId;
     state.ctx = null;
@@ -444,7 +549,9 @@ async function loadDetail(id, scrollTop) {
   $('detailKind').textContent = { prompt: '提問', command: '指令', compact: '壓縮', root: '開頭' }[d.kind] || d.kind;
   $('detailTime').textContent = fmtTime(d.ts);
   const parts = [];
-  if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}</div>`);
+  const imgs = (d.images || []).filter(src => /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(src))
+    .map(src => `<a href="${src}" target="_blank"><img src="${src}" alt=""></a>`).join('');
+  if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}${imgs ? `<div class="imgs">${imgs}</div>` : ''}</div>`);
   for (const it of d.items) {
     if (it.t === 'text') parts.push(`<div class="msg text md">${md(it.raw ? it.text.replace(/\\/g, '\\\\') : it.text)}</div>`);
     else if (it.t === 'note') parts.push(`<div class="msg note">⚠ ${esc(it.text)}</div>`);
@@ -686,23 +793,31 @@ $('stopBtn').addEventListener('click', async () => {
   for (const [id, v] of Object.entries(st)) if (v.running) await post(groupUrl('stop'), { sessionId: id }).catch(() => {});
 });
 
+const composerPaste = newPasteStore();
+const renderComposerAttach = attachPaste($('input'), composerPaste, $('attachBar'));
+function clearComposer() {
+  $('input').value = '';
+  resetPaste(composerPaste);
+  renderComposerAttach();
+}
+
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const text = $('input').value.trim();
-  if (!text) return;
-  const opts = { text, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
+  const { text, images } = expandPaste($('input').value.trim(), composerPaste);
+  if (!text.trim()) return;
+  const opts = { text, images, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {
     if (state.newMode) {
       const cwd = $('newCwd').value.trim();
       const d = await post('/api/new', { ...opts, cwd });
-      $('input').value = '';
+      clearComposer();
       toast('已開始新對話…');
       await openWhenReady(d.sessionId);
     } else {
       if (!state.current) throw new Error('請先選擇對話');
       const d = await post(groupUrl('send'), { ...opts, from: state.ctx || undefined });
-      $('input').value = '';
+      clearComposer();
       state.watching = d.sessionId;
       if (d.forked) toast('已從這個節點分岔出新的 session，回覆會出現在新分支上', 4500);
       state.ctx = null;

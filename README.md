@@ -52,6 +52,7 @@ Claude Tree 本身就是對話介面：送出訊息時在背景執行 `claude -p
 | ＋ 新對話 | 在指定的工作目錄開一個全新的 session。 |
 | 停止 | 結束執行中的 claude（連同它啟動的子程序）。 |
 | 模型、effort、權限 | 模型與 effort（low～max，對應 `--model`、`--effort`）留空＝沿用 Claude Code 設定。介面上無法逐一核准工具，所以要先選權限模式（預設 `auto`）。被擋下的工具會顯示在狀態列。三者都記在瀏覽器裡。 |
+| 貼上長文字、圖片 | 和 Claude Code 一樣：超過 10 行或 800 字的文字會變成 `[Pasted text #1 +42 lines]`，貼上或拖進來的圖片變成 `[Image #2]`，輸入框上方列出附件（可按 ✕ 移除）。送出時文字換回原文，圖片以 `--input-format stream-json` 一起送給 claude。有圖片的提問在節點上顯示 🖼，詳細內容可看到圖片。 |
 
 ### 「/」指令
 
