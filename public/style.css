@@ -86,3 +86,23 @@ details.tool summary b { color: var(--cmd); font-weight: 600; }
 details.tool summary .err { color: var(--err); }
 details.tool > div { padding: 0 9px 6px; }
 details.tool .lbl { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+/* ---- v0.2：輸入框與分岔 ---- */
+.center { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.center .canvas { flex: 1; }
+.composer { border-top: 1px solid var(--line); background: var(--panel); padding: 6px 10px 10px; }
+.composer .target { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 5px; min-width: 0; }
+.composer select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 1px 4px; max-width: 360px; }
+#composeMsg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#composeMsg.err { color: var(--err); }
+.composer .row { display: flex; gap: 8px; align-items: stretch; }
+.composer textarea { flex: 1; resize: vertical; min-height: 44px; max-height: 260px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+.composer textarea:focus { outline: none; border-color: var(--accent); }
+.composer button[type=submit] { background: var(--accent); color: #fff; border-color: var(--accent); padding: 0 16px; }
+.composer button:disabled { opacity: .5; cursor: default; }
+.detail-actions { display: flex; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.detail-actions button { font-size: 12.5px; }
+.detail-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); background: var(--text); color: var(--bg);
+  padding: 7px 14px; border-radius: 8px; font-size: 13px; z-index: 10; max-width: 80vw; }

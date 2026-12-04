@@ -32,20 +32,39 @@
     <ul id="sessList"></ul>
   </aside>
 
-  <section id="canvas" class="canvas">
-    <div id="world" class="world">
-      <svg id="edges" class="edges"></svg>
-      <div id="nodes"></div>
-    </div>
-    <div id="empty" class="empty">選擇左側的 session，或開著「跟隨最新 session」等你在終端機開始對話。</div>
-    <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點節點看內容</div>
-  </section>
+  <div class="center">
+    <section id="canvas" class="canvas">
+      <div id="world" class="world">
+        <svg id="edges" class="edges"></svg>
+        <div id="nodes"></div>
+      </div>
+      <div id="empty" class="empty">選擇左側的 session，或開著「跟隨最新 session」等你在終端機開始對話。</div>
+      <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點節點看內容</div>
+    </section>
+    <form id="composer" class="composer">
+      <div class="target">
+        <span class="muted">送到 WezTerm 分頁：</span>
+        <select id="paneSel" title="要把文字送進哪個 WezTerm 分頁"></select>
+        <button type="button" id="paneRefresh" class="icon" title="重新偵測分頁">↻</button>
+        <span id="composeMsg" class="muted"></span>
+      </div>
+      <div class="row">
+        <textarea id="input" rows="2" placeholder="輸入訊息，Enter 送出、Shift+Enter 換行"></textarea>
+        <button type="submit" id="sendBtn">送出</button>
+      </div>
+    </form>
+  </div>
 
   <aside id="detail" class="detail hidden">
     <div class="detail-head">
       <span id="detailKind" class="pill"></span>
       <span id="detailTime" class="muted"></span>
       <button id="closeDetail" class="icon" title="關閉">✕</button>
+    </div>
+    <div id="detailActions" class="detail-actions">
+      <button id="rewindBtn" data-mode="continue">↶ 從這裡接續（原分頁）</button>
+      <button id="editBtn" data-mode="edit">✎ 重問此提問（原分頁）</button>
+      <button id="forkBtn" title="把到這個回合為止的對話複製成新 session，在 WezTerm 新分頁接續（原對話不動）">⑂ 分岔到新分頁</button>
     </div>
     <div id="detailBody" class="detail-body"></div>
   </aside>

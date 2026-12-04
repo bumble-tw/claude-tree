@@ -4,7 +4,57 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { execFileSync } = require('child_process');
 const { SessionState } = require('./lib/parse');
+const { forkSession } = require('./lib/fork');
+const wez = require('./lib/wez');
+const { rewindBefore } = require('./lib/rewind');
+
+function findClaude() {
+  if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
+  try {
+    const out = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['claude'], { encoding: 'utf8', windowsHide: true });
+    return out.split(/\r?\n/).find(Boolean) || 'claude';
+  } catch { return 'claude'; }
+}
+const CLAUDE_BIN = findClaude();
+
+// session id -> WezTerm pane id（手動指定或分岔時建立）
+const paneBinding = new Map();
+
+async function resolvePane(state, sessionId) {
+  const panes = await wez.listPanes();
+  let matched = null;
+  const bound = paneBinding.get(sessionId);
+  if (bound !== undefined && panes.some(p => p.paneId === bound)) matched = bound;
+  if (matched === null && state.title) {
+    const hits = panes.filter(p => p.cleanTitle && (p.cleanTitle === state.title ||
+      p.cleanTitle.startsWith(state.title) || state.title.startsWith(p.cleanTitle)));
+    const pick = hits.find(p => p.active) || hits[0];
+    if (pick && hits.length === 1) matched = pick.paneId;
+    else if (pick) matched = pick.paneId; // 多個同名時先選作用中的，介面上可再改
+  }
+  return { panes, matched };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let s = '';
+    req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
+    req.on('error', reject);
+  });
+}
+
+// 會執行終端機動作的 API 只接受本機介面發出的請求（防止其他網頁跨站呼叫）。
+function allowAction(req) {
+  const host = String(req.headers.host || '');
+  const okHost = host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
+  const origin = req.headers.origin;
+  const okOrigin = !origin || origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
+  return req.method === 'POST' && okHost && okOrigin && req.headers['x-claude-tree'] === '1'
+    && String(req.headers['content-type'] || '').startsWith('application/json');
+}
 
 const PORT = Number(process.env.PORT) || 4317;
 const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
@@ -112,15 +162,70 @@ function streamSession(req, res, file) {
   req.on('close', () => clearInterval(timer));
 }
 
-const server = http.createServer((req, res) => {
+async function handleAction(req, res, file, sessionId, action) {
+  if (!allowAction(req)) return json(res, 403, { error: 'forbidden' });
+  const body = await readBody(req);
+  const s = getState(file);
+  if (action === 'bind') {
+    paneBinding.set(sessionId, Number(body.paneId));
+    return json(res, 200, { ok: true });
+  }
+  if (action === 'send') {
+    const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
+    if (!text) return json(res, 400, { error: '沒有內容' });
+    await wez.sendText(Number(body.paneId), text);
+    paneBinding.set(sessionId, Number(body.paneId));
+    return json(res, 200, { ok: true });
+  }
+  if (action === 'fork') {
+    const f = forkSession(s, String(body.turnId));
+    let near = Number.isFinite(Number(body.paneId)) ? Number(body.paneId) : null;
+    let windowId = null;
+    try {
+      const panes = await wez.listPanes();
+      const ref = panes.find(p => p.paneId === near) || panes.find(p => p.active) || panes[0];
+      if (ref) windowId = ref.windowId;
+    } catch { /* 沒有 WezTerm 也照樣建立分岔檔 */ }
+    const paneId = await wez.spawnTab({ windowId, cwd: s.cwd || undefined, prog: [CLAUDE_BIN, '--resume', f.id] });
+    paneBinding.set(f.id, paneId);
+    return json(res, 200, { ok: true, session: { project: f.project, id: f.id, title: f.title, cwd: s.cwd }, paneId });
+  }
+  if (action === 'rewind') {
+    // mode=continue：從這個節點之後接續（回到「下一個提問」之前，清空輸入框）
+    // mode=edit：重問這個提問（回到它之前，保留原文字讓你修改）
+    const paneId = Number(body.paneId);
+    const prompts = s.activePrompts().filter(t => t.kind === 'prompt');
+    const chain = s.activePrompts();
+    const at = chain.findIndex(t => t.id === body.turnId);
+    if (at < 0) return json(res, 400, { error: '這個節點不在目前分支上，請改用「分岔到新分頁」' });
+    if (body.mode === 'edit') {
+      if (chain[at].kind !== 'prompt') return json(res, 400, { error: '斜線指令不能重問' });
+      await rewindBefore(paneId, prompts, chain[at].id, true);
+      return json(res, 200, { ok: true, message: '已回到這個提問之前，原文字已放回終端機輸入框，可直接修改' });
+    }
+    const next = chain.slice(at + 1).find(t => t.kind === 'prompt');
+    if (!next) return json(res, 200, { ok: true, message: '這已經是最新的回合，直接輸入即可接續' });
+    await rewindBefore(paneId, prompts, next.id, false);
+    return json(res, 200, { ok: true, message: '已回到這個回合之後，請在下方輸入新的提問' });
+  }
+  return json(res, 404, { error: 'unknown action' });
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
     if (p === '/api/sessions') return json(res, 200, listSessions().slice(0, 200));
-    let m = p.match(/^\/api\/session\/([^/]+)\/([^/]+)\/(stream|tree|turn)$/);
+    let m = p.match(/^\/api\/session\/([^/]+)\/([^/]+)\/(stream|tree|turn|panes|send|fork|rewind|bind)$/);
     if (m) {
-      const file = sessionFile(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+      const sessionId = decodeURIComponent(m[2]);
+      const file = sessionFile(decodeURIComponent(m[1]), sessionId);
       if (!file) return json(res, 404, { error: 'session not found' });
+      if (['send', 'fork', 'rewind', 'bind'].includes(m[3])) return await handleAction(req, res, file, sessionId, m[3]);
+      if (m[3] === 'panes') {
+        try { return json(res, 200, await resolvePane(getState(file), sessionId)); }
+        catch (e) { return json(res, 200, { panes: [], matched: null, error: String(e.message || e) }); }
+      }
       if (m[3] === 'stream') return streamSession(req, res, file);
       const s = getState(file);
       if (m[3] === 'tree') return json(res, 200, s.build());

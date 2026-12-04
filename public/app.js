@@ -78,12 +78,15 @@ function openSession(s) {
   renderSessionList();
   $('sessTitle').textContent = s.title;
   $('sessSub').textContent = `${shortCwd(s.cwd)} · ${s.id}`;
+  composeMsg('');
+  refreshPanes();
   const es = new EventSource(`/api/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}/stream`);
   state.es = es;
   es.addEventListener('tree', (ev) => {
     state.tree = JSON.parse(ev.data);
     if (state.tree.title) $('sessTitle').textContent = state.tree.title;
     renderTree();
+    updateDetailActions();
     if (state.selected && $('detail').classList.contains('hidden') === false) refreshDetailIfLive();
   });
   es.onopen = () => $('live').classList.add('on');
@@ -249,6 +252,7 @@ async function selectTurn(id) {
   const el = document.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
   if (el) el.classList.add('sel');
   $('detail').classList.remove('hidden');
+  updateDetailActions();
   $('detailBody').innerHTML = '<div class="muted">載入中…</div>';
   await loadDetail(id, true);
 }
@@ -299,6 +303,126 @@ function closeDetail() {
 }
 $('closeDetail').addEventListener('click', closeDetail);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetail(); });
+
+// ---------- 動作 API ----------
+const sessUrl = (s, action) => `/api/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}/${action}`;
+async function post(action, body) {
+  const s = state.current;
+  if (!s) throw new Error('尚未選擇 session');
+  const r = await fetch(sessUrl(s, action), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Claude-Tree': '1' }, body: JSON.stringify(body),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+
+let toastTimer;
+function toast(msg, ms = 3500) {
+  let el = document.querySelector('.toast');
+  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms);
+}
+function composeMsg(msg, isErr) {
+  $('composeMsg').textContent = msg || '';
+  $('composeMsg').classList.toggle('err', !!isErr);
+}
+
+// ---------- WezTerm 分頁 ----------
+async function refreshPanes() {
+  const s = state.current;
+  const sel = $('paneSel');
+  if (!s) { sel.innerHTML = ''; return; }
+  let d;
+  try { d = await (await fetch(sessUrl(s, 'panes'))).json(); } catch { d = { panes: [], matched: null }; }
+  if (state.current !== s) return;
+  const opts = ['<option value="">（未指定）</option>'].concat(d.panes.map(p =>
+    `<option value="${p.paneId}" ${p.paneId === d.matched ? 'selected' : ''}>${esc(p.title || '(無標題)')} · pane ${p.paneId}</option>`));
+  sel.innerHTML = opts.join('');
+  if (d.error) composeMsg('找不到 WezTerm：' + d.error, true);
+  else if (d.matched === null) composeMsg('沒有自動對到分頁，請手動選擇', true);
+  else composeMsg('');
+}
+$('paneSel').addEventListener('change', async () => {
+  const v = $('paneSel').value;
+  if (v === '') return;
+  try { await post('bind', { paneId: Number(v) }); composeMsg(''); } catch (e) { composeMsg(e.message, true); }
+});
+$('paneRefresh').addEventListener('click', refreshPanes);
+const currentPane = () => ($('paneSel').value === '' ? null : Number($('paneSel').value));
+
+// ---------- 輸入框 ----------
+$('input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+$('composer').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = $('input').value.trim();
+  if (!text) return;
+  const paneId = currentPane();
+  if (paneId === null) { composeMsg('請先選擇要送到哪個 WezTerm 分頁', true); return; }
+  $('sendBtn').disabled = true;
+  try {
+    await post('send', { paneId, text });
+    $('input').value = '';
+    composeMsg('已送出');
+    $('followNode').checked = true;
+  } catch (err) { composeMsg('送出失敗：' + err.message, true); }
+  finally { $('sendBtn').disabled = false; $('input').focus(); }
+});
+
+// ---------- 分岔 ----------
+function updateDetailActions() {
+  const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
+  const canFork = !!t && t.kind !== 'root';
+  $('forkBtn').disabled = !canFork;
+  const onActive = !!t && t.active && t.kind !== 'root' && t.kind !== 'compact';
+  const offMsg = '這個節點不在目前分支上，Claude Code 的回溯選單選不到，請用「分岔到新分頁」';
+  $('rewindBtn').disabled = !onActive;
+  $('rewindBtn').title = onActive ? '在原分頁回溯到這個回合結束時，之後的新提問會從這裡長出分支' : offMsg;
+  $('editBtn').disabled = !(onActive && t.kind === 'prompt');
+  $('editBtn').title = onActive ? '在原分頁回到這個提問之前，原文字會放回終端機輸入框讓你修改' : offMsg;
+}
+
+$('forkBtn').addEventListener('click', async () => {
+  const turnId = state.selected;
+  if (!turnId) return;
+  $('forkBtn').disabled = true;
+  toast('正在建立分岔並開新分頁…');
+  try {
+    const d = await post('fork', { turnId, paneId: currentPane() });
+    toast('已在 WezTerm 新分頁開啟分岔對話，可以直接在下方輸入接續提問', 5000);
+    $('followSession').checked = false;
+    await loadSessions();
+    const s = state.sessions.find(x => x.id === d.session.id) || { ...d.session, mtime: Date.now() };
+    openSession(s);
+  } catch (e) { toast('分岔失敗：' + e.message, 6000); }
+  finally { updateDetailActions(); }
+});
+
+async function doRewind(mode) {
+  const turnId = state.selected;
+  const paneId = currentPane();
+  if (!turnId) return;
+  if (paneId === null) { toast('請先在下方選擇這個 session 所在的 WezTerm 分頁'); return; }
+  $('rewindBtn').disabled = $('editBtn').disabled = true;
+  toast('正在原分頁執行回溯，請勿操作終端機…', 15000);
+  try {
+    const d = await post('rewind', { turnId, paneId, mode });
+    toast(d.message || '已回溯', 5000);
+    $('followNode').checked = true;
+    if (mode === 'continue') $('input').focus();
+  } catch (e) { toast('回溯失敗：' + e.message, 8000); }
+  finally { updateDetailActions(); }
+}
+$('rewindBtn').addEventListener('click', () => doRewind('continue'));
+$('editBtn').addEventListener('click', () => doRewind('edit'));
 
 // ---------- 啟動 ----------
 (async function init() {
