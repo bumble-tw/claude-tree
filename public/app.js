@@ -341,7 +341,7 @@ async function sendDraft() {
   el.querySelector('.hint').textContent = '送出中…';
   try {
     const d = await post(groupUrl('send'), {
-      text, from: state.draft.from, model: $('modelSel').value || undefined, permissionMode: $('permSel').value,
+      text, from: state.draft.from, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
     });
     state.watching = d.sessionId;
     state.ctx = null;
@@ -517,6 +517,8 @@ setDetailWidth(Number(store.get('ct.detailW', DETAIL_W)) || DETAIL_W);
 // ---------- 輸入框 ----------
 $('modelSel').value = store.get('ct.model', '');
 $('permSel').value = store.get('ct.perm', 'auto');
+$('effortSel').value = store.get('ct.effort', '');
+$('effortSel').addEventListener('change', () => store.set('ct.effort', $('effortSel').value));
 $('modelSel').addEventListener('change', () => store.set('ct.model', $('modelSel').value));
 $('permSel').addEventListener('change', () => store.set('ct.perm', $('permSel').value));
 
@@ -689,7 +691,7 @@ $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = $('input').value.trim();
   if (!text) return;
-  const opts = { text, model: $('modelSel').value || undefined, permissionMode: $('permSel').value };
+  const opts = { text, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {
     if (state.newMode) {

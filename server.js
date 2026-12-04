@@ -191,6 +191,7 @@ function allowAction(req) {
 const runOpts = (body) => ({
   model: body.model ? String(body.model) : undefined,
   permissionMode: body.permissionMode ? String(body.permissionMode) : undefined,
+  effort: body.effort ? String(body.effort) : undefined,
 });
 
 // 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
