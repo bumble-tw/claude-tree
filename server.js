@@ -1,68 +1,22 @@
-// Claude Tree：把 Claude Code session 的對話投射成分支樹（唯讀）。
+// Claude Tree：把 Claude Code session 投射成分支樹，並直接在介面上接續對話。
+// 從同一個根分岔出來的多個 session 會合併成一個「群組」顯示。
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execFileSync } = require('child_process');
-const { SessionState } = require('./lib/parse');
+const crypto = require('crypto');
+const { SessionState, assemble, turnDetail } = require('./lib/parse');
 const { forkSession } = require('./lib/fork');
-const wez = require('./lib/wez');
-const { rewindBefore } = require('./lib/rewind');
-
-function findClaude() {
-  if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
-  try {
-    const out = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['claude'], { encoding: 'utf8', windowsHide: true });
-    return out.split(/\r?\n/).find(Boolean) || 'claude';
-  } catch { return 'claude'; }
-}
-const CLAUDE_BIN = findClaude();
-
-// session id -> WezTerm pane id（手動指定或分岔時建立）
-const paneBinding = new Map();
-
-async function resolvePane(state, sessionId) {
-  const panes = await wez.listPanes();
-  let matched = null;
-  const bound = paneBinding.get(sessionId);
-  if (bound !== undefined && panes.some(p => p.paneId === bound)) matched = bound;
-  if (matched === null && state.title) {
-    const hits = panes.filter(p => p.cleanTitle && (p.cleanTitle === state.title ||
-      p.cleanTitle.startsWith(state.title) || state.title.startsWith(p.cleanTitle)));
-    const pick = hits.find(p => p.active) || hits[0];
-    if (pick && hits.length === 1) matched = pick.paneId;
-    else if (pick) matched = pick.paneId; // 多個同名時先選作用中的，介面上可再改
-  }
-  return { panes, matched };
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let s = '';
-    req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
-    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
-    req.on('error', reject);
-  });
-}
-
-// 會執行終端機動作的 API 只接受本機介面發出的請求（防止其他網頁跨站呼叫）。
-function allowAction(req) {
-  const host = String(req.headers.host || '');
-  const okHost = host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
-  const origin = req.headers.origin;
-  const okOrigin = !origin || origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
-  return req.method === 'POST' && okHost && okOrigin && req.headers['x-claude-tree'] === '1'
-    && String(req.headers['content-type'] || '').startsWith('application/json');
-}
+const runner = require('./lib/runner');
 
 const PORT = Number(process.env.PORT) || 4317;
 const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
 const PUBLIC = path.join(__dirname, 'public');
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 
-// ---- session 清單 ----------------------------------------------------------
-const metaCache = new Map(); // file -> { mtimeMs, title, cwd, firstPrompt }
+// ---- session 清單 / 群組 -----------------------------------------------------
+const metaCache = new Map(); // file -> { mtimeMs, title, cwd, firstPrompt, root }
 
 function readChunk(file, start, len) {
   const fd = fs.openSync(file, 'r');
@@ -76,7 +30,7 @@ function readChunk(file, start, len) {
 function sessionMeta(file, st) {
   const hit = metaCache.get(file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
-  const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', firstPrompt: '' };
+  const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', firstPrompt: '', root: (hit && hit.root) || '' };
   const head = readChunk(file, 0, Math.min(st.size, 256 * 1024));
   const tail = st.size > 256 * 1024 ? readChunk(file, st.size - 256 * 1024, 256 * 1024) : head;
   for (const line of tail.split('\n').reverse()) {
@@ -87,9 +41,11 @@ function sessionMeta(file, st) {
   for (const line of head.split('\n')) {
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (!meta.cwd && r.cwd) meta.cwd = r.cwd;
+    // 群組鍵：第一個使用者訊息的 uuid（分岔檔會保留相同的 uuid）
+    if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = r.uuid;
     if (!meta.firstPrompt && r.type === 'user' && !r.isMeta && typeof (r.message && r.message.content) === 'string'
       && !r.message.content.startsWith('<')) meta.firstPrompt = r.message.content.slice(0, 80);
-    if (meta.cwd && meta.firstPrompt) break;
+    if (meta.cwd && meta.firstPrompt && meta.root) break;
   }
   metaCache.set(file, meta);
   return meta;
@@ -107,28 +63,59 @@ function listSessions() {
       let st; try { st = fs.statSync(file); } catch { continue; }
       if (st.size === 0) continue;
       const meta = sessionMeta(file, st);
+      const id = f.slice(0, -6);
       out.push({
-        project: p.name, id: f.slice(0, -6), mtime: st.mtimeMs, size: st.size,
+        project: p.name, id, file, mtime: st.mtimeMs, size: st.size,
         title: meta.title || meta.firstPrompt || '(無標題)', cwd: meta.cwd,
+        group: meta.root ? `g-${meta.root}` : `s-${id}`,
       });
     }
   }
-  return out.sort((a, b) => b.mtime - a.mtime);
+  return out;
 }
 
-function sessionFile(project, id) {
-  if (!ID_RE.test(project || '') || !ID_RE.test(id || '')) return null;
-  const file = path.join(ROOT, project, id + '.jsonl');
-  return fs.existsSync(file) ? file : null;
+function listGroups() {
+  const groups = new Map();
+  for (const s of listSessions()) {
+    let g = groups.get(s.group);
+    if (!g) { g = { key: s.group, sessions: [], mtime: 0, title: '', cwd: s.cwd }; groups.set(s.group, g); }
+    g.sessions.push(s.id);
+    g.mtime = Math.max(g.mtime, s.mtime);
+    const t = s.title.trim().split('\n')[0];
+    if (!g.title || (g.title.startsWith('⑂') && !t.startsWith('⑂'))) g.title = t;
+  }
+  for (const g of groups.values()) g.title = g.title.replace(/^(⑂\s*)+/, '') || '(無標題)';
+  return [...groups.values()].sort((a, b) => b.mtime - a.mtime);
 }
 
-// ---- 解析狀態快取（多個視窗共用） --------------------------------------------
+function groupFiles(key) {
+  return listSessions().filter(s => s.group === key).map(s => s.file);
+}
+
+// ---- 解析狀態快取 -------------------------------------------------------------
 const states = new Map();
 function getState(file) {
   let s = states.get(file);
   if (!s) { s = new SessionState(file); states.set(file, s); }
   s.update();
   return s;
+}
+
+function buildGroup(key) {
+  const files = groupFiles(key);
+  const sts = files.map(getState);
+  const a = assemble(sts);
+  const ids = sts.map(s => s.id);
+  return {
+    a, sts,
+    payload: {
+      key, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
+      sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
+      latestSession: a.latest ? a.latest.id : null,
+      status: runner.status(ids),
+      turns: a.out,
+    },
+  };
 }
 
 // ---- HTTP ------------------------------------------------------------------
@@ -150,63 +137,88 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-// 即時推送：每個 SSE 連線輪詢自己的檔案（Windows 上 fs.watch 不可靠）。
-function streamSession(req, res, file) {
+// 即時推送：輪詢群組內所有檔案（含新長出來的分岔檔）與執行狀態。
+function streamGroup(req, res, key) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-  const s = getState(file);
-  const send = () => res.write(`event: tree\ndata: ${JSON.stringify(s.build())}\n\n`);
-  send();
-  const timer = setInterval(() => {
-    try { if (s.update()) send(); else res.write(': ping\n\n'); } catch (e) { console.error(e); }
-  }, 1000);
+  let last = '';
+  const tick = () => {
+    try {
+      const { payload } = buildGroup(key);
+      const sig = JSON.stringify([payload.sessions, payload.status, payload.turns.length,
+        payload.turns.map(t => t.lastTs).join()]);
+      if (sig !== last) { last = sig; res.write(`event: tree\ndata: ${JSON.stringify(payload)}\n\n`); }
+      else res.write(': ping\n\n');
+    } catch (e) { console.error(e); }
+  };
+  tick();
+  const timer = setInterval(tick, 1000);
   req.on('close', () => clearInterval(timer));
 }
 
-async function handleAction(req, res, file, sessionId, action) {
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let s = '';
+    req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
+    req.on('error', reject);
+  });
+}
+
+// 會執行 claude 的 API 只接受本機介面發出的請求（防止其他網頁跨站呼叫）。
+function allowAction(req) {
+  const host = String(req.headers.host || '');
+  const okHost = host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
+  const origin = req.headers.origin;
+  const okOrigin = !origin || origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
+  return req.method === 'POST' && okHost && okOrigin && req.headers['x-claude-tree'] === '1'
+    && String(req.headers['content-type'] || '').startsWith('application/json');
+}
+
+const runOpts = (body) => ({
+  model: body.model ? String(body.model) : undefined,
+  permissionMode: body.permissionMode ? String(body.permissionMode) : undefined,
+});
+
+// 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
+async function sendInGroup(key, body) {
+  const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
+  if (!text) throw Object.assign(new Error('沒有內容'), { code: 400 });
+  const { a, sts } = buildGroup(key);
+  const from = body.from || (a.latest && a.latest.leaf);
+  if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
+  if (from === 'root') throw Object.assign(new Error('要從頭開始請用「新對話」'), { code: 400 });
+
+  const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
+  let target = byRecent.find(s => s.leaf === from && !runner.isRunning(s.id));
+  let forked = false;
+  if (!target) {
+    const src = byRecent.find(s => s.records.has(from));
+    if (!src) throw Object.assign(new Error('找不到包含這個節點的 session'), { code: 400 });
+    const f = forkSession(src, from);
+    target = getState(f.file);
+    forked = true;
+  }
+  runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...runOpts(body) });
+  return { sessionId: target.id, forked };
+}
+
+async function handleAction(req, res, action, key) {
   if (!allowAction(req)) return json(res, 403, { error: 'forbidden' });
   const body = await readBody(req);
-  const s = getState(file);
-  if (action === 'bind') {
-    paneBinding.set(sessionId, Number(body.paneId));
-    return json(res, 200, { ok: true });
-  }
-  if (action === 'send') {
-    const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
-    if (!text) return json(res, 400, { error: '沒有內容' });
-    await wez.sendText(Number(body.paneId), text);
-    paneBinding.set(sessionId, Number(body.paneId));
-    return json(res, 200, { ok: true });
-  }
-  if (action === 'fork') {
-    const f = forkSession(s, String(body.turnId));
-    let near = Number.isFinite(Number(body.paneId)) ? Number(body.paneId) : null;
-    let windowId = null;
-    try {
-      const panes = await wez.listPanes();
-      const ref = panes.find(p => p.paneId === near) || panes.find(p => p.active) || panes[0];
-      if (ref) windowId = ref.windowId;
-    } catch { /* 沒有 WezTerm 也照樣建立分岔檔 */ }
-    const paneId = await wez.spawnTab({ windowId, cwd: s.cwd || undefined, prog: [CLAUDE_BIN, '--resume', f.id] });
-    paneBinding.set(f.id, paneId);
-    return json(res, 200, { ok: true, session: { project: f.project, id: f.id, title: f.title, cwd: s.cwd }, paneId });
-  }
-  if (action === 'rewind') {
-    // mode=continue：從這個節點之後接續（回到「下一個提問」之前，清空輸入框）
-    // mode=edit：重問這個提問（回到它之前，保留原文字讓你修改）
-    const paneId = Number(body.paneId);
-    const prompts = s.activePrompts().filter(t => t.kind === 'prompt');
-    const chain = s.activePrompts();
-    const at = chain.findIndex(t => t.id === body.turnId);
-    if (at < 0) return json(res, 400, { error: '這個節點不在目前分支上，請改用「分岔到新分頁」' });
-    if (body.mode === 'edit') {
-      if (chain[at].kind !== 'prompt') return json(res, 400, { error: '斜線指令不能重問' });
-      await rewindBefore(paneId, prompts, chain[at].id, true);
-      return json(res, 200, { ok: true, message: '已回到這個提問之前，原文字已放回終端機輸入框，可直接修改' });
+  try {
+    if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
+    if (action === 'stop') return json(res, 200, { ok: runner.stop(String(body.sessionId || '')) });
+    if (action === 'new') {
+      const cwd = String(body.cwd || '').trim();
+      const text = String(body.text || '').trim();
+      if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: '工作目錄不存在' });
+      if (!text) return json(res, 400, { error: '沒有內容' });
+      const sessionId = crypto.randomUUID();
+      runner.start({ sessionId, resume: false, cwd, text, ...runOpts(body) });
+      return json(res, 200, { ok: true, sessionId });
     }
-    const next = chain.slice(at + 1).find(t => t.kind === 'prompt');
-    if (!next) return json(res, 200, { ok: true, message: '這已經是最新的回合，直接輸入即可接續' });
-    await rewindBefore(paneId, prompts, next.id, false);
-    return json(res, 200, { ok: true, message: '已回到這個回合之後，請在下方輸入新的提問' });
+  } catch (e) {
+    return json(res, e.code || 500, { error: String(e.message || e) });
   }
   return json(res, 404, { error: 'unknown action' });
 }
@@ -215,21 +227,21 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
-    if (p === '/api/sessions') return json(res, 200, listSessions().slice(0, 200));
-    let m = p.match(/^\/api\/session\/([^/]+)\/([^/]+)\/(stream|tree|turn|panes|send|fork|rewind|bind)$/);
+    if (p === '/api/groups') return json(res, 200, listGroups().slice(0, 200));
+    if (p === '/api/new') return await handleAction(req, res, 'new');
+    if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
+      const id = url.searchParams.get('session');
+      const s = listSessions().find(x => x.id === id);
+      return s ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
+    }
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop)$/);
     if (m) {
-      const sessionId = decodeURIComponent(m[2]);
-      const file = sessionFile(decodeURIComponent(m[1]), sessionId);
-      if (!file) return json(res, 404, { error: 'session not found' });
-      if (['send', 'fork', 'rewind', 'bind'].includes(m[3])) return await handleAction(req, res, file, sessionId, m[3]);
-      if (m[3] === 'panes') {
-        try { return json(res, 200, await resolvePane(getState(file), sessionId)); }
-        catch (e) { return json(res, 200, { panes: [], matched: null, error: String(e.message || e) }); }
-      }
-      if (m[3] === 'stream') return streamSession(req, res, file);
-      const s = getState(file);
-      if (m[3] === 'tree') return json(res, 200, s.build());
-      const d = s.detail(url.searchParams.get('id') || 'root');
+      const key = decodeURIComponent(m[1]);
+      if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
+      if (m[2] === 'send' || m[2] === 'stop') return await handleAction(req, res, m[2], key);
+      if (m[2] === 'stream') return streamGroup(req, res, key);
+      const { a } = buildGroup(key);
+      const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');
       return d ? json(res, 200, d) : json(res, 404, { error: 'turn not found' });
     }
     if (p.startsWith('/api/')) return json(res, 404, { error: 'unknown' });
@@ -243,4 +255,5 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Claude Tree 已啟動：http://localhost:${PORT}`);
   console.log(`讀取：${ROOT}`);
+  console.log(`claude：${runner.CLAUDE_BIN}`);
 });

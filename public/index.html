@@ -8,13 +8,14 @@
 </head>
 <body>
 <header class="bar">
-  <button id="toggleSide" class="icon" title="Session 清單">☰</button>
+  <button id="toggleSide" class="icon" title="對話清單">☰</button>
   <div class="title">
     <div id="sessTitle">Claude Tree</div>
     <div id="sessSub" class="muted"></div>
   </div>
-  <label class="chk" title="自動切換到最近有更新的 session（就是你正在終端機用的那個）">
-    <input type="checkbox" id="followSession" checked> 跟隨最新 session
+  <button id="newBtn" title="在指定資料夾開一個全新的對話">＋ 新對話</button>
+  <label class="chk" title="自動切換到最近有更新的對話群組">
+    <input type="checkbox" id="followSession" checked> 跟隨最新對話
   </label>
   <label class="chk" title="有新回合時自動捲到最新節點">
     <input type="checkbox" id="followNode" checked> 跟隨最新回合
@@ -28,7 +29,7 @@
 
 <div class="main">
   <aside id="side" class="side">
-    <input id="filter" type="search" placeholder="搜尋 session…">
+    <input id="filter" type="search" placeholder="搜尋對話…">
     <ul id="sessList"></ul>
   </aside>
 
@@ -38,20 +39,38 @@
         <svg id="edges" class="edges"></svg>
         <div id="nodes"></div>
       </div>
-      <div id="empty" class="empty">選擇左側的 session，或開著「跟隨最新 session」等你在終端機開始對話。</div>
+      <div id="empty" class="empty">選擇左側的對話，或按「＋ 新對話」開始。</div>
       <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點節點看內容</div>
     </section>
     <form id="composer" class="composer">
       <div class="target">
-        <span class="muted">送到 WezTerm 分頁：</span>
-        <select id="paneSel" title="要把文字送進哪個 WezTerm 分頁"></select>
-        <button type="button" id="paneRefresh" class="icon" title="重新偵測分頁">↻</button>
-        <span id="composeMsg" class="muted"></span>
+        <span id="ctxChip" class="chip"></span>
+        <button type="button" id="ctxReset" class="icon" title="改回從最新回合接續">✕</button>
+        <input id="newCwd" class="cwd hidden" placeholder="工作目錄，例如 C:\Users\me\projects\app" spellcheck="false">
+        <span class="spacer"></span>
+        <select id="modelSel" title="模型（預設＝Claude Code 的設定）">
+          <option value="">模型：預設</option>
+          <option value="fable">Fable</option>
+          <option value="opus">Opus</option>
+          <option value="sonnet">Sonnet</option>
+          <option value="haiku">Haiku</option>
+        </select>
+        <select id="permSel" title="權限模式：介面上無法逐一核准工具，所以要事先決定">
+          <option value="auto">權限：auto</option>
+          <option value="acceptEdits">權限：acceptEdits</option>
+          <option value="plan">權限：plan（只規劃）</option>
+          <option value="dontAsk">權限：dontAsk</option>
+          <option value="bypassPermissions">權限：bypass（全部允許）</option>
+        </select>
       </div>
       <div class="row">
         <textarea id="input" rows="2" placeholder="輸入訊息，Enter 送出、Shift+Enter 換行"></textarea>
-        <button type="submit" id="sendBtn">送出</button>
+        <div class="btns">
+          <button type="submit" id="sendBtn">送出</button>
+          <button type="button" id="stopBtn" class="hidden">停止</button>
+        </div>
       </div>
+      <div id="statusLine" class="status muted"></div>
     </form>
   </div>
 
@@ -61,10 +80,9 @@
       <span id="detailTime" class="muted"></span>
       <button id="closeDetail" class="icon" title="關閉">✕</button>
     </div>
-    <div id="detailActions" class="detail-actions">
-      <button id="rewindBtn" data-mode="continue">↶ 從這裡接續（原分頁）</button>
-      <button id="editBtn" data-mode="edit">✎ 重問此提問（原分頁）</button>
-      <button id="forkBtn" title="把到這個回合為止的對話複製成新 session，在 WezTerm 新分頁接續（原對話不動）">⑂ 分岔到新分頁</button>
+    <div class="detail-actions">
+      <button id="continueBtn" title="之後送出的訊息從這個回合之後接續；若不是最新回合，會自動分岔出新的 session">↳ 從這裡接續</button>
+      <button id="editBtn" title="回到這個提問之前，把原文字放進輸入框讓你修改後重問">✎ 重問此提問</button>
     </div>
     <div id="detailBody" class="detail-body"></div>
   </aside>

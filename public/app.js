@@ -3,8 +3,11 @@ const $ = (id) => document.getElementById(id);
 const NODE_W = 270, COL_GAP = 300, ROW_GAP = 112;
 
 const state = {
-  sessions: [], current: null, tree: null, es: null, selected: null,
+  groups: [], current: null, tree: null, es: null, selected: null,
   view: { x: 40, y: 30, k: 1 }, lastCurrentId: null,
+  ctx: null,        // 指定接續的回合 id；null = 最新回合
+  newMode: false,   // 正在建立新對話
+  watching: null,   // 剛送出的 session id（顯示它的執行結果）
 };
 
 // ---------- 工具 ----------
@@ -18,6 +21,11 @@ function ago(ms) {
 }
 const fmtTime = (iso) => iso ? new Date(iso).toLocaleString('zh-TW', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
 const shortCwd = (cwd) => (cwd || '').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~').replace(/\\/g, '/');
+const oneLine = (s, n = 40) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* 無法儲存就算了 */ } },
+};
 
 // 極簡 Markdown：程式碼區塊、行內程式碼、粗體、標題、段落。
 function md(src) {
@@ -34,68 +42,88 @@ function md(src) {
   }).join('');
 }
 
-// ---------- Session 清單 ----------
-async function loadSessions() {
-  try {
-    const r = await fetch('/api/sessions');
-    state.sessions = await r.json();
-  } catch { return; }
-  renderSessionList();
-  if ($('followSession').checked && state.sessions[0]) {
-    const top = state.sessions[0];
-    if (!state.current || state.current.id !== top.id) openSession(top);
+let toastTimer;
+function toast(msg, ms = 3500) {
+  let el = document.querySelector('.toast');
+  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms);
+}
+
+async function post(url, body) {
+  const r = await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Claude-Tree': '1' }, body: JSON.stringify(body),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+const groupUrl = (action) => `/api/group/${encodeURIComponent(state.current.key)}/${action}`;
+
+// ---------- 群組清單 ----------
+async function loadGroups() {
+  try { state.groups = await (await fetch('/api/groups')).json(); } catch { return; }
+  renderGroupList();
+  if ($('followSession').checked && state.groups[0] && !state.newMode) {
+    const top = state.groups[0];
+    if (!state.current || state.current.key !== top.key) openGroup(top);
   }
 }
 
-function renderSessionList() {
+function renderGroupList() {
   const q = $('filter').value.trim().toLowerCase();
-  const list = state.sessions.filter(s => !q || (s.title + ' ' + s.cwd).toLowerCase().includes(q));
-  $('sessList').innerHTML = list.map(s => `
-    <li data-id="${esc(s.id)}" data-project="${esc(s.project)}" class="${state.current && state.current.id === s.id ? 'sel' : ''}">
-      <div class="t">${esc(s.title)}</div>
-      <div class="s">${esc(shortCwd(s.cwd))} · ${ago(s.mtime)}</div>
+  const list = state.groups.filter(g => !q || (g.title + ' ' + g.cwd).toLowerCase().includes(q));
+  $('sessList').innerHTML = list.map(g => `
+    <li data-key="${esc(g.key)}" class="${state.current && state.current.key === g.key ? 'sel' : ''}">
+      <div class="t">${esc(g.title)}</div>
+      <div class="s">${esc(shortCwd(g.cwd))} · ${g.sessions.length > 1 ? `⑂ ${g.sessions.length} 個 session · ` : ''}${ago(g.mtime)}</div>
     </li>`).join('');
 }
 
 $('sessList').addEventListener('click', (e) => {
   const li = e.target.closest('li');
-  if (!li) return;
-  const s = state.sessions.find(x => x.id === li.dataset.id && x.project === li.dataset.project);
-  if (!s) return;
+  const g = li && state.groups.find(x => x.key === li.dataset.key);
+  if (!g) return;
   $('followSession').checked = false;  // 手動選擇就停止自動切換
-  openSession(s);
+  openGroup(g);
 });
-$('filter').addEventListener('input', renderSessionList);
+$('filter').addEventListener('input', renderGroupList);
 
-function openSession(s) {
+function openGroup(g) {
   if (state.es) state.es.close();
-  state.current = s;
+  state.current = g;
   state.tree = null;
   state.selected = null;
   state.lastCurrentId = null;
+  state.ctx = null;
+  state.watching = null;
+  setNewMode(false);
   closeDetail();
-  location.hash = `${s.project}/${s.id}`;
-  renderSessionList();
-  $('sessTitle').textContent = s.title;
-  $('sessSub').textContent = `${shortCwd(s.cwd)} · ${s.id}`;
-  composeMsg('');
-  refreshPanes();
-  const es = new EventSource(`/api/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}/stream`);
+  history.replaceState(null, '', '#' + g.key);
+  renderGroupList();
+  $('sessTitle').textContent = g.title;
+  $('sessSub').textContent = shortCwd(g.cwd);
+  const es = new EventSource(groupUrl('stream'));
   state.es = es;
   es.addEventListener('tree', (ev) => {
     state.tree = JSON.parse(ev.data);
-    if (state.tree.title) $('sessTitle').textContent = state.tree.title;
+    $('sessTitle').textContent = state.tree.title;
+    const n = state.tree.sessions.length;
+    $('sessSub').textContent = `${shortCwd(state.tree.cwd || g.cwd)}${n > 1 ? ` · ⑂ ${n} 個 session` : ''}`;
+    if (state.ctx && !state.tree.turns.some(t => t.id === state.ctx)) state.ctx = null;
     renderTree();
+    renderComposer();
     updateDetailActions();
-    if (state.selected && $('detail').classList.contains('hidden') === false) refreshDetailIfLive();
+    if (state.selected) refreshDetailIfLive();
   });
   es.onopen = () => $('live').classList.add('on');
   es.onerror = () => $('live').classList.remove('on');
 }
 
 // ---------- 樹的排版（git 分線式） ----------
-// 每個節點的第一個子節點（優先選「目前分支」）沿用同一欄往下，
-// 其餘子節點各開新欄 → 分支會往右長出去。
+// 每個節點的第一個子節點（優先選「目前分支」）沿用同一欄往下，其餘子節點各開新欄。
 function layout(turns) {
   const byId = new Map(turns.map(t => [t.id, { ...t, children: [] }]));
   let root = null;
@@ -111,14 +139,18 @@ function layout(turns) {
   const stack = root ? [[root, 0, 0]] : [];
   while (stack.length) {
     const [n, col, row] = stack.pop();
-    n.col = col === null ? nextCol++ : col;  // 分支在走訪到時才配新欄
+    n.col = col === null ? nextCol++ : col;
     n.row = row;
     placed.push(n);
     n.branches = n.children.length;
-    // 反向推入：第一個子節點最先被走訪並沿用同欄
     for (let i = n.children.length - 1; i >= 0; i--) stack.push([n.children[i], i === 0 ? n.col : null, row + 1]);
   }
   return { nodes: placed, byId };
+}
+
+function sessionLabel(id) {
+  const i = state.tree.sessions.findIndex(s => s.id === id);
+  return i < 0 ? id.slice(0, 4) : `S${i + 1}`;
 }
 
 function renderTree() {
@@ -128,14 +160,15 @@ function renderTree() {
   const onlyActive = $('onlyActive').checked;
   const turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
   const { nodes, byId } = layout(turns);
+  const multi = tree.sessions.length > 1;
 
-  // 欄位壓縮：只保留實際使用的欄
   const cols = [...new Set(nodes.map(n => n.col))].sort((a, b) => a - b);
   const colIdx = new Map(cols.map((c, i) => [c, i]));
   for (const n of nodes) { n.x = colIdx.get(n.col) * COL_GAP; n.y = n.row * ROW_GAP; }
 
-  const html = nodes.map(n => {
-    const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '', state.selected === n.id ? 'sel' : ''].join(' ');
+  $('nodes').innerHTML = nodes.map(n => {
+    const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '',
+      state.selected === n.id ? 'sel' : '', state.ctx === n.id ? 'ctx' : ''].join(' ');
     const tools = n.toolNames.map(([k, v]) => `${esc(k)}×${v}`).join(' ');
     const foot = n.kind === 'root' || n.kind === 'compact' ? '' : `<div class="f">
         <span>${fmtTime(n.ts)}</span>
@@ -143,22 +176,24 @@ function renderTree() {
         ${n.errors ? `<span class="err">✗ ${n.errors}</span>` : ''}
         ${n.interrupted ? '<span class="err">已中斷</span>' : ''}
       </div>`;
+    const tags = n.leaves.map(id => {
+      const st = tree.status[id];
+      const run = st && st.running;
+      return (multi || run) ? `<span class="tag ${run ? 'run' : ''}" title="session ${esc(id)}">${run ? '⏳ ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ''}</span>` : '';
+    }).join('');
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
     return `<div class="${cls}" data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px">
       ${badge}<div class="q">${icon}${esc(n.text)}</div>
       ${n.reply ? `<div class="a">${esc(n.reply.replace(/```\w*|[#*`]/g, '').replace(/\s+/g, ' '))}</div>` : ''}
-      ${foot}</div>`;
+      ${foot}${tags ? `<div class="tags">${tags}</div>` : ''}</div>`;
   }).join('');
-  $('nodes').innerHTML = html;
 
-  // 先畫節點，量高度後再畫連線
   const els = new Map([...$('nodes').children].map(el => [el.dataset.id, el]));
   let maxX = 0, maxY = 0;
   const paths = [];
   for (const n of nodes) {
-    const el = els.get(n.id);
-    n.h = el.offsetHeight;
+    n.h = els.get(n.id).offsetHeight;
     maxX = Math.max(maxX, n.x + NODE_W); maxY = Math.max(maxY, n.y + n.h);
   }
   for (const n of nodes) {
@@ -173,7 +208,6 @@ function renderTree() {
   svg.setAttribute('width', maxX + 40); svg.setAttribute('height', maxY + 40);
   svg.innerHTML = paths.join('');
 
-  // 有新回合就捲過去
   const cur = nodes.find(n => n.current);
   if (cur && cur.id !== state.lastCurrentId) {
     const first = state.lastCurrentId === null;
@@ -200,7 +234,7 @@ $('fitBtn').addEventListener('click', () => {
   const el = document.querySelector('.node.current');
   if (el) focusNode({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), h: el.offsetHeight });
 });
-$('followSession').addEventListener('change', () => { if ($('followSession').checked) loadSessions(); });
+$('followSession').addEventListener('change', () => { if ($('followSession').checked) loadGroups(); });
 $('toggleSide').addEventListener('click', () => $('side').classList.toggle('hidden'));
 
 // ---------- 平移 / 縮放 ----------
@@ -258,16 +292,14 @@ async function selectTurn(id) {
 }
 
 async function loadDetail(id, scrollTop) {
-  const s = state.current;
-  if (!s) return;
-  const r = await fetch(`/api/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}/turn?id=${encodeURIComponent(id)}`);
+  if (!state.current) return;
+  const r = await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`);
   if (!r.ok || state.selected !== id) return;
   const d = await r.json();
   const sig = id + ':' + d.items.length;
   if (sig === detailSig && !scrollTop) return;
   detailSig = sig;
-  const kindName = { prompt: '提問', command: '指令', compact: '壓縮', root: '開頭' }[d.kind] || d.kind;
-  $('detailKind').textContent = kindName;
+  $('detailKind').textContent = { prompt: '提問', command: '指令', compact: '壓縮', root: '開頭' }[d.kind] || d.kind;
   $('detailTime').textContent = fmtTime(d.ts);
   const parts = [];
   if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}</div>`);
@@ -292,7 +324,7 @@ async function loadDetail(id, scrollTop) {
 
 function refreshDetailIfLive() {
   const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
-  if (t && t.current) loadDetail(state.selected, false);
+  if (t && t.leaves.some(id => state.tree.status[id] && state.tree.status[id].running)) loadDetail(state.selected, false);
 }
 
 function closeDetail() {
@@ -302,137 +334,165 @@ function closeDetail() {
   document.querySelectorAll('.node.sel').forEach(el => el.classList.remove('sel'));
 }
 $('closeDetail').addEventListener('click', closeDetail);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetail(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== $('input')) closeDetail(); });
 
-// ---------- 動作 API ----------
-const sessUrl = (s, action) => `/api/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}/${action}`;
-async function post(action, body) {
-  const s = state.current;
-  if (!s) throw new Error('尚未選擇 session');
-  const r = await fetch(sessUrl(s, action), {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Claude-Tree': '1' }, body: JSON.stringify(body),
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-  return d;
+function updateDetailActions() {
+  const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
+  $('continueBtn').disabled = !t || t.kind === 'root';
+  $('editBtn').disabled = !t || t.kind !== 'prompt';
 }
 
-let toastTimer;
-function toast(msg, ms = 3500) {
-  let el = document.querySelector('.toast');
-  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
-  el.textContent = msg;
-  el.style.display = 'block';
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms);
-}
-function composeMsg(msg, isErr) {
-  $('composeMsg').textContent = msg || '';
-  $('composeMsg').classList.toggle('err', !!isErr);
-}
-
-// ---------- WezTerm 分頁 ----------
-async function refreshPanes() {
-  const s = state.current;
-  const sel = $('paneSel');
-  if (!s) { sel.innerHTML = ''; return; }
-  let d;
-  try { d = await (await fetch(sessUrl(s, 'panes'))).json(); } catch { d = { panes: [], matched: null }; }
-  if (state.current !== s) return;
-  const opts = ['<option value="">（未指定）</option>'].concat(d.panes.map(p =>
-    `<option value="${p.paneId}" ${p.paneId === d.matched ? 'selected' : ''}>${esc(p.title || '(無標題)')} · pane ${p.paneId}</option>`));
-  sel.innerHTML = opts.join('');
-  if (d.error) composeMsg('找不到 WezTerm：' + d.error, true);
-  else if (d.matched === null) composeMsg('沒有自動對到分頁，請手動選擇', true);
-  else composeMsg('');
-}
-$('paneSel').addEventListener('change', async () => {
-  const v = $('paneSel').value;
-  if (v === '') return;
-  try { await post('bind', { paneId: Number(v) }); composeMsg(''); } catch (e) { composeMsg(e.message, true); }
+$('continueBtn').addEventListener('click', () => {
+  state.ctx = state.selected;
+  setNewMode(false);
+  renderTree(); renderComposer();
+  $('input').focus();
 });
-$('paneRefresh').addEventListener('click', refreshPanes);
-const currentPane = () => ($('paneSel').value === '' ? null : Number($('paneSel').value));
+$('editBtn').addEventListener('click', () => {
+  const t = state.tree.turns.find(x => x.id === state.selected);
+  if (!t) return;
+  state.ctx = t.parent === 'root' ? null : t.parent;
+  if (t.parent === 'root') { toast('這是第一個提問，重問等於新對話'); setNewMode(true); }
+  else setNewMode(false);
+  fetch(groupUrl('turn') + `?id=${encodeURIComponent(t.id)}`).then(r => r.json()).then(d => {
+    $('input').value = d.text || t.text;
+    $('input').focus();
+  });
+  renderTree(); renderComposer();
+});
 
 // ---------- 輸入框 ----------
+$('modelSel').value = store.get('ct.model', '');
+$('permSel').value = store.get('ct.perm', 'auto');
+$('modelSel').addEventListener('change', () => store.set('ct.model', $('modelSel').value));
+$('permSel').addEventListener('change', () => store.set('ct.perm', $('permSel').value));
+
+function setNewMode(on) {
+  state.newMode = on;
+  $('newCwd').classList.toggle('hidden', !on);
+  if (on && !$('newCwd').value) $('newCwd').value = (state.tree && state.tree.cwd) || (state.current && state.current.cwd) || '';
+  renderComposer();
+}
+$('newBtn').addEventListener('click', () => {
+  setNewMode(true);
+  $('followSession').checked = false;
+  $('input').focus();
+});
+
+function ctxTurn() {
+  if (!state.tree) return null;
+  const id = state.ctx || (state.tree.turns.find(t => t.current) || {}).id;
+  return state.tree.turns.find(t => t.id === id) || null;
+}
+
+function renderComposer() {
+  const chip = $('ctxChip');
+  if (state.newMode) {
+    chip.textContent = '新對話 @';
+    chip.classList.add('custom');
+    $('ctxReset').classList.remove('hidden');
+  } else {
+    const t = ctxTurn();
+    chip.textContent = t ? `${state.ctx ? '從這裡接續' : '接續最新'}：${oneLine(t.kind === 'root' ? '（開頭）' : t.text)}` : '尚未選擇對話';
+    chip.title = t ? t.text : '';
+    chip.classList.toggle('custom', !!state.ctx);
+    $('ctxReset').classList.toggle('hidden', !state.ctx);
+  }
+  // 執行狀態
+  const tree = state.tree;
+  const st = tree ? tree.status : {};
+  const running = Object.entries(st).filter(([, v]) => v.running);
+  const line = $('statusLine');
+  line.classList.remove('err');
+  $('stopBtn').classList.toggle('hidden', running.length === 0);
+  if (running.length) {
+    const secs = Math.round((Date.now() - running[0][1].since) / 1000);
+    line.innerHTML = `<span class="spin">◐</span> Claude 執行中（${running.map(([id]) => sessionLabel(id)).join('、')}，${secs} 秒）`;
+  } else if (state.watching && st[state.watching]) {
+    const r = st[state.watching];
+    if (r.error) { line.textContent = '✗ ' + oneLine(r.error, 200); line.classList.add('err'); }
+    else if (r.stopped) line.textContent = '已停止';
+    else line.textContent = `✓ 完成${r.cost ? `（$${r.cost.toFixed(4)}）` : ''}`;
+    if (r.denials && r.denials.length) {
+      line.textContent += ` · 有 ${r.denials.length} 個工具被權限擋下：${oneLine(r.denials.join('；'), 120)}（可改權限模式後再試）`;
+      line.classList.add('err');
+    }
+  } else line.textContent = '';
+}
+setInterval(() => { if (state.tree && Object.values(state.tree.status).some(v => v.running)) renderComposer(); }, 1000);
+
+$('ctxReset').addEventListener('click', () => {
+  state.ctx = null;
+  setNewMode(false);
+  renderTree(); renderComposer();
+});
+
 $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     $('composer').requestSubmit();
   }
 });
+
+$('stopBtn').addEventListener('click', async () => {
+  const st = state.tree ? state.tree.status : {};
+  for (const [id, v] of Object.entries(st)) if (v.running) await post(groupUrl('stop'), { sessionId: id }).catch(() => {});
+});
+
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = $('input').value.trim();
   if (!text) return;
-  const paneId = currentPane();
-  if (paneId === null) { composeMsg('請先選擇要送到哪個 WezTerm 分頁', true); return; }
+  const opts = { text, model: $('modelSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {
-    await post('send', { paneId, text });
-    $('input').value = '';
-    composeMsg('已送出');
-    $('followNode').checked = true;
-  } catch (err) { composeMsg('送出失敗：' + err.message, true); }
+    if (state.newMode) {
+      const cwd = $('newCwd').value.trim();
+      const d = await post('/api/new', { ...opts, cwd });
+      $('input').value = '';
+      toast('已開始新對話…');
+      await openWhenReady(d.sessionId);
+    } else {
+      if (!state.current) throw new Error('請先選擇對話');
+      const d = await post(groupUrl('send'), { ...opts, from: state.ctx || undefined });
+      $('input').value = '';
+      state.watching = d.sessionId;
+      if (d.forked) toast('已從這個節點分岔出新的 session，回覆會出現在新分支上', 4500);
+      state.ctx = null;
+      $('followNode').checked = true;
+      renderTree(); renderComposer();
+    }
+  } catch (err) { toast('送出失敗：' + err.message, 6000); }
   finally { $('sendBtn').disabled = false; $('input').focus(); }
 });
 
-// ---------- 分岔 ----------
-function updateDetailActions() {
-  const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
-  const canFork = !!t && t.kind !== 'root';
-  $('forkBtn').disabled = !canFork;
-  const onActive = !!t && t.active && t.kind !== 'root' && t.kind !== 'compact';
-  const offMsg = '這個節點不在目前分支上，Claude Code 的回溯選單選不到，請用「分岔到新分頁」';
-  $('rewindBtn').disabled = !onActive;
-  $('rewindBtn').title = onActive ? '在原分頁回溯到這個回合結束時，之後的新提問會從這裡長出分支' : offMsg;
-  $('editBtn').disabled = !(onActive && t.kind === 'prompt');
-  $('editBtn').title = onActive ? '在原分頁回到這個提問之前，原文字會放回終端機輸入框讓你修改' : offMsg;
+// 新對話的 session 檔要等 claude 寫入第一筆才查得到。
+async function openWhenReady(sessionId) {
+  for (let i = 0; i < 60; i++) {
+    const r = await fetch(`/api/find?session=${encodeURIComponent(sessionId)}`);
+    if (r.ok) {
+      const { group } = await r.json();
+      await loadGroups();
+      const g = state.groups.find(x => x.key === group) || { key: group, title: '新對話', cwd: '', sessions: [sessionId] };
+      openGroup(g);
+      state.watching = sessionId;
+      return;
+    }
+    await new Promise(res => setTimeout(res, 700));
+  }
+  toast('新對話一直沒有出現，請檢查工作目錄或 claude 是否能執行', 6000);
 }
-
-$('forkBtn').addEventListener('click', async () => {
-  const turnId = state.selected;
-  if (!turnId) return;
-  $('forkBtn').disabled = true;
-  toast('正在建立分岔並開新分頁…');
-  try {
-    const d = await post('fork', { turnId, paneId: currentPane() });
-    toast('已在 WezTerm 新分頁開啟分岔對話，可以直接在下方輸入接續提問', 5000);
-    $('followSession').checked = false;
-    await loadSessions();
-    const s = state.sessions.find(x => x.id === d.session.id) || { ...d.session, mtime: Date.now() };
-    openSession(s);
-  } catch (e) { toast('分岔失敗：' + e.message, 6000); }
-  finally { updateDetailActions(); }
-});
-
-async function doRewind(mode) {
-  const turnId = state.selected;
-  const paneId = currentPane();
-  if (!turnId) return;
-  if (paneId === null) { toast('請先在下方選擇這個 session 所在的 WezTerm 分頁'); return; }
-  $('rewindBtn').disabled = $('editBtn').disabled = true;
-  toast('正在原分頁執行回溯，請勿操作終端機…', 15000);
-  try {
-    const d = await post('rewind', { turnId, paneId, mode });
-    toast(d.message || '已回溯', 5000);
-    $('followNode').checked = true;
-    if (mode === 'continue') $('input').focus();
-  } catch (e) { toast('回溯失敗：' + e.message, 8000); }
-  finally { updateDetailActions(); }
-}
-$('rewindBtn').addEventListener('click', () => doRewind('continue'));
-$('editBtn').addEventListener('click', () => doRewind('edit'));
 
 // ---------- 啟動 ----------
 (async function init() {
   applyView();
-  const m = location.hash.slice(1).split('/');
-  if (m.length === 2) $('followSession').checked = false;
-  await loadSessions();
-  if (m.length === 2) {
-    const s = state.sessions.find(x => x.project === m[0] && x.id === m[1]);
-    if (s) { $('followSession').checked = false; openSession(s); }
+  renderComposer();
+  const key = location.hash.slice(1);
+  if (key) $('followSession').checked = false;
+  await loadGroups();
+  if (key && (!state.current || state.current.key !== key)) {
+    const g = state.groups.find(x => x.key === key);
+    if (g) openGroup(g);
   }
-  setInterval(loadSessions, 3000);
+  setInterval(loadGroups, 3000);
 })();
