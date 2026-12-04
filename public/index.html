@@ -14,21 +14,16 @@
     <div id="sessSub" class="muted"></div>
   </div>
   <button id="newBtn" title="在指定資料夾開一個全新的對話">＋ 新對話</button>
-  <label class="chk" title="自動切換到最近有更新的對話群組">
-    <input type="checkbox" id="followSession" checked> 跟隨最新對話
-  </label>
-  <label class="chk" title="有新回合時自動捲到最新節點">
-    <input type="checkbox" id="followNode" checked> 跟隨最新回合
-  </label>
   <label class="chk" title="隱藏不在目前分支上的節點">
     <input type="checkbox" id="onlyActive"> 只看目前分支
   </label>
-  <button id="fitBtn" title="回到最新節點">⌖</button>
+  <button id="fitBtn" title="回到最新節點，並恢復自動跟隨">⌖</button>
   <span id="live" class="live" title="即時連線狀態"></span>
 </header>
 
 <div class="main">
   <aside id="side" class="side">
+    <div id="sideResizer" class="resizer right" title="拖拉調整寬度（雙擊恢復預設）"></div>
     <input id="filter" type="search" placeholder="搜尋對話…">
     <ul id="sessList"></ul>
   </aside>

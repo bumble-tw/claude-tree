@@ -7,6 +7,7 @@ const state = {
   view: { x: 40, y: 30, k: 1 }, lastCurrentId: null,
   ctx: null,        // 指定接續的回合 id；null = 最新回合
   newMode: false,   // 正在建立新對話
+  followLive: true, // 有新回合時自動捲過去；手動平移或縮放後暫停，按 ⌖ 或送出後恢復
   watching: null,   // 剛送出的 session id（顯示它的執行結果）
 };
 
@@ -80,10 +81,6 @@ const groupUrl = (action) => `/api/group/${encodeURIComponent(state.current.key)
 async function loadGroups() {
   try { state.groups = await (await fetch('/api/groups')).json(); } catch { return; }
   renderGroupList();
-  if ($('followSession').checked && state.groups[0] && !state.newMode) {
-    const top = state.groups[0];
-    if (!state.current || state.current.key !== top.key) openGroup(top);
-  }
 }
 
 function renderGroupList() {
@@ -100,7 +97,6 @@ $('sessList').addEventListener('click', (e) => {
   const li = e.target.closest('li');
   const g = li && state.groups.find(x => x.key === li.dataset.key);
   if (!g) return;
-  $('followSession').checked = false;  // 手動選擇就停止自動切換
   openGroup(g);
 });
 $('filter').addEventListener('input', renderGroupList);
@@ -111,6 +107,7 @@ function openGroup(g) {
   state.tree = null;
   state.selected = null;
   state.lastCurrentId = null;
+  state.followLive = true;
   state.ctx = null;
   state.watching = null;
   if (state.draftEl) state.draftEl.remove();
@@ -247,7 +244,7 @@ function renderTree() {
   if (cur && cur.id !== state.lastCurrentId) {
     const first = state.lastCurrentId === null;
     state.lastCurrentId = cur.id;
-    if (first || $('followNode').checked) focusNode(cur);
+    if (first || state.followLive) focusNode(cur);
   }
 }
 
@@ -345,7 +342,7 @@ async function sendDraft() {
     });
     state.watching = d.sessionId;
     state.ctx = null;
-    $('followNode').checked = true;
+    state.followLive = true;
     closeDraft();
     renderComposer();
     if (d.forked) toast('已開新分支（新的 session），回覆會出現在這條分支上', 4000);
@@ -357,10 +354,10 @@ async function sendDraft() {
 }
 $('onlyActive').addEventListener('change', renderTree);
 $('fitBtn').addEventListener('click', () => {
+  state.followLive = true;
   const el = document.querySelector('.node.current');
   if (el) focusNode({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), h: el.offsetHeight });
 });
-$('followSession').addEventListener('change', () => { if ($('followSession').checked) loadGroups(); });
 $('toggleSide').addEventListener('click', () => $('side').classList.toggle('hidden'));
 
 // ---------- 平移 / 縮放 ----------
@@ -379,6 +376,7 @@ window.addEventListener('pointermove', (e) => {
   const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
   if (!dragMoved && Math.hypot(dx, dy) < 4) return;
   dragMoved = true;
+  state.followLive = false;
   $('canvas').classList.add('drag');
   state.view.x = drag.x + dx; state.view.y = drag.y + dy;
   applyView();
@@ -391,6 +389,7 @@ window.addEventListener('pointerup', () => {
 $('canvas').addEventListener('wheel', (e) => {
   if (e.target.closest('.draftcard textarea')) return;  // 讓草稿卡裡的文字可以捲動
   e.preventDefault();
+  state.followLive = false;
   if (e.ctrlKey) {
     const r = $('canvas').getBoundingClientRect();
     const mx = e.clientX - r.left, my = e.clientY - r.top;
@@ -480,39 +479,39 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && document.activeElement !== $('input') && !e.target.closest('.draftcard')) closeDetail();
 });
 
-// ---------- 右側面板拖拉寬度 ----------
-const DETAIL_W = 460;
-function setDetailWidth(w) {
-  const max = Math.max(320, window.innerWidth - 420);
-  w = Math.min(max, Math.max(280, Math.round(w)));
-  $('detail').style.width = w + 'px';
-  return w;
-}
-setDetailWidth(Number(store.get('ct.detailW', DETAIL_W)) || DETAIL_W);
-(() => {
-  const handle = $('detailResizer');
+// ---------- 左右面板拖拉寬度 ----------
+// side：拖把在右緣，往右拉變寬；detail：拖把在左緣，往左拉變寬。
+function makeResizable({ panel, handle, key, def, min, dir }) {
+  const set = (w) => {
+    const max = Math.max(min + 40, window.innerWidth - 420);
+    w = Math.min(max, Math.max(min, Math.round(w)));
+    $(panel).style.width = w + 'px';
+    return w;
+  };
+  set(Number(store.get(key, def)) || def);
+  const h = $(handle);
   let start = null;
-  handle.addEventListener('pointerdown', (e) => {
+  h.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    start = { x: e.clientX, w: $('detail').offsetWidth };
-    handle.setPointerCapture(e.pointerId);
-    handle.classList.add('dragging');
+    start = { x: e.clientX, w: $(panel).offsetWidth };
+    h.setPointerCapture(e.pointerId);
+    h.classList.add('dragging');
     document.body.classList.add('resizing');
   });
-  handle.addEventListener('pointermove', (e) => {
-    if (start) setDetailWidth(start.w - (e.clientX - start.x));
-  });
+  h.addEventListener('pointermove', (e) => { if (start) set(start.w + dir * (e.clientX - start.x)); });
   const end = () => {
     if (!start) return;
     start = null;
-    handle.classList.remove('dragging');
+    h.classList.remove('dragging');
     document.body.classList.remove('resizing');
-    store.set('ct.detailW', String($('detail').offsetWidth));
+    store.set(key, String($(panel).offsetWidth));
   };
-  handle.addEventListener('pointerup', end);
-  handle.addEventListener('pointercancel', end);
-  handle.addEventListener('dblclick', () => store.set('ct.detailW', String(setDetailWidth(DETAIL_W))));
-})();
+  h.addEventListener('pointerup', end);
+  h.addEventListener('pointercancel', end);
+  h.addEventListener('dblclick', () => store.set(key, String(set(def))));
+}
+makeResizable({ panel: 'detail', handle: 'detailResizer', key: 'ct.detailW', def: 460, min: 280, dir: -1 });
+makeResizable({ panel: 'side', handle: 'sideResizer', key: 'ct.sideW', def: 290, min: 180, dir: 1 });
 
 // ---------- 輸入框 ----------
 $('modelSel').value = store.get('ct.model', '');
@@ -530,7 +529,6 @@ function setNewMode(on) {
 }
 $('newBtn').addEventListener('click', () => {
   setNewMode(true);
-  $('followSession').checked = false;
   $('input').focus();
 });
 
@@ -707,7 +705,7 @@ $('composer').addEventListener('submit', async (e) => {
       state.watching = d.sessionId;
       if (d.forked) toast('已從這個節點分岔出新的 session，回覆會出現在新分支上', 4500);
       state.ctx = null;
-      $('followNode').checked = true;
+      state.followLive = true;
       renderTree(); renderComposer();
     }
   } catch (err) { toast('送出失敗：' + err.message, 6000); }
@@ -736,11 +734,9 @@ async function openWhenReady(sessionId) {
   applyView();
   renderComposer();
   const key = location.hash.slice(1);
-  if (key) $('followSession').checked = false;
   await loadGroups();
-  if (key && (!state.current || state.current.key !== key)) {
-    const g = state.groups.find(x => x.key === key);
-    if (g) openGroup(g);
-  }
+  // 開啟網址指定的群組，沒有的話開最近更新的那個
+  const g = (key && state.groups.find(x => x.key === key)) || state.groups[0];
+  if (g && !state.current) openGroup(g);
   setInterval(loadGroups, 3000);
 })();
