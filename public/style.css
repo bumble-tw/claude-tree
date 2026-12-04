@@ -287,3 +287,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .node.tagoff { opacity: .28; }
 .node.tagon { box-shadow: 0 0 0 2px var(--cmd); }
 #tagFilter { font: inherit; font-size: 12.5px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; max-width: 160px; }
+
+/* session 正在終端機中開著 */
+.node .tag.ext { color: var(--cmd); border-color: color-mix(in srgb, var(--cmd) 45%, transparent); }

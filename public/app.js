@@ -205,7 +205,9 @@ function renderTree() {
     const tags = n.leaves.map(id => {
       const st = tree.status[id];
       const run = st && st.running;
-      return (multi || run) ? `<span class="tag ${run ? 'run' : ''}" title="session ${esc(id)}">${run ? '⏳ ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ''}</span>` : '';
+      const ext = st && st.external;
+      const extTitle = ext ? ` · 正在 ${ext.entrypoint === 'claude-vscode' ? 'VS Code' : '終端機'} 中開著（pid ${ext.pid}）` : '';
+      return (multi || run || ext) ? `<span class="tag ${run ? 'run' : ''} ${ext ? 'ext' : ''}" title="session ${esc(id)}${extTitle}">${run ? '⏳ ' : ext ? '🖥 ' : ''}${sessionLabel(id)}${run ? ' 執行中' : ext ? ' 終端機' : ''}</span>` : '';
     }).join('');
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
@@ -447,20 +449,23 @@ async function sendDraft() {
   const ta = el.querySelector('textarea');
   const { text, images } = expandPaste(ta.value.trim(), state.draft.paste);
   if (!text.trim()) { ta.focus(); return; }
+  if (state.draft.sending) return;  // 連按 Enter 不重複送出
+  state.draft.sending = true;
   const btn = el.querySelector('[data-d="send"]');
   btn.disabled = true;
   el.querySelector('.hint').textContent = '送出中…';
   try {
     const d = await post(groupUrl('send'), {
-      text, images, from: state.draft.from, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
+      text, images, from: state.draft.from, branch: true, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
     });
     state.watching = d.sessionId;
     state.ctx = null;
     state.followLive = true;
     closeDraft();
     renderComposer();
-    if (d.forked) toast('已開新分支（新的 session），回覆會出現在這條分支上', 4000);
+    if (d.forked) toast(forkMsg(d, '已開新分支（新的 session），回覆會出現在這條分支上'), 5000);
   } catch (err) {
+    if (state.draft) state.draft.sending = false;
     btn.disabled = false;
     el.querySelector('.hint').textContent = '';
     toast('送出失敗：' + err.message, 6000);
@@ -949,11 +954,21 @@ function clearComposer() {
   renderComposerAttach();
 }
 
+let composerSending = false;
+function forkMsg(d, fallback) {
+  return d.reason === 'external'
+    ? '這個 session 正在終端機（WezTerm／VS Code）中開著，為避免兩邊同時寫入同一個檔案，已分岔成新的 session'
+    : fallback;
+}
+
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (composerSending) return;  // 連按 Enter 不重複送出
   const { text, images } = expandPaste($('input').value.trim(), composerPaste);
   if (!text.trim()) return;
-  if (!images.length && await isInfoCommand(text)) { clearComposer(); closeCmdMenu(); return showInfo(text); }
+  composerSending = true;
+  try { if (!images.length && await isInfoCommand(text)) { composerSending = false; clearComposer(); closeCmdMenu(); return showInfo(text); } }
+  catch { /* 讀不到指令清單就當一般訊息 */ }
   const opts = { text, images, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {
@@ -968,13 +983,13 @@ $('composer').addEventListener('submit', async (e) => {
       const d = await post(groupUrl('send'), { ...opts, from: state.ctx || undefined });
       clearComposer();
       state.watching = d.sessionId;
-      if (d.forked) toast('已從這個節點分岔出新的 session，回覆會出現在新分支上', 4500);
+      if (d.forked) toast(forkMsg(d, '已從這個節點分岔出新的 session，回覆會出現在新分支上'), 5000);
       state.ctx = null;
       state.followLive = true;
       renderTree(); renderComposer();
     }
   } catch (err) { toast('送出失敗：' + err.message, 6000); }
-  finally { $('sendBtn').disabled = false; $('input').focus(); }
+  finally { composerSending = false; $('sendBtn').disabled = false; $('input').focus(); }
 });
 
 // 新對話的 session 檔要等 claude 寫入第一筆才查得到。

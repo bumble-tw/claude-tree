@@ -14,6 +14,29 @@ const annotations = require('./lib/annotations');
 
 const PORT = Number(process.env.PORT) || 4317;
 const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
+// Claude Code 每個執行中的程序會在這裡留一個 <pid>.json（含 sessionId），用來判斷 session 是否在別處開著
+const LIVE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+let liveCache = { at: 0, map: new Map() };
+// 在別的終端機（WezTerm、VS Code…）開著的 session：sessionId -> { pid, entrypoint, status }
+function liveElsewhere() {
+  if (Date.now() - liveCache.at < 2000) return liveCache.map;
+  const map = new Map();
+  const mine = runner.ownPids();
+  let files = [];
+  try { files = fs.readdirSync(LIVE_DIR).filter(f => /^\d+\.json$/.test(f)); } catch { /* 沒有這個資料夾 */ }
+  for (const f of files) {
+    let j;
+    try { j = JSON.parse(fs.readFileSync(path.join(LIVE_DIR, f), 'utf8')); } catch { continue; }
+    if (!j || !j.sessionId || !j.pid || mine.has(j.pid) || runner.isRunning(j.sessionId) || !pidAlive(j.pid)) continue;
+    map.set(j.sessionId, { pid: j.pid, entrypoint: j.entrypoint || '', status: j.status || '' });
+  }
+  liveCache = { at: Date.now(), map };
+  return map;
+}
 const PUBLIC = path.join(__dirname, 'public');
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -103,6 +126,12 @@ function getState(file) {
   return s;
 }
 
+function withExternal(st, ids) {
+  const live = liveElsewhere();
+  for (const id of ids) if (live.has(id)) st[id] = { ...(st[id] || { running: false }), external: live.get(id) };
+  return st;
+}
+
 function buildGroup(key) {
   const files = groupFiles(key);
   const sts = files.map(getState);
@@ -114,7 +143,7 @@ function buildGroup(key) {
       key, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
       sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
       latestSession: a.latest ? a.latest.id : null,
-      status: runner.status(ids),
+      status: withExternal(runner.status(ids), ids),
       turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     },
   };
@@ -210,6 +239,8 @@ function cleanImages(list) {
 }
 
 // 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
+const recentSends = new Map();  // 防止重複送出：`${群組}|${節點}|${內容}` -> 時間
+
 async function sendInGroup(key, body) {
   const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
   if (!text) throw Object.assign(new Error('沒有內容'), { code: 400 });
@@ -219,8 +250,23 @@ async function sendInGroup(key, body) {
   if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
   if (from === 'root') throw Object.assign(new Error('要從頭開始請用「新對話」'), { code: 400 });
 
+  // 同一段內容短時間內又送一次（連按 Enter、重複點擊）就擋下，避免一次開出兩個節點
+  const dupKey = `${key}|${from}|${text}`;
+  const lastAt = recentSends.get(dupKey);
+  if (lastAt && Date.now() - lastAt < 10000) throw Object.assign(new Error('剛剛已經送出相同的內容'), { code: 409 });
+
   const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
-  let target = byRecent.find(s => s.leaf === from && !runner.isRunning(s.id));
+  const atLeaf = byRecent.filter(s => s.leaf === from);
+  // 這條分支正在回覆中：沒有明確要開分支（節點上的「⑂ 新分支」）就不要偷偷分岔
+  if (!body.branch && atLeaf.length && atLeaf.every(s => runner.isRunning(s.id))) {
+    throw Object.assign(new Error('這條分支正在回覆中，請等它完成或按「停止」；要另開分支請用節點上的「⑂ 新分支」'), { code: 409 });
+  }
+  // 在終端機開著的 session 不能同時從這裡寫入，否則兩邊會各自接在自己記得的位置，檔案裡憑空長出分支
+  const live = liveElsewhere();
+  let target = atLeaf.find(s => !runner.isRunning(s.id) && !live.has(s.id));
+  const reason = !target && atLeaf.some(s => live.has(s.id)) ? 'external' : (!target ? 'branch' : null);
+  recentSends.set(dupKey, Date.now());
+  for (const [k, t] of recentSends) if (Date.now() - t > 60000) recentSends.delete(k);
   let forked = false;
   if (!target) {
     const src = byRecent.find(s => s.records.has(from));
@@ -229,8 +275,10 @@ async function sendInGroup(key, body) {
     target = getState(f.file);
     forked = true;
   }
-  runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...opts });
-  return { sessionId: target.id, forked };
+  try {
+    runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...opts });
+  } catch (e) { recentSends.delete(dupKey); throw e; }
+  return { sessionId: target.id, forked, reason: forked ? reason : null };
 }
 
 // 查詢類指令（/usage、/context…）：在不存檔的分身裡執行，只回傳輸出文字。
