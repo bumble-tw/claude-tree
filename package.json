@@ -1,0 +1,12 @@
+{
+  "name": "claude-tree",
+  "version": "0.1.0",
+  "description": "把 Claude Code session 對話投射成分支樹（唯讀、即時）",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "app": "node launch.js"
+  },
+  "engines": { "node": ">=18" }
+}
