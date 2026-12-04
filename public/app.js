@@ -115,7 +115,6 @@ function openGroup(g) {
     if (state.ctx && !state.tree.turns.some(t => t.id === state.ctx)) state.ctx = null;
     renderTree();
     renderComposer();
-    updateDetailActions();
     if (state.selected) refreshDetailIfLive();
   });
   es.onopen = () => $('live').classList.add('on');
@@ -183,10 +182,14 @@ function renderTree() {
     }).join('');
     const badge = n.branches > 1 ? `<span class="badge" title="此處有 ${n.branches} 條分支">⑂ ${n.branches}</span>` : '';
     const icon = n.kind === 'compact' ? '⇣ ' : n.kind === 'root' ? '◎ ' : '';
+    const acts = n.kind === 'root' ? '' : `<div class="acts">
+        <button class="act-continue" data-act="continue" title="從這個回合之後接續（不是最新回合時會自動分岔出新 session）">＋ 接續</button>
+        ${n.kind === 'prompt' ? '<button data-act="edit" title="回到這個提問之前，把原文字放進輸入框修改後重問">✎ 重問</button>' : ''}
+      </div>`;
     return `<div class="${cls}" data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px">
       ${badge}<div class="q">${icon}${esc(n.text)}</div>
       ${n.reply ? `<div class="a">${esc(n.reply.replace(/```\w*|[#*`]/g, '').replace(/\s+/g, ' '))}</div>` : ''}
-      ${foot}${tags ? `<div class="tags">${tags}</div>` : ''}</div>`;
+      ${foot}${tags ? `<div class="tags">${tags}</div>` : ''}${acts}</div>`;
   }).join('');
 
   const els = new Map([...$('nodes').children].map(el => [el.dataset.id, el]));
@@ -224,11 +227,38 @@ function focusNode(n) {
   applyView();
 }
 
+// 點節點 = 看內容 + 設定「從這裡接續」；節點上的按鈕各自處理。
 $('nodes').addEventListener('click', (e) => {
   const el = e.target.closest('.node');
   if (!el || dragMoved) return;
-  selectTurn(el.dataset.id);
+  const id = el.dataset.id;
+  const act = e.target.closest('[data-act]');
+  if (act && act.dataset.act === 'edit') { reAsk(id); return; }
+  if (id !== 'root') continueFrom(id, !act);
+  else { state.ctx = null; renderComposer(); }
+  selectTurn(id);
 });
+
+function continueFrom(id, quiet) {
+  state.ctx = id;
+  setNewMode(false);
+  renderTree(); renderComposer();
+  if (!quiet) $('input').focus();
+}
+
+async function reAsk(id) {
+  const t = state.tree && state.tree.turns.find(x => x.id === id);
+  if (!t) return;
+  if (t.parent === 'root') { toast('這是第一個提問，重問等於開新對話'); state.ctx = null; setNewMode(true); }
+  else { state.ctx = t.parent; setNewMode(false); }
+  renderTree(); renderComposer();
+  selectTurn(id);
+  try {
+    const d = await (await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`)).json();
+    $('input').value = d.text || t.text;
+  } catch { $('input').value = t.text; }
+  $('input').focus();
+}
 $('onlyActive').addEventListener('change', renderTree);
 $('fitBtn').addEventListener('click', () => {
   const el = document.querySelector('.node.current');
@@ -278,6 +308,21 @@ $('canvas').addEventListener('wheel', (e) => {
   applyView();
 }, { passive: false });
 
+// 右側面板打開後畫布變窄，把選取的節點（含下方按鈕）平移回可見範圍。
+function ensureVisible(el) {
+  const c = $('canvas').getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const pad = 24;
+  let dx = 0, dy = 0;
+  if (r.right + pad > c.right) dx = c.right - pad - r.right;
+  if (r.left + dx - pad < c.left) dx = c.left + pad - r.left;
+  if (r.bottom + 20 + pad > c.bottom) dy = c.bottom - pad - 20 - r.bottom;
+  if (r.top + dy - pad < c.top) dy = c.top + pad - r.top;
+  if (!dx && !dy) return;
+  state.view.x += dx; state.view.y += dy;
+  applyView();
+}
+
 // ---------- 詳細內容 ----------
 let detailSig = '';
 async function selectTurn(id) {
@@ -286,7 +331,7 @@ async function selectTurn(id) {
   const el = document.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
   if (el) el.classList.add('sel');
   $('detail').classList.remove('hidden');
-  updateDetailActions();
+  if (el) ensureVisible(el);
   $('detailBody').innerHTML = '<div class="muted">載入中…</div>';
   await loadDetail(id, true);
 }
@@ -336,30 +381,39 @@ function closeDetail() {
 $('closeDetail').addEventListener('click', closeDetail);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement !== $('input')) closeDetail(); });
 
-function updateDetailActions() {
-  const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
-  $('continueBtn').disabled = !t || t.kind === 'root';
-  $('editBtn').disabled = !t || t.kind !== 'prompt';
+// ---------- 右側面板拖拉寬度 ----------
+const DETAIL_W = 460;
+function setDetailWidth(w) {
+  const max = Math.max(320, window.innerWidth - 420);
+  w = Math.min(max, Math.max(280, Math.round(w)));
+  $('detail').style.width = w + 'px';
+  return w;
 }
-
-$('continueBtn').addEventListener('click', () => {
-  state.ctx = state.selected;
-  setNewMode(false);
-  renderTree(); renderComposer();
-  $('input').focus();
-});
-$('editBtn').addEventListener('click', () => {
-  const t = state.tree.turns.find(x => x.id === state.selected);
-  if (!t) return;
-  state.ctx = t.parent === 'root' ? null : t.parent;
-  if (t.parent === 'root') { toast('這是第一個提問，重問等於新對話'); setNewMode(true); }
-  else setNewMode(false);
-  fetch(groupUrl('turn') + `?id=${encodeURIComponent(t.id)}`).then(r => r.json()).then(d => {
-    $('input').value = d.text || t.text;
-    $('input').focus();
+setDetailWidth(Number(store.get('ct.detailW', DETAIL_W)) || DETAIL_W);
+(() => {
+  const handle = $('detailResizer');
+  let start = null;
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    start = { x: e.clientX, w: $('detail').offsetWidth };
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add('dragging');
+    document.body.classList.add('resizing');
   });
-  renderTree(); renderComposer();
-});
+  handle.addEventListener('pointermove', (e) => {
+    if (start) setDetailWidth(start.w - (e.clientX - start.x));
+  });
+  const end = () => {
+    if (!start) return;
+    start = null;
+    handle.classList.remove('dragging');
+    document.body.classList.remove('resizing');
+    store.set('ct.detailW', String($('detail').offsetWidth));
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+  handle.addEventListener('dblclick', () => store.set('ct.detailW', String(setDetailWidth(DETAIL_W))));
+})();
 
 // ---------- 輸入框 ----------
 $('modelSel').value = store.get('ct.model', '');
