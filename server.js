@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const { SessionState, assemble, turnDetail } = require('./lib/parse');
 const { forkSession } = require('./lib/fork');
 const runner = require('./lib/runner');
+const commands = require('./lib/commands');
 
 const PORT = Number(process.env.PORT) || 4317;
 const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
@@ -126,6 +127,19 @@ function json(res, code, obj) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
+// 前端用的函式庫直接從 node_modules 提供（不需連外網）
+const VENDOR = {
+  '/vendor/marked.js': path.join(__dirname, 'node_modules', 'marked', 'lib', 'marked.umd.js'),
+  '/vendor/purify.js': path.join(__dirname, 'node_modules', 'dompurify', 'dist', 'purify.min.js'),
+};
+function serveFile(res, file, type) {
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'Content-Type': type + '; charset=utf-8', 'Cache-Control': 'max-age=3600' });
+    res.end(data);
+  });
+}
+
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
   const file = path.normalize(path.join(PUBLIC, rel));
@@ -228,6 +242,8 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   try {
     if (p === '/api/groups') return json(res, 200, listGroups().slice(0, 200));
+    if (p === '/api/commands') return json(res, 200, commands.list(url.searchParams.get('cwd') || ''));
+    if (VENDOR[p]) return serveFile(res, VENDOR[p], 'text/javascript');
     if (p === '/api/new') return await handleAction(req, res, 'new');
     if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
       const id = url.searchParams.get('session');

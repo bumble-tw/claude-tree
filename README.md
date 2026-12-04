@@ -6,6 +6,7 @@
 
 ```bash
 cd ~/projects/claude-tree
+npm install     # 第一次
 npm run app     # 背景啟動伺服器，並用 Edge app 模式開獨立視窗
 # 或
 npm start       # 只啟動伺服器，自己開 http://localhost:4317
@@ -49,6 +50,19 @@ Claude Tree 本身就是對話介面：送出訊息時在背景執行 `claude -p
 | ＋ 新對話 | 在指定的工作目錄開一個全新的 session。 |
 | 停止 | 結束執行中的 claude（連同它啟動的子程序）。 |
 | 模型、權限 | 介面上無法逐一核准工具，所以要先選權限模式（預設 `auto`）。被擋下的工具會顯示在狀態列。 |
+
+### 「/」指令
+
+在輸入框開頭輸入 `/` 會列出可用的指令：你自己的 skill（標「我的」）、其他 skill，最後是內建指令。方向鍵選擇，Enter 或 Tab 帶入，Esc 關閉。
+
+- 清單以 Claude Code 啟動時回報的為準。每次從介面送出訊息都會更新快取（`~/.claude-tree/commands-cache.json`），所以新安裝的 skill 要送出一次才會出現。
+- 說明文字取自 `SKILL.md` 與 `commands/*.md`。
+- 只能在終端機用的互動式指令（`/clear`、`/model`、`/rewind`…）不會列出。
+- 指令的輸出（例如 `/context`）會顯示在該節點的內容裡。
+
+### Markdown
+
+右側內容用 marked（GFM：表格、清單、程式碼區塊）轉換，並經 DOMPurify 消毒；連結一律開新視窗。函式庫從本機 `node_modules` 提供，第一次使用前要先 `npm install`。
 
 ### Session 群組
 

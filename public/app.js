@@ -27,8 +27,22 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* 無法儲存就算了 */ } },
 };
 
-// 極簡 Markdown：程式碼區塊、行內程式碼、粗體、標題、段落。
+// Markdown：用 marked（GFM：表格、清單、程式碼區塊…）轉換，再用 DOMPurify 消毒。
+if (window.DOMPurify) {
+  // 連結一律開新視窗，避免把整個 app 視窗導走
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (node.tagName === 'A') { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); }
+  });
+}
 function md(src) {
+  if (window.marked && window.DOMPurify) {
+    try { return DOMPurify.sanitize(marked.parse(String(src), { gfm: true, breaks: true })); } catch { /* 改用簡易版 */ }
+  }
+  return mdLite(src);
+}
+
+// 備用的極簡 Markdown（函式庫載入失敗時）
+function mdLite(src) {
   const parts = String(src).split(/```[^\n]*\n?/);
   return parts.map((p, i) => {
     if (i % 2) return `<pre><code>${esc(p.replace(/\n$/, ''))}</code></pre>`;
@@ -349,7 +363,7 @@ async function loadDetail(id, scrollTop) {
   const parts = [];
   if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}</div>`);
   for (const it of d.items) {
-    if (it.t === 'text') parts.push(`<div class="msg text">${md(it.text)}</div>`);
+    if (it.t === 'text') parts.push(`<div class="msg text md">${md(it.raw ? it.text.replace(/\\/g, '\\\\') : it.text)}</div>`);
     else if (it.t === 'note') parts.push(`<div class="msg note">⚠ ${esc(it.text)}</div>`);
     else if (it.t === 'tool') {
       const err = it.result && it.result.error;
@@ -481,7 +495,100 @@ $('ctxReset').addEventListener('click', () => {
   renderTree(); renderComposer();
 });
 
+// ---------- 「/」指令自動完成 ----------
+const cmdState = { cwd: null, list: [], items: [], idx: 0, open: false, loading: null };
+
+async function loadCommands(cwd) {
+  cwd = cwd || '';
+  if (cmdState.cwd === cwd && cmdState.list.length) return;
+  cmdState.cwd = cwd;
+  const p = fetch(`/api/commands?cwd=${encodeURIComponent(cwd)}`).then(r => r.json()).then(d => {
+    if (cmdState.cwd === cwd) cmdState.list = d.commands || [];
+  }).catch(() => {});
+  cmdState.loading = p;
+  return p;
+}
+const composerCwd = () => (state.newMode ? $('newCwd').value.trim() : (state.tree && state.tree.cwd) || (state.current && state.current.cwd) || '');
+
+// 只在輸入框開頭輸入「/指令」時觸發（和 Claude Code 一樣）
+function slashQuery() {
+  const ta = $('input');
+  const before = ta.value.slice(0, ta.selectionStart);
+  const m = before.match(/^\/([^\s]*)$/);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function updateCmdMenu() {
+  const q = slashQuery();
+  if (q === null) return closeCmdMenu();
+  await loadCommands(composerCwd());
+  if (slashQuery() === null) return closeCmdMenu();
+  const scored = [];
+  for (const c of cmdState.list) {
+    const n = c.name.toLowerCase();
+    const base = n.includes(':') ? n.split(':').pop() : n;
+    const s = !q ? 2 : n.startsWith(q) || base.startsWith(q) ? 0 : n.includes(q) ? 1 : (c.desc || '').toLowerCase().includes(q) ? 3 : -1;
+    if (s >= 0) scored.push([s, c]);
+  }
+  scored.sort((a, b) => a[0] - b[0]);
+  cmdState.items = scored.map(x => x[1]).slice(0, 80);
+  if (cmdState.idx >= cmdState.items.length) cmdState.idx = 0;
+  cmdState.open = true;
+  renderCmdMenu();
+}
+
+function renderCmdMenu() {
+  const ul = $('cmdMenu');
+  ul.classList.remove('hidden');
+  if (!cmdState.items.length) {
+    ul.innerHTML = '<li class="empty-row">沒有符合的指令（對話送出一次後，清單會更新成完整版本）</li>';
+    return;
+  }
+  const kindName = { skill: 'skill', command: '指令', builtin: '內建' };
+  ul.innerHTML = cmdState.items.map((c, i) => `<li data-i="${i}" class="${i === cmdState.idx ? 'on' : ''}" title="${esc(c.desc)}">
+      <span class="n">/${esc(c.name)}</span><span class="d">${esc(c.desc)}</span><span class="k">${c.local ? '我的' : kindName[c.kind] || ''}</span></li>`).join('');
+  const on = ul.querySelector('li.on');
+  if (on) on.scrollIntoView({ block: 'nearest' });
+}
+
+function closeCmdMenu() {
+  cmdState.open = false;
+  cmdState.idx = 0;
+  $('cmdMenu').classList.add('hidden');
+}
+
+function applyCmd(c) {
+  const ta = $('input');
+  const rest = ta.value.slice(ta.selectionStart).replace(/^\S*/, '');
+  ta.value = `/${c.name} ${rest.replace(/^\s+/, '')}`;
+  const pos = c.name.length + 2;
+  ta.setSelectionRange(pos, pos);
+  closeCmdMenu();
+  ta.focus();
+}
+
+$('cmdMenu').addEventListener('mousedown', (e) => {
+  const li = e.target.closest('li[data-i]');
+  if (!li) return;
+  e.preventDefault();  // 不讓輸入框失去焦點
+  applyCmd(cmdState.items[Number(li.dataset.i)]);
+});
+$('input').addEventListener('input', updateCmdMenu);
+$('input').addEventListener('click', updateCmdMenu);
+$('input').addEventListener('blur', () => setTimeout(closeCmdMenu, 150));
+
 $('input').addEventListener('keydown', (e) => {
+  if (cmdState.open && !e.isComposing && e.keyCode !== 229) {
+    const n = cmdState.items.length;
+    if (e.key === 'ArrowDown' && n) { e.preventDefault(); cmdState.idx = (cmdState.idx + 1) % n; renderCmdMenu(); return; }
+    if (e.key === 'ArrowUp' && n) { e.preventDefault(); cmdState.idx = (cmdState.idx - 1 + n) % n; renderCmdMenu(); return; }
+    if ((e.key === 'Enter' || e.key === 'Tab') && n && !e.shiftKey) {
+      const c = cmdState.items[cmdState.idx];
+      // 已經完整輸入指令名稱時，Enter 直接送出
+      if (!(e.key === 'Enter' && slashQuery() === c.name.toLowerCase())) { e.preventDefault(); applyCmd(c); return; }
+    }
+    if (e.key === 'Escape') { e.preventDefault(); closeCmdMenu(); return; }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     $('composer').requestSubmit();

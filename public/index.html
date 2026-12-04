@@ -64,6 +64,7 @@
         </select>
       </div>
       <div class="row">
+        <ul id="cmdMenu" class="cmd-menu hidden" role="listbox"></ul>
         <textarea id="input" rows="2" placeholder="輸入訊息，Enter 送出、Shift+Enter 換行"></textarea>
         <div class="btns">
           <button type="submit" id="sendBtn">送出</button>
@@ -84,6 +85,8 @@
     <div id="detailBody" class="detail-body"></div>
   </aside>
 </div>
+<script src="vendor/marked.js"></script>
+<script src="vendor/purify.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

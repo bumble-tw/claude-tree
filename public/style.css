@@ -136,3 +136,33 @@ details.tool .lbl { font-size: 11px; color: var(--muted); margin-top: 4px; }
 .resizer { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; }
 .resizer:hover, .resizer.dragging { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 body.resizing { cursor: col-resize; user-select: none; }
+
+/* ---- Markdown ---- */
+.md { line-height: 1.65; }
+.md > :first-child { margin-top: 0; }
+.md p, .md ul, .md ol, .md table, .md blockquote, .md pre { margin: 0 0 .75em; }
+.md ul, .md ol { padding-left: 1.4em; }
+.md li { margin: .15em 0; }
+.md li > p { margin: 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5 { margin: 1em 0 .4em; line-height: 1.35; }
+.md h1 { font-size: 18px; } .md h2 { font-size: 16.5px; } .md h3 { font-size: 15px; } .md h4, .md h5 { font-size: 14px; }
+.md table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; font-size: 13px; }
+.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--panel2); font-weight: 600; }
+.md blockquote { border-left: 3px solid var(--accent); padding: 2px 10px; color: var(--muted); }
+.md hr { border: none; border-top: 1px solid var(--line); margin: 1em 0; }
+.md a { color: var(--accent); }
+.md img { max-width: 100%; }
+.md input[type=checkbox] { margin-right: 4px; }
+
+/* ---- 「/」指令選單 ---- */
+.composer .row { position: relative; }
+.cmd-menu { position: absolute; left: 0; bottom: calc(100% + 6px); width: min(560px, 100%); max-height: 300px; overflow: auto;
+  margin: 0; padding: 4px; list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 6px 20px rgb(0 0 0 / .18); z-index: 20; }
+.cmd-menu li { padding: 5px 9px; border-radius: 6px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; }
+.cmd-menu li.on { background: var(--accent-soft); }
+.cmd-menu .n { font-family: Consolas, monospace; color: var(--cmd); white-space: nowrap; }
+.cmd-menu .d { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.cmd-menu .k { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 0 5px; white-space: nowrap; }
+.cmd-menu .empty-row { color: var(--muted); font-size: 12px; cursor: default; }
