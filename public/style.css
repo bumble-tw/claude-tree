@@ -297,3 +297,26 @@ body.resizing { cursor: col-resize; user-select: none; }
 body.resizing-v { cursor: row-resize; user-select: none; }
 .node .f .tags { margin: 0 0 0 auto; flex-wrap: nowrap; }
 .node .f { align-items: center; }
+
+/* 新對話畫板 */
+.newboard { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; z-index: 4;
+  background: radial-gradient(circle at 50% 45%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 60%); cursor: default; }
+.newboard.hidden { display: none; }
+.nb-card { width: min(560px, 100%); background: var(--panel); border: 1.5px dashed var(--accent); border-radius: 14px; padding: 16px 18px 14px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.08); display: flex; flex-direction: column; gap: 6px; user-select: text; }
+.nb-head { font-weight: 600; color: var(--accent); margin-bottom: 4px; }
+.nb-label { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.nb-cwd, #nbText { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+.nb-cwd { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+#nbText { resize: vertical; min-height: 96px; max-height: 50vh; }
+.nb-cwd:focus, #nbText:focus { outline: none; border-color: var(--accent); }
+.nb-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.nb-foot span { flex: 1; font-size: 12px; }
+.nb-foot .primary { background: var(--accent); color: #fff; border-color: var(--accent); padding: 4px 16px; }
+.nb-foot button:disabled { opacity: .5; cursor: default; }
+#sessList li.newrow { border: 1.5px dashed var(--accent); }
+#sessList li.newrow .t { color: var(--accent); font-weight: 600; }
+#sessList .spin { display: inline-block; animation: spin 1s linear infinite; }
+.composer.newboard .row, .composer.newboard #statusLine, .composer.newboard #ctxReset { display: none; }
+.composer.newboard .target { margin-bottom: 0; }
+.composer.newboard #ctxChip { background: none; color: var(--muted); padding-left: 0; }

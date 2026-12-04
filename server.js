@@ -336,7 +336,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
       const id = url.searchParams.get('session');
       const s = listSessions().find(x => x.id === id);
-      return s ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
+      // 第一個提問還沒寫入前，群組代號是暫時的 s-…（之後會變成 g-…），先不要回傳；any=1 時接受暫時代號
+      const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
+      return ready ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
     }
     const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop|info)$/);
     if (m) {

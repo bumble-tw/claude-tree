@@ -6,7 +6,7 @@ const state = {
   groups: [], current: null, tree: null, es: null, selected: null,
   view: { x: 40, y: 30, k: 1 }, lastCurrentId: null,
   ctx: null,        // 指定接續的回合 id；null = 最新回合
-  newMode: false,   // 正在建立新對話
+  newBoard: null,   // 新對話畫板：{ prev, sending, sessionId }
   followLive: true, // 有新回合時自動捲過去；手動平移或縮放後暫停，按 ⌖ 或送出後恢復
   watching: null,   // 剛送出的 session id（顯示它的執行結果）
 };
@@ -86,8 +86,13 @@ async function loadGroups() {
 function renderGroupList() {
   const q = $('filter').value.trim().toLowerCase();
   const list = state.groups.filter(g => !q || (g.title + ' ' + g.cwd).toLowerCase().includes(q));
-  $('sessList').innerHTML = list.map(g => `
-    <li data-key="${esc(g.key)}" class="${state.current && state.current.key === g.key ? 'sel' : ''}">
+  const nb = state.newBoard;
+  const pending = nb ? `<li class="sel newrow" data-new="1">
+      <div class="t">＋ ${nb.sending ? esc(oneLine(nb.title || '新對話', 40)) : '新對話'}</div>
+      <div class="s">${nb.sending ? '<span class="spin">◐</span> 啟動中…' : '尚未送出'}</div>
+    </li>` : '';
+  $('sessList').innerHTML = pending + list.map(g => `
+    <li data-key="${esc(g.key)}" class="${!nb && state.current && state.current.key === g.key ? 'sel' : ''}">
       <div class="t">${esc(g.title)}</div>
       <div class="s">${esc(shortCwd(g.cwd))} · ${g.sessions.length > 1 ? `⑂ ${g.sessions.length} 個 session · ` : ''}${ago(g.mtime)}</div>
     </li>`).join('');
@@ -95,6 +100,7 @@ function renderGroupList() {
 
 $('sessList').addEventListener('click', (e) => {
   const li = e.target.closest('li');
+  if (li && li.dataset.new) { $('nbText').focus(); return; }
   const g = li && state.groups.find(x => x.key === li.dataset.key);
   if (!g) return;
   openGroup(g);
@@ -112,7 +118,7 @@ function openGroup(g) {
   state.watching = null;
   if (state.draftEl) state.draftEl.remove();
   state.draft = null; state.draftEl = null;
-  setNewMode(false);
+  closeNewBoard(false);
   closeDetail();
   history.replaceState(null, '', '#' + g.key);
   renderGroupList();
@@ -167,7 +173,7 @@ function sessionLabel(id) {
 
 function renderTree() {
   const tree = state.tree;
-  $('empty').style.display = tree && tree.turns.length > 1 ? 'none' : 'flex';
+  $('empty').style.display = state.newBoard || (tree && tree.turns.length > 1) ? 'none' : 'flex';
   if (!tree) return;
   const onlyActive = $('onlyActive').checked;
   let turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
@@ -283,7 +289,6 @@ $('nodes').addEventListener('click', (e) => {
 
 function continueFrom(id) {
   state.ctx = id;
-  setNewMode(false);
   renderTree(); renderComposer();
 }
 
@@ -295,8 +300,7 @@ async function reAsk(id) {
   if (t.parent === 'root') {
     // 第一個提問沒有上一個回合可接，重問等於開新對話
     toast('這是第一個提問，重問等於開新對話');
-    state.ctx = null; setNewMode(true);
-    $('input').value = text; $('input').focus();
+    openNewBoard({ cwd: state.tree.cwd, text });
     return;
   }
   openDraft(t.parent, text, id);
@@ -486,7 +490,7 @@ function applyView() {
 }
 let drag = null, dragMoved = false;
 $('canvas').addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || e.target.closest('.draftcard')) return;
+  if (e.button !== 0 || e.target.closest('.draftcard, #newBoard')) return;
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
 });
@@ -507,7 +511,7 @@ window.addEventListener('pointerup', () => {
   setTimeout(() => { dragMoved = false; }, 0);
 });
 $('canvas').addEventListener('wheel', (e) => {
-  if (e.target.closest('.draftcard textarea')) return;  // 讓草稿卡裡的文字可以捲動
+  if (e.target.closest('.draftcard textarea, #newBoard')) return;  // 讓草稿卡裡的文字可以捲動
   e.preventDefault();
   state.followLive = false;
   if (e.ctrlKey) {
@@ -775,15 +779,99 @@ $('effortSel').addEventListener('change', () => store.set('ct.effort', $('effort
 $('modelSel').addEventListener('change', () => store.set('ct.model', $('modelSel').value));
 $('permSel').addEventListener('change', () => store.set('ct.perm', $('permSel').value));
 
-function setNewMode(on) {
-  state.newMode = on;
-  $('newCwd').classList.toggle('hidden', !on);
-  if (on && !$('newCwd').value) $('newCwd').value = (state.tree && state.tree.cwd) || (state.current && state.current.cwd) || '';
-  renderComposer();
+// ---------- 新對話畫板：左側清單多一列，中間換成空白畫板＋起始卡片 ----------
+const nbPaste = newPasteStore();
+attachPaste($('nbText'), nbPaste, $('nbAttach'));
+
+function openNewBoard({ cwd, text } = {}) {
+  if (state.newBoard && state.newBoard.sending) { $('nbText').focus(); return; }
+  const prev = state.current;
+  if (state.es) { state.es.close(); state.es = null; }
+  if (state.draftEl) state.draftEl.remove();
+  state.draft = null; state.draftEl = null;
+  closeDetail();
+  state.newBoard = { prev, sending: false };
+  state.current = null; state.tree = null; state.ctx = null; state.watching = null;
+  $('nodes').innerHTML = ''; $('edges').innerHTML = ''; $('draftLayer').innerHTML = '';
+  // 最近用過的工作目錄（依更新時間）
+  const cwds = [...new Set(state.groups.map(g => g.cwd).filter(Boolean))];
+  $('cwdList').innerHTML = cwds.slice(0, 30).map(c => `<option value="${esc(c)}">`).join('');
+  $('nbCwd').value = cwd || (prev && prev.cwd) || cwds[0] || '';
+  $('nbText').value = text || '';
+  resetPaste(nbPaste);
+  $('nbAttach').classList.add('hidden');
+  $('nbSend').disabled = false;
+  $('nbCancel').disabled = false;
+  $('nbHint').textContent = '模型、effort、權限沿用下方的設定';
+  $('newBoard').classList.remove('hidden');
+  $('composer').classList.add('newboard');
+  $('sessTitle').textContent = '新對話';
+  $('sessSub').textContent = '尚未送出';
+  history.replaceState(null, '', '#');
+  renderGroupList(); renderTree(); renderComposer();
+  $(cwd || !$('nbCwd').value ? 'nbCwd' : 'nbText').focus();
+  if (text) $('nbText').focus();
 }
-$('newBtn').addEventListener('click', () => {
-  setNewMode(true);
-  $('input').focus();
+
+// reopen：取消時回到原本的對話
+function closeNewBoard(reopen) {
+  const nb = state.newBoard;
+  if (!nb) return;
+  state.newBoard = null;
+  $('newBoard').classList.add('hidden');
+  $('composer').classList.remove('newboard');
+  if (reopen) {
+    if (nb.prev) openGroup(nb.prev);
+    else { $('sessTitle').textContent = 'Claude Tree'; $('sessSub').textContent = ''; renderGroupList(); renderTree(); renderComposer(); }
+  }
+}
+
+async function startNewConversation() {
+  const nb = state.newBoard;
+  if (!nb || nb.sending) return;
+  const cwd = $('nbCwd').value.trim();
+  const { text, images } = expandPaste($('nbText').value.trim(), nbPaste);
+  if (!cwd) { $('nbCwd').focus(); toast('請先填工作目錄'); return; }
+  if (!text.trim()) { $('nbText').focus(); return; }
+  nb.sending = true;
+  nb.title = text;
+  $('nbSend').disabled = true;
+  $('nbCancel').disabled = true;
+  $('nbHint').innerHTML = '<span class="spin">◐</span> 啟動中…第一筆紀錄寫入後就會切換過去';
+  renderGroupList();
+  try {
+    const d = await post('/api/new', {
+      cwd, text, images, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value,
+    });
+    nb.sessionId = d.sessionId;
+    await openWhenReady(d.sessionId);
+    if (state.newBoard === nb) {  // 等太久沒出現：讓使用者可以再試
+      nb.sending = false;
+      $('nbSend').disabled = false;
+      $('nbCancel').disabled = false;
+      $('nbHint').textContent = '對話沒有出現，請檢查工作目錄後再試';
+      renderGroupList();
+    }
+  } catch (err) {
+    nb.sending = false;
+    $('nbSend').disabled = false;
+    $('nbCancel').disabled = false;
+    $('nbHint').textContent = '';
+    renderGroupList();
+    toast('開始對話失敗：' + err.message, 6000);
+  }
+}
+
+$('newBtn').addEventListener('click', () => openNewBoard());
+$('nbSend').addEventListener('click', startNewConversation);
+$('nbCancel').addEventListener('click', () => closeNewBoard(true));
+$('nbText').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); startNewConversation(); }
+  else if (e.key === 'Escape' && !(state.newBoard && state.newBoard.sending)) { e.preventDefault(); closeNewBoard(true); }
+});
+$('nbCwd').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $('nbText').focus(); }
+  else if (e.key === 'Escape' && !(state.newBoard && state.newBoard.sending)) { e.preventDefault(); closeNewBoard(true); }
 });
 
 function ctxTurn() {
@@ -794,10 +882,11 @@ function ctxTurn() {
 
 function renderComposer() {
   const chip = $('ctxChip');
-  if (state.newMode) {
-    chip.textContent = '新對話 @';
-    chip.classList.add('custom');
-    $('ctxReset').classList.remove('hidden');
+  if (state.newBoard) {
+    chip.textContent = '新對話的設定：';
+    chip.title = '';
+    chip.classList.remove('custom');
+    $('ctxReset').classList.add('hidden');
   } else {
     const t = ctxTurn();
     chip.textContent = t ? `${state.ctx ? '從這裡接續' : '接續最新'}：${oneLine(t.kind === 'root' ? '（開頭）' : t.text)}` : '尚未選擇對話';
@@ -830,7 +919,6 @@ setInterval(() => { if (state.tree && Object.values(state.tree.status).some(v =>
 
 $('ctxReset').addEventListener('click', () => {
   state.ctx = null;
-  setNewMode(false);
   renderTree(); renderComposer();
 });
 
@@ -847,7 +935,7 @@ async function loadCommands(cwd) {
   cmdState.loading = p;
   return p;
 }
-const composerCwd = () => (state.newMode ? $('newCwd').value.trim() : (state.tree && state.tree.cwd) || (state.current && state.current.cwd) || '');
+const composerCwd = () => (state.newBoard ? $('nbCwd').value.trim() : (state.tree && state.tree.cwd) || (state.current && state.current.cwd) || '');
 
 // 只在輸入框開頭輸入「/指令」時觸發（和 Claude Code 一樣）
 function slashQuery() {
@@ -957,8 +1045,8 @@ async function showInfo(text) {
   $('infoBody').innerHTML = '<div class="im-skel"><i></i><i></i><i></i></div>';
   $('infoPop').classList.remove('hidden');
   try {
-    const body = { text, from: state.ctx || undefined, cwd: state.newMode ? $('newCwd').value.trim() : undefined };
-    const d = await post(state.current && !state.newMode ? groupUrl('info') : '/api/info', body);
+    const body = { text, from: state.ctx || undefined, cwd: state.newBoard ? $('nbCwd').value.trim() : undefined };
+    const d = await post(state.current && !state.newBoard ? groupUrl('info') : '/api/info', body);
     if (seq !== infoSeq) return;
     if (d.text) renderInfo($('infoBody'), d.text);
     else $('infoBody').innerHTML = '<div class="muted">（沒有輸出）</div>';
@@ -1005,14 +1093,8 @@ $('composer').addEventListener('submit', async (e) => {
   const opts = { text, images, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {
-    if (state.newMode) {
-      const cwd = $('newCwd').value.trim();
-      const d = await post('/api/new', { ...opts, cwd });
-      clearComposer();
-      toast('已開始新對話…');
-      await openWhenReady(d.sessionId);
-    } else {
-      if (!state.current) throw new Error('請先選擇對話');
+    {
+      if (!state.current) throw new Error('請先選擇對話，或按「＋ 新對話」');
       const d = await post(groupUrl('send'), { ...opts, from: state.ctx || undefined });
       clearComposer();
       state.watching = d.sessionId;
@@ -1028,7 +1110,7 @@ $('composer').addEventListener('submit', async (e) => {
 // 新對話的 session 檔要等 claude 寫入第一筆才查得到。
 async function openWhenReady(sessionId) {
   for (let i = 0; i < 60; i++) {
-    const r = await fetch(`/api/find?session=${encodeURIComponent(sessionId)}`);
+    const r = await fetch(`/api/find?session=${encodeURIComponent(sessionId)}${i >= 50 ? '&any=1' : ''}`);
     if (r.ok) {
       const { group } = await r.json();
       await loadGroups();

@@ -37,6 +37,22 @@
         <div id="draftLayer"></div>
       </div>
       <div id="empty" class="empty">選擇左側的對話，或按「＋ 新對話」開始。</div>
+      <div id="newBoard" class="newboard hidden">
+        <div class="nb-card">
+          <div class="nb-head">◎ 新對話</div>
+          <label class="nb-label" for="nbCwd">工作目錄</label>
+          <input id="nbCwd" class="nb-cwd" list="cwdList" placeholder="例如 C:\Users\me\projects\app" spellcheck="false">
+          <datalist id="cwdList"></datalist>
+          <label class="nb-label" for="nbText">第一個問題</label>
+          <textarea id="nbText" rows="4" placeholder="想問什麼？Enter 開始、Shift+Enter 換行、Esc 取消，可貼上圖片"></textarea>
+          <div id="nbAttach" class="attach hidden"></div>
+          <div class="nb-foot">
+            <span id="nbHint" class="muted">模型、effort、權限沿用下方的設定</span>
+            <button type="button" id="nbCancel">取消</button>
+            <button type="button" id="nbSend" class="primary">開始對話</button>
+          </div>
+        </div>
+      </div>
       <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點節點看內容</div>
     </section>
     <form id="composer" class="composer">
@@ -48,7 +64,6 @@
       <div class="target">
         <span id="ctxChip" class="chip"></span>
         <button type="button" id="ctxReset" class="icon" title="改回從最新回合接續">✕</button>
-        <input id="newCwd" class="cwd hidden" placeholder="工作目錄，例如 C:\Users\me\projects\app" spellcheck="false">
         <span class="spacer"></span>
         <select id="modelSel" title="模型（預設＝Claude Code 的設定）">
           <option value="">模型：預設</option>
