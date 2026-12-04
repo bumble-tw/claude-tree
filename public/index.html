@@ -40,8 +40,8 @@
     </section>
     <form id="composer" class="composer">
       <div id="infoPop" class="info-pop hidden">
-      <div class="ih"><span id="infoTitle"></span><button type="button" id="infoClose" class="icon" title="關閉（Esc）">✕</button></div>
-      <div id="infoBody" class="ib md"></div>
+      <div class="ih"><span id="infoTitle" class="cmd"></span><span id="infoMeta" class="meta">查詢結果 · 不會寫進對話</span><button type="button" id="infoRefresh" class="icon" title="重新執行">↻</button><button type="button" id="infoClose" class="icon" title="關閉（Esc）">✕</button></div>
+      <div id="infoBody" class="ib"></div>
       </div>
       <div class="target">
         <span id="ctxChip" class="chip"></span>
@@ -96,6 +96,7 @@
 </div>
 <script src="vendor/marked.js"></script>
 <script src="vendor/purify.js"></script>
+<script src="info.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

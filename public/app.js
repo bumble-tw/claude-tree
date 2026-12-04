@@ -801,23 +801,33 @@ async function isInfoCommand(text) {
   if (cmdState.loading) await cmdState.loading;
   return cmdState.list.some(c => c.name === m[1] && c.info);
 }
-let infoSeq = 0;
+let infoSeq = 0, infoLast = '';
 async function showInfo(text) {
   const seq = ++infoSeq;
+  infoLast = text;
   $('infoTitle').textContent = text;
-  $('infoBody').innerHTML = '<div class="muted">執行中…（不會寫進對話）</div>';
+  $('infoMeta').textContent = '執行中…';
+  $('infoPop').classList.add('loading');
+  $('infoBody').innerHTML = '<div class="im-skel"><i></i><i></i><i></i></div>';
   $('infoPop').classList.remove('hidden');
   try {
     const body = { text, from: state.ctx || undefined, cwd: state.newMode ? $('newCwd').value.trim() : undefined };
     const d = await post(state.current && !state.newMode ? groupUrl('info') : '/api/info', body);
     if (seq !== infoSeq) return;
-    $('infoBody').innerHTML = d.text ? md(d.text) : '<div class="muted">（沒有輸出）</div>';
+    if (d.text) renderInfo($('infoBody'), d.text);
+    else $('infoBody').innerHTML = '<div class="muted">（沒有輸出）</div>';
+    $('infoMeta').textContent = `查詢結果 · ${new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })} · 不會寫進對話`;
   } catch (err) {
-    if (seq === infoSeq) $('infoBody').innerHTML = `<div class="err">執行失敗：${esc(err.message)}</div>`;
+    if (seq !== infoSeq) return;
+    $('infoBody').innerHTML = `<div class="im-err">執行失敗：${esc(err.message)}</div>`;
+    $('infoMeta').textContent = '查詢失敗';
+  } finally {
+    if (seq === infoSeq) $('infoPop').classList.remove('loading');
   }
 }
 function closeInfo() { infoSeq++; $('infoPop').classList.add('hidden'); }
 $('infoClose').addEventListener('click', closeInfo);
+$('infoRefresh').addEventListener('click', () => { if (infoLast) showInfo(infoLast); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('infoPop').classList.contains('hidden')) closeInfo(); });
 document.addEventListener('pointerdown', (e) => {
   if (!$('infoPop').classList.contains('hidden') && !e.target.closest('#infoPop') && !e.target.closest('#composer')) closeInfo();
