@@ -739,7 +739,7 @@ function renderCmdMenu() {
   }
   const kindName = { skill: 'skill', command: '指令', builtin: '內建' };
   ul.innerHTML = cmdState.items.map((c, i) => `<li data-i="${i}" class="${i === cmdState.idx ? 'on' : ''}" title="${esc(c.desc)}">
-      <span class="n">/${esc(c.name)}</span><span class="d">${esc(c.desc)}</span><span class="k">${c.local ? '我的' : kindName[c.kind] || ''}</span></li>`).join('');
+      <span class="n">/${esc(c.name)}</span><span class="d">${esc(c.desc)}</span><span class="k">${c.info ? '查詢' : c.local ? '我的' : kindName[c.kind] || ''}</span></li>`).join('');
   const on = ul.querySelector('li.on');
   if (on) on.scrollIntoView({ block: 'nearest' });
 }
@@ -793,6 +793,36 @@ $('stopBtn').addEventListener('click', async () => {
   for (const [id, v] of Object.entries(st)) if (v.running) await post(groupUrl('stop'), { sessionId: id }).catch(() => {});
 });
 
+// ---------- 查詢類指令（/usage、/context…）：結果顯示在浮動視窗，不在樹上新增節點 ----------
+async function isInfoCommand(text) {
+  const m = text.match(/^\/([\w:.-]+)\s*$/);
+  if (!m) return false;
+  await loadCommands(composerCwd());
+  if (cmdState.loading) await cmdState.loading;
+  return cmdState.list.some(c => c.name === m[1] && c.info);
+}
+let infoSeq = 0;
+async function showInfo(text) {
+  const seq = ++infoSeq;
+  $('infoTitle').textContent = text;
+  $('infoBody').innerHTML = '<div class="muted">執行中…（不會寫進對話）</div>';
+  $('infoPop').classList.remove('hidden');
+  try {
+    const body = { text, from: state.ctx || undefined, cwd: state.newMode ? $('newCwd').value.trim() : undefined };
+    const d = await post(state.current && !state.newMode ? groupUrl('info') : '/api/info', body);
+    if (seq !== infoSeq) return;
+    $('infoBody').innerHTML = d.text ? md(d.text) : '<div class="muted">（沒有輸出）</div>';
+  } catch (err) {
+    if (seq === infoSeq) $('infoBody').innerHTML = `<div class="err">執行失敗：${esc(err.message)}</div>`;
+  }
+}
+function closeInfo() { infoSeq++; $('infoPop').classList.add('hidden'); }
+$('infoClose').addEventListener('click', closeInfo);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('infoPop').classList.contains('hidden')) closeInfo(); });
+document.addEventListener('pointerdown', (e) => {
+  if (!$('infoPop').classList.contains('hidden') && !e.target.closest('#infoPop') && !e.target.closest('#composer')) closeInfo();
+});
+
 const composerPaste = newPasteStore();
 const renderComposerAttach = attachPaste($('input'), composerPaste, $('attachBar'));
 function clearComposer() {
@@ -805,6 +835,7 @@ $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const { text, images } = expandPaste($('input').value.trim(), composerPaste);
   if (!text.trim()) return;
+  if (!images.length && await isInfoCommand(text)) { clearComposer(); closeCmdMenu(); return showInfo(text); }
   const opts = { text, images, model: $('modelSel').value || undefined, effort: $('effortSel').value || undefined, permissionMode: $('permSel').value };
   $('sendBtn').disabled = true;
   try {

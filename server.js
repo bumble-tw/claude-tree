@@ -232,6 +232,23 @@ async function sendInGroup(key, body) {
   return { sessionId: target.id, forked };
 }
 
+// 查詢類指令（/usage、/context…）：在不存檔的分身裡執行，只回傳輸出文字。
+async function runInfo(key, body) {
+  const text = String(body.text || '').trim();
+  const m = text.match(/^\/([\w:.-]+)(\s[\s\S]*)?$/);
+  if (!m || !commands.INFO_COMMANDS.has(m[1])) throw Object.assign(new Error('不是查詢類指令'), { code: 400 });
+  let cwd = String(body.cwd || '').trim(), resumeId = null;
+  if (key) {
+    const { a, sts } = buildGroup(key);
+    const from = body.from || (a.latest && a.latest.leaf);
+    const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
+    const s = byRecent.find(x => x.leaf === from) || byRecent.find(x => x.records.has(from)) || byRecent[0];
+    if (s) { resumeId = s.id; cwd = s.launchCwd; }
+  }
+  if (cwd && !(fs.existsSync(cwd) && fs.statSync(cwd).isDirectory())) cwd = '';
+  return runner.runOnce({ cwd: cwd || os.homedir(), resumeId, text });
+}
+
 async function handleAction(req, res, action, key) {
   if (!allowAction(req)) return json(res, 403, { error: 'forbidden' });
   let body;
@@ -239,6 +256,7 @@ async function handleAction(req, res, action, key) {
   try {
     if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
     if (action === 'stop') return json(res, 200, { ok: runner.stop(String(body.sessionId || '')) });
+    if (action === 'info') return json(res, 200, await runInfo(key, body));
     if (action === 'new') {
       const cwd = String(body.cwd || '').trim();
       const text = String(body.text || '').trim();
@@ -262,16 +280,17 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/commands') return json(res, 200, commands.list(url.searchParams.get('cwd') || ''));
     if (VENDOR[p]) return serveFile(res, VENDOR[p], 'text/javascript');
     if (p === '/api/new') return await handleAction(req, res, 'new');
+    if (p === '/api/info') return await handleAction(req, res, 'info');
     if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
       const id = url.searchParams.get('session');
       const s = listSessions().find(x => x.id === id);
       return s ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop|info)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
-      if (m[2] === 'send' || m[2] === 'stop') return await handleAction(req, res, m[2], key);
+      if (m[2] === 'send' || m[2] === 'stop' || m[2] === 'info') return await handleAction(req, res, m[2], key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       const { a } = buildGroup(key);
       const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');

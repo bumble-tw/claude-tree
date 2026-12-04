@@ -194,3 +194,14 @@ body.resizing { cursor: col-resize; user-select: none; }
 .draftcard .attach { margin: 6px 0 0; }
 .msg.user .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .msg.user .imgs img { max-width: 100%; max-height: 220px; border-radius: 6px; border: 1px solid var(--line); }
+
+/* 查詢類指令的浮動視窗 */
+#composer { position: relative; }
+.info-pop { position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px); z-index: 30; max-height: 60vh;
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0,0,0,.18); }
+.info-pop.hidden { display: none; }
+.info-pop .ih { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; font-weight: 600; color: var(--accent); }
+.info-pop .ih span { flex: 1; }
+.info-pop .ib { overflow: auto; padding: 8px 14px 12px; font-size: 13px; }
+.info-pop .err { color: #c0392b; }
