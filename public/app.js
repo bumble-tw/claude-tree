@@ -186,6 +186,7 @@ function renderTree() {
 
   $('nodes').innerHTML = nodes.map(n => {
     const cls = ['node', n.kind, n.active ? 'active' : 'dim', n.current ? 'current' : '',
+      n.leaves.some(id => tree.status[id] && tree.status[id].running) ? 'running' : '',
       state.selected === n.id ? 'sel' : '', state.ctx === n.id ? 'ctx' : ''].join(' ');
     const tools = n.toolNames.map(([k, v]) => `${esc(k)}×${v}`).join(' ');
     const foot = n.kind === 'root' || n.kind === 'compact' ? '' : `<div class="f">
