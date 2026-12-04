@@ -377,6 +377,7 @@ window.addEventListener('pointermove', (e) => {
   if (!dragMoved && Math.hypot(dx, dy) < 4) return;
   dragMoved = true;
   state.followLive = false;
+  window.getSelection().removeAllRanges();
   $('canvas').classList.add('drag');
   state.view.x = drag.x + dx; state.view.y = drag.y + dy;
   applyView();
