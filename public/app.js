@@ -614,12 +614,17 @@ function renderTree() {
     openTerminalAt({ from: cur.id, branch: false, auto: true });
   }
   if (cur && cur.id !== state.lastCurrentId) {
-    const first = state.lastCurrentId === null;
+    const prevCurrentId = state.lastCurrentId;
+    const first = prevCurrentId === null;
     state.lastCurrentId = cur.id;
-    if (first && isMM && nodes.length <= 16) {
-      requestAnimationFrame(() => fitAll());
-    } else if (first || state.followLive) {
-      focusNode(cur);
+    if (first) {
+      if (!state.selected && cur.id !== 'root') highlightNode(cur.id);
+      if (isMM && nodes.length <= 16) requestAnimationFrame(() => fitAll());
+      else focusNode(cur);
+    } else {
+      const shouldJump = state.followLive || !state.selected || state.selected === prevCurrentId;
+      if (shouldJump && cur.id !== 'root') followSelectionTo(cur.id);
+      if (state.followLive) focusNode(cur);
     }
   }
 }
@@ -743,7 +748,10 @@ $('zoomResetBtn').addEventListener('click', () => {
 $('fitBtn').addEventListener('click', () => {
   state.followLive = true;
   const n = state.lastNodes.find(x => x.current) || state.lastNodes[state.lastNodes.length - 1];
-  if (n) focusNode(n);
+  if (n) {
+    followSelectionTo(n.id);
+    focusNode(n);
+  }
 });
 
 // ---------- 平移 / 縮放 ----------
@@ -813,11 +821,23 @@ function ensureVisible(el) {
 
 // ---------- 詳細內容 ----------
 let detailSig = '';
-async function selectTurn(id, { ensure = true } = {}) {
+function highlightNode(id) {
   state.selected = id;
   document.querySelectorAll('.node.sel').forEach(el => el.classList.remove('sel'));
   const el = document.querySelector(`.node[data-id="${CSS.escape(id)}"]`);
   if (el) el.classList.add('sel');
+  return el;
+}
+
+function followSelectionTo(id) {
+  if (!id || id === 'root') return;
+  if (annState.dirty || $('annot').contains(document.activeElement)) return;
+  if (!$('detail').classList.contains('hidden')) selectTurn(id, { ensure: false });
+  else highlightNode(id);
+}
+
+async function selectTurn(id, { ensure = true } = {}) {
+  const el = highlightNode(id);
   if (isNarrow()) $('side').classList.add('hidden');
   $('detail').classList.remove('hidden');
   syncDrawerBackdrop();

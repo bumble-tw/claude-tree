@@ -147,6 +147,63 @@ test('左側原生修改 session 標題並同步寫回 .jsonl 紀錄檔', async 
   }
 });
 
+test('有新對話回合寫入時，高亮外框與詳情面板自動跳到最新節點', async ({ page }) => {
+  const demoFile = path.join(__dirname, 'fixture', 'C--demo', 'demo.jsonl');
+  const origContent = fs.readFileSync(demoFile, 'utf8');
+
+  try {
+    await waitForDemoTree(page);
+    await expect(page.locator('#nodes .node.sel')).toContainText('改成存 SQLite');
+
+    // 1. 詳情面板開著時追加新一輪對話 → 外框與詳情同步跳到新節點
+    const turn1User = JSON.stringify({
+      type: 'user',
+      uuid: '11111111-1111-4111-8111-111111111111',
+      parentUuid: '3865b28c-7b80-48e1-8fa9-8befa3b3615f',
+      timestamp: '2026-12-04T05:25:00Z',
+      sessionId: 'demo',
+      cwd: 'C:\\demo',
+      message: { role: 'user', content: '加入匯出 JSON 功能' },
+    });
+    const turn1Asst = JSON.stringify({
+      type: 'assistant',
+      uuid: '22222222-2222-4222-8222-222222222222',
+      parentUuid: '11111111-1111-4111-8111-111111111111',
+      timestamp: '2026-12-04T05:25:05Z',
+      sessionId: 'demo',
+      cwd: 'C:\\demo',
+      message: { id: 'msg-new-1', content: [{ type: 'text', text: '已加入匯出 JSON 函式。' }] },
+    });
+    fs.appendFileSync(demoFile, '\n' + turn1User + '\n' + turn1Asst + '\n', 'utf8');
+
+    await expect(page.locator('#nodes .node')).toHaveCount(8, { timeout: 5000 });
+    await expect(page.locator('#nodes .node.sel')).toHaveCount(1);
+    await expect(page.locator('#nodes .node.sel')).toContainText('加入匯出 JSON 功能');
+    await expect(page.locator('#detailBody')).toContainText('已加入匯出 JSON 函式');
+
+    // 2. 關閉詳情面板後再追加一輪 → 外框仍自動跳到最新節點，但不強行彈出詳情面板
+    await page.locator('#closeDetail').click();
+    await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
+
+    const turn2User = JSON.stringify({
+      type: 'user',
+      uuid: '33333333-3333-4333-8333-333333333333',
+      parentUuid: '22222222-2222-4222-8222-222222222222',
+      timestamp: '2026-12-04T05:26:00Z',
+      sessionId: 'demo',
+      cwd: 'C:\\demo',
+      message: { role: 'user', content: '再補上匯入功能' },
+    });
+    fs.appendFileSync(demoFile, turn2User + '\n', 'utf8');
+
+    await expect(page.locator('#nodes .node')).toHaveCount(9, { timeout: 5000 });
+    await expect(page.locator('#nodes .node.sel')).toContainText('再補上匯入功能');
+    await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
+  } finally {
+    fs.writeFileSync(demoFile, origContent, 'utf8');
+  }
+});
+
 test('窄螢幕響應式抽屜不擠壓畫布並支援互斥與遮罩收合', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 720 });
   await waitForDemoTree(page);
