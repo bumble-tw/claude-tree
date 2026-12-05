@@ -1,0 +1,255 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { test, expect } = require('@playwright/test');
+const AxeBuilder = require('@axe-core/playwright').default;
+
+const SHOT_DIR = path.join(__dirname, 'screenshots');
+
+test.beforeAll(() => {
+  fs.mkdirSync(SHOT_DIR, { recursive: true });
+});
+
+async function waitForDemoTree(page) {
+  await page.goto('/');
+  await expect(page.locator('#sessList li')).toHaveCount(1);
+  // 1 個 root 節點 + 6 個對話回合節點 = 7 個節點、6 條連線
+  await expect(page.locator('#nodes .node')).toHaveCount(7);
+  await expect(page.locator('#edges path.edge')).toHaveCount(6);
+  await expect(page.locator('#live')).toHaveClass(/\bon\b/);
+}
+
+test('核心畫面載入、心智圖／樹狀切換、子樹摺疊與無 JS 錯誤', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+  });
+
+  await waitForDemoTree(page);
+
+  // 極簡只留標題驗證：左側清單無次行摘要、節點卡片無回覆摘要與底部時間列
+  await expect(page.locator('#sessList li .s')).toHaveCount(0);
+  await expect(page.locator('#nodes .node .a')).toHaveCount(0);
+  await expect(page.locator('#nodes .node .f')).toHaveCount(0);
+
+  // 預設為心智圖模式（由左向右展開）
+  await expect(page.locator('#canvas')).toHaveAttribute('data-layout', 'mindmap');
+  const rootBox = await page.locator('#nodes .node.root').boundingBox();
+  const childBox = await page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).boundingBox();
+  expect(childBox.x).toBeGreaterThan(rootBox.x + rootBox.width * 0.8);
+
+  // 子樹摺疊與展開
+  const branchNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' });
+  await branchNode.hover();
+  const foldBtn = branchNode.locator('[data-toggle-collapse]');
+  await foldBtn.click();
+  await expect(page.locator('#nodes .node')).toHaveCount(5);
+  await expect(branchNode.locator('[data-toggle-collapse]')).toHaveText('+2');
+  await branchNode.locator('[data-toggle-collapse]').click();
+  await expect(page.locator('#nodes .node')).toHaveCount(7);
+
+  // 切換為直向樹狀圖模式再切回心智圖
+  await page.locator('#layoutSwitch button[data-layout="tree"]').click();
+  await expect(page.locator('#canvas')).toHaveAttribute('data-layout', 'tree');
+  const rootTreeBox = await page.locator('#nodes .node.root').boundingBox();
+  const childTreeBox = await page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).boundingBox();
+  expect(childTreeBox.y).toBeGreaterThan(rootTreeBox.y + 40);
+  await page.locator('#layoutSwitch button[data-layout="mindmap"]').click();
+  await expect(page.locator('#canvas')).toHaveAttribute('data-layout', 'mindmap');
+
+  // 畫布縮放控制列
+  await page.locator('#zoomInBtn').click();
+  const zoomedText = await page.locator('#zoomResetBtn').textContent();
+  expect(zoomedText).not.toBe('100%');
+  await page.locator('#zoomResetBtn').click();
+  await expect(page.locator('#zoomResetBtn')).toHaveText('100%');
+  await page.locator('#fitAllBtn').click();
+
+  // 桌機載入後自動打開右側詳情面板；點其他節點應切換內容
+  const detail = page.locator('#detail');
+  await expect(detail).not.toHaveClass(/\bhidden\b/);
+  await page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).click();
+  await expect(page.locator('#detailBody')).toContainText('import typer');
+  await page.locator('#closeDetail').click();
+  await expect(detail).toHaveClass(/\bhidden\b/);
+
+  // 切換左側欄收合與展開
+  const side = page.locator('#side');
+  await page.locator('#toggleSide').click();
+  await expect(side).toHaveClass(/\bhidden\b/);
+  await page.locator('#toggleSide').click();
+  await expect(side).not.toHaveClass(/\bhidden\b/);
+
+  // 只看目前分支篩選
+  await page.locator('#onlyActive').check();
+  const visibleActiveNodes = await page.locator('#nodes .node:visible').count();
+  expect(visibleActiveNodes).toBeGreaterThan(0);
+  expect(visibleActiveNodes).toBeLessThan(7);
+  await page.locator('#onlyActive').uncheck();
+  await expect(page.locator('#nodes .node:visible')).toHaveCount(7);
+
+  // 新對話 Dialog 開關與引擎切換
+  const dlg = page.locator('#newDialog');
+  await page.locator('#newBtn').click();
+  await expect(dlg).toBeVisible();
+  const agyBtn = page.locator('#nbEngine button[data-engine="agy"]');
+  await agyBtn.click();
+  await expect(agyBtn).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#nbCancel').click();
+  await expect(dlg).not.toBeVisible();
+
+  // 收合與展開終端機面板
+  const termToggle = page.locator('#termToggleBtn');
+  await termToggle.click();
+  await expect(termToggle).toHaveAttribute('aria-expanded', 'false');
+  await termToggle.click();
+  await expect(termToggle).toHaveAttribute('aria-expanded', 'true');
+
+  expect(errors).toEqual([]);
+});
+
+test('左側原生修改 session 標題並同步寫回 .jsonl 紀錄檔', async ({ page }) => {
+  const demoFile = path.join(__dirname, 'fixture', 'C--demo', 'demo.jsonl');
+  const origContent = fs.readFileSync(demoFile, 'utf8');
+  const newTitle = '待辦清單（原生同步測試）';
+
+  try {
+    await waitForDemoTree(page);
+
+    // 點擊左側對話列的編輯按鈕進行行內改名
+    const firstItem = page.locator('#sessList li').first();
+    await firstItem.hover();
+    await firstItem.locator('[data-rename]').click();
+
+    const input = firstItem.locator('input.rename-input');
+    await expect(input).toBeVisible();
+    await input.fill(newTitle);
+    await input.press('Enter');
+
+    // 左側清單、頂部標題與心智圖根節點應立即同步更新
+    await expect(firstItem.locator('.t')).toHaveText(newTitle);
+    await expect(page.locator('#sessTitle')).toHaveText(newTitle);
+    await expect(page.locator('#nodes .node.root .q')).toHaveText(newTitle);
+
+    // 驗證確實以 Claude Code 原生 custom-title 格式寫回 .jsonl 檔案
+    const lines = fs.readFileSync(demoFile, 'utf8').trim().split('\n');
+    const lastRec = JSON.parse(lines[lines.length - 1]);
+    expect(lastRec).toEqual({ type: 'custom-title', customTitle: newTitle, sessionId: 'demo' });
+
+    // 重新整理頁面後仍應從原生 .jsonl 讀回新標題
+    await page.reload();
+    await expect(page.locator('#sessList li .t').first()).toHaveText(newTitle);
+    await expect(page.locator('#nodes .node.root .q')).toHaveText(newTitle);
+  } finally {
+    fs.writeFileSync(demoFile, origContent, 'utf8');
+  }
+});
+
+test('窄螢幕響應式抽屜不擠壓畫布並支援互斥與遮罩收合', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 720 });
+  await waitForDemoTree(page);
+
+  // 初始兩側抽屜皆預設收合，中央畫布享有完整寬度
+  await expect(page.locator('#side')).toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
+  const canvasBox = await page.locator('#canvas').boundingBox();
+  expect(canvasBox.width).toBeGreaterThanOrEqual(880);
+
+  // 打開左側清單抽屜 → 出現遮罩
+  await page.locator('#toggleSide').click();
+  await expect(page.locator('#side')).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#drawerBackdrop')).not.toHaveClass(/\bhidden\b/);
+
+  // 點擊遮罩收合抽屜
+  await page.locator('#drawerBackdrop').click({ position: { x: 600, y: 300 } });
+  await expect(page.locator('#side')).toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#drawerBackdrop')).toHaveClass(/\bhidden\b/);
+
+  // 點擊節點打開右側詳情抽屜
+  await page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).click();
+  await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#drawerBackdrop')).not.toHaveClass(/\bhidden\b/);
+  await page.locator('#closeDetail').click();
+  await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
+});
+
+test('擷取淺色／深色／心智圖／樹狀／窄螢幕視覺快照', async ({ page }) => {
+  const shot = (name) => page.screenshot({ path: path.join(SHOT_DIR, name), animations: 'disabled' });
+
+  // 1. 淺色桌面版（心智圖預設，全景＋右側詳情）
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+  await page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).click();
+  await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
+  await page.locator('#fitAllBtn').click();
+  await shot('01-light-mindmap.png');
+
+  // 2. 深色桌面版（心智圖）
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.waitForTimeout(200);
+  await shot('02-dark-mindmap.png');
+
+  // 3. 淺色直向樹狀圖模式
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.waitForTimeout(200);
+  await page.locator('#layoutSwitch button[data-layout="tree"]').click();
+  await page.locator('#fitAllBtn').click();
+  await shot('03-light-tree.png');
+  await page.locator('#layoutSwitch button[data-layout="mindmap"]').click();
+
+  // 4. 新對話 Dialog（深色）
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.waitForTimeout(200);
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#newDialog')).toBeVisible();
+  await shot('04-dialog-dark.png');
+  await page.locator('#nbCancel').click();
+  await expect(page.locator('#newDialog')).not.toBeVisible();
+
+  // 5. 窄螢幕（900x720，畫布完整無擠壓）
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.setViewportSize({ width: 900, height: 720 });
+  await page.waitForTimeout(200);
+  await page.locator('#fitAllBtn').click();
+  await shot('05-narrow-canvas.png');
+
+  // 6. 窄螢幕打開左側抽屜
+  await page.locator('#toggleSide').click();
+  await expect(page.locator('#side')).not.toHaveClass(/\bhidden\b/);
+  await shot('06-narrow-drawer.png');
+});
+
+test('無障礙（A11y）稽核：淺色與深色主題零 serious／critical 違規', async ({ page }, testInfo) => {
+  const report = {};
+  for (const scheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await waitForDemoTree(page);
+    await page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).click();
+    await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
+
+    const results = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+
+    report[scheme] = results.violations.map((v) => ({
+      id: v.id,
+      impact: v.impact,
+      help: v.help,
+      nodes: v.nodes.map(n => n.html.slice(0, 120)),
+    }));
+  }
+
+  await testInfo.attach('a11y-report.json', {
+    body: JSON.stringify(report, null, 2),
+    contentType: 'application/json',
+  });
+
+  console.log('A11y report:', JSON.stringify(report));
+
+  for (const scheme of ['light', 'dark']) {
+    const severe = report[scheme].filter((v) => v.impact === 'critical' || v.impact === 'serious');
+    expect(severe, `${scheme} 主題存在 serious/critical 無障礙違規`).toEqual([]);
+  }
+});

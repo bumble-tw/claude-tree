@@ -3,126 +3,183 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Claude Tree</title>
+<link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="bar">
-  <button id="toggleSide" class="icon" title="對話清單">☰</button>
+  <button id="toggleSide" type="button" class="icon-btn" title="切換對話清單" aria-label="切換對話清單" aria-controls="side" aria-expanded="true">
+    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+  </button>
   <div class="title">
     <div id="sessTitle">Claude Tree</div>
     <div id="sessSub" class="muted"></div>
   </div>
-  <button id="newBtn" title="在指定資料夾開一個全新的對話">＋ 新對話</button>
-  <select id="tagFilter" title="只突顯有這個 tag 的節點"><option value="">Tag：全部</option></select>
-  <label class="chk" title="隱藏不在目前分支上的節點">
-    <input type="checkbox" id="onlyActive"> 只看目前分支
-  </label>
-  <button id="fitBtn" title="回到最新節點，並恢復自動跟隨">⌖</button>
-  <span id="live" class="live" title="即時連線狀態"></span>
+  <div class="bar-tools">
+    <div id="layoutSwitch" class="seg-group" role="group" aria-label="切換節點排版模式">
+      <button type="button" data-layout="mindmap" aria-pressed="true" class="on" title="心智圖模式（由左向右展開）">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="1.5"/><rect x="16" y="3" width="6" height="6" rx="1.5"/><rect x="16" y="15" width="6" height="6" rx="1.5"/><path d="M8 12h3c1.8 0 2-6 5-6"/><path d="M8 12h3c1.8 0 2 6 5 6"/></svg>
+        <span class="btn-txt">心智圖</span>
+      </button>
+      <button type="button" data-layout="tree" aria-pressed="false" title="樹狀圖模式（由上向下展開）">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>
+        <span class="btn-txt">樹狀</span>
+      </button>
+    </div>
+    <select id="tagFilter" aria-label="依 Tag 篩選節點" title="只突顯有這個 tag 的節點"><option value="">Tag：全部</option></select>
+    <label class="chk" title="隱藏不在目前分支上的節點">
+      <input type="checkbox" id="onlyActive">
+      <span class="chk-txt">只看目前分支</span>
+    </label>
+    <button id="newBtn" type="button" class="primary-soft btn-ico" title="在指定資料夾開一個全新的終端機對話">
+      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+      <span class="btn-txt">新對話</span>
+    </button>
+    <span id="live" class="live" role="status" aria-label="即時連線狀態" title="即時連線狀態"></span>
+  </div>
 </header>
 
 <div class="main">
-  <aside id="side" class="side">
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+  <aside id="side" class="side" aria-label="對話清單">
     <div id="sideResizer" class="resizer right" title="拖拉調整寬度（雙擊恢復預設）"></div>
-    <input id="filter" type="search" placeholder="搜尋對話…">
+    <div class="side-drawer-head">
+      <span class="side-drawer-title">對話清單</span>
+      <button id="closeSide" type="button" class="icon-btn" title="關閉對話清單" aria-label="關閉對話清單">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div id="srcFilter" class="src-filter" role="group" aria-label="篩選對話來源">
+      <button type="button" data-src="" aria-pressed="true" class="on">全部<span class="cnt" data-cnt=""></span></button>
+      <button type="button" data-src="claude" aria-pressed="false">Claude<span class="cnt" data-cnt="claude"></span></button>
+      <button type="button" data-src="agy" aria-pressed="false">agy<span class="cnt" data-cnt="agy"></span></button>
+    </div>
+    <div class="search-box">
+      <svg class="ico ico-sm search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+      <input id="filter" type="search" aria-label="搜尋對話" placeholder="搜尋對話或目錄…">
+    </div>
     <ul id="sessList"></ul>
   </aside>
 
-  <div class="center">
-    <section id="canvas" class="canvas">
+  <main class="center">
+    <section id="canvas" class="canvas" aria-label="對話心智圖畫布">
       <div id="world" class="world">
-        <svg id="edges" class="edges"></svg>
+        <svg id="edges" class="edges" aria-hidden="true"></svg>
         <div id="nodes"></div>
-        <div id="draftLayer"></div>
       </div>
-      <div id="empty" class="empty">選擇左側的對話，或按「＋ 新對話」開始。</div>
-      <div id="newBoard" class="newboard hidden">
-        <div class="nb-card">
-          <div class="nb-head">◎ 新對話</div>
-          <label class="nb-label" for="nbCwd">工作目錄</label>
-          <input id="nbCwd" class="nb-cwd" list="cwdList" placeholder="例如 C:\Users\me\projects\app" spellcheck="false">
-          <datalist id="cwdList"></datalist>
-          <label class="nb-label" for="nbText">第一個問題</label>
-          <textarea id="nbText" rows="4" placeholder="想問什麼？Enter 開始、Shift+Enter 換行、Esc 取消，可貼上圖片"></textarea>
-          <div id="nbAttach" class="attach hidden"></div>
-          <div class="nb-foot">
-            <span id="nbHint" class="muted">模型、effort、權限沿用下方的設定</span>
-            <button type="button" id="nbCancel">取消</button>
-            <button type="button" id="nbSend" class="primary">開始對話</button>
-          </div>
-        </div>
+      <div id="empty" class="empty">選擇左側的對話，或按「新對話」啟動終端機。</div>
+      <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點分支鈕摺疊</div>
+      <div class="canvas-hud" role="group" aria-label="畫布檢視控制">
+        <button id="zoomOutBtn" type="button" class="hud-btn" title="縮小畫布" aria-label="縮小畫布">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
+        </button>
+        <button id="zoomResetBtn" type="button" class="hud-pct" title="重設縮放為 100%" aria-label="重設縮放為 100%">100%</button>
+        <button id="zoomInBtn" type="button" class="hud-btn" title="放大畫布" aria-label="放大畫布">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
+        </button>
+        <span class="hud-sep" aria-hidden="true"></span>
+        <button id="fitAllBtn" type="button" class="hud-btn" title="全景顯示整張圖" aria-label="全景顯示整張圖">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/></svg>
+        </button>
+        <button id="fitBtn" type="button" class="hud-btn" title="聚焦最新節點並恢復自動跟隨" aria-label="聚焦最新節點並恢復自動跟隨">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="22" x2="18" y1="12" y2="12"/><line x1="6" x2="2" y1="12" y2="12"/><line x1="12" x2="12" y1="6" y2="2"/><line x1="12" x2="12" y1="22" y2="18"/></svg>
+        </button>
       </div>
-      <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點節點看內容</div>
     </section>
-    <form id="composer" class="composer">
-      <div id="inputResizer" class="hresizer" title="拖拉調整輸入框高度（雙擊恢復預設）"></div>
-      <div id="infoPop" class="info-pop hidden">
-      <div class="ih"><span id="infoTitle" class="cmd"></span><span id="infoMeta" class="meta">查詢結果 · 不會寫進對話</span><button type="button" id="infoRefresh" class="icon" title="重新執行">↻</button><button type="button" id="infoClose" class="icon" title="關閉（Esc）">✕</button></div>
-      <div id="infoBody" class="ib"></div>
-      </div>
-      <div class="target">
-        <span id="ctxChip" class="chip"></span>
-        <button type="button" id="ctxReset" class="icon" title="改回從最新回合接續">✕</button>
-        <span class="spacer"></span>
-        <select id="modelSel" title="模型（預設＝Claude Code 的設定）">
-          <option value="">模型：預設</option>
-          <option value="fable">Fable</option>
-          <option value="opus">Opus</option>
-          <option value="sonnet">Sonnet</option>
-          <option value="haiku">Haiku</option>
-        </select>
-        <select id="effortSel" title="思考強度 effort（預設＝Claude Code 的設定）">
-          <option value="">Effort：預設</option>
-          <option value="low">Effort：low</option>
-          <option value="medium">Effort：medium</option>
-          <option value="high">Effort：high</option>
-          <option value="xhigh">Effort：xhigh</option>
-          <option value="max">Effort：max</option>
-        </select>
-        <select id="permSel" title="權限模式：介面上無法逐一核准工具，所以要事先決定">
-          <option value="auto">權限：auto</option>
-          <option value="acceptEdits">權限：acceptEdits</option>
-          <option value="plan">權限：plan（只規劃）</option>
-          <option value="dontAsk">權限：dontAsk</option>
-          <option value="bypassPermissions">權限：bypass（全部允許）</option>
-        </select>
-      </div>
-      <div id="attachBar" class="attach hidden"></div>
-      <div class="row">
-        <ul id="cmdMenu" class="cmd-menu hidden" role="listbox"></ul>
-        <textarea id="input" rows="2" placeholder="輸入訊息，Enter 送出、Shift+Enter 換行，可貼上圖片"></textarea>
-        <div class="btns">
-          <button type="submit" id="sendBtn">送出</button>
-          <button type="button" id="stopBtn" class="hidden">停止</button>
+
+    <section id="termPanel" class="term-panel" aria-label="內嵌終端機">
+      <div id="termResizer" class="hresizer" title="拖拉調整終端機高度（雙擊恢復預設）"></div>
+      <div class="term-bar">
+        <div id="termTabs" class="term-tabs" role="group" aria-label="終端機分頁"></div>
+        <div class="term-actions">
+          <button type="button" id="termResumeBtn" class="primary-soft btn-ico" title="在內嵌終端機接續目前對話的最新回合">
+            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
+            <span class="btn-txt">接續最新</span>
+          </button>
+          <button type="button" id="termRestartBtn" class="hidden btn-ico" title="重新啟動這個已結束的終端機分頁">
+            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span class="btn-txt">重啟</span>
+          </button>
+          <button type="button" id="termToggleBtn" class="icon-btn" title="收合／展開終端機面板" aria-label="收合或展開終端機面板" aria-expanded="true">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
         </div>
       </div>
-      <div id="statusLine" class="status muted"></div>
-    </form>
-  </div>
+      <div class="term-body">
+        <div id="termStage" class="term-stage"></div>
+        <div id="termEmpty" class="term-empty">
+          <span>在圖上點節點的 <b>接續</b> 或 <b>新分支</b>，或按</span>
+          <button type="button" id="termEmptyResume" class="btn-ico">
+            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
+            <span>接續目前對話</span>
+          </button>
+          <button type="button" id="termEmptyNew" class="btn-ico">
+            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+            <span>新對話</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
 
-  <aside id="detail" class="detail hidden">
+  <aside id="detail" class="detail hidden" aria-label="節點內容詳情">
     <div id="detailResizer" class="resizer" title="拖拉調整寬度（雙擊恢復預設）"></div>
     <div class="detail-head">
       <span id="detailKind" class="pill"></span>
-      <span id="detailTime" class="muted"></span>
-      <button id="closeDetail" class="icon" title="關閉">✕</button>
+      <span id="detailTime" class="muted detail-time"></span>
+      <button type="button" id="detailBranchBtn" class="mini hidden btn-ico" title="從這個節點開新分支並在終端機接續">
+        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
+        <span>開新分支</span>
+      </button>
+      <button type="button" id="closeDetail" class="icon-btn" title="關閉詳情面板" aria-label="關閉詳情面板">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
     </div>
     <div id="annot" class="annot">
-      <input id="annTitle" class="ann-title" placeholder="為這個節點命名…" maxlength="200" spellcheck="false">
+      <input id="annTitle" class="ann-title" aria-label="節點自訂名稱" placeholder="為這個節點命名…" maxlength="200" spellcheck="false">
       <div id="annTags" class="ann-tags">
-        <input id="annTagInput" placeholder="＋ tag" list="tagList" maxlength="40" spellcheck="false">
+        <input id="annTagInput" aria-label="新增節點標籤" placeholder="＋ 新增 tag" list="tagList" maxlength="40" spellcheck="false">
       </div>
       <datalist id="tagList"></datalist>
-      <textarea id="annNote" class="ann-note" rows="1" placeholder="備註…" maxlength="20000"></textarea>
-      <div id="annState" class="ann-state muted"></div>
+      <textarea id="annNote" class="ann-note" rows="1" aria-label="節點備註" placeholder="寫下備註…" maxlength="20000"></textarea>
+      <div id="annState" class="ann-state muted" aria-live="polite"></div>
     </div>
     <div id="detailBody" class="detail-body"></div>
   </aside>
 </div>
+
+<dialog id="newDialog" class="new-dialog" closedby="any" aria-labelledby="newDialogTitle">
+  <form id="newDialogForm" method="dialog">
+    <h1 id="newDialogTitle" class="nd-title">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
+      <span>開啟新對話</span>
+    </h1>
+    <span class="nd-label">CLI 引擎</span>
+    <div id="nbEngine" class="nd-engine" role="group" aria-label="選擇 CLI 引擎">
+      <button type="button" data-engine="claude" aria-pressed="true" class="on">Claude Code</button>
+      <button type="button" data-engine="agy" aria-pressed="false">Antigravity (agy)</button>
+    </div>
+    <label class="nd-label" for="nbCwd">工作目錄</label>
+    <input id="nbCwd" class="nd-cwd" list="cwdList" placeholder="例如 /Users/me/projects/app 或 C:\Users\me\projects\app" spellcheck="false" autofocus>
+    <datalist id="cwdList"></datalist>
+    <p class="nd-hint muted">會在下方內嵌終端機直接啟動原生 CLI，開始對話後心智圖會自動同步。</p>
+    <div class="nd-foot">
+      <button type="button" id="nbCancel">取消</button>
+      <button type="submit" value="start" class="primary">啟動終端機</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="vendor/marked.js"></script>
 <script src="vendor/purify.js"></script>
-<script src="info.js"></script>
+<script src="vendor/xterm.js"></script>
+<script src="vendor/xterm-fit.js"></script>
+<script src="vendor/xterm-links.js"></script>
+<script src="icons.js"></script>
+<script src="terminal.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

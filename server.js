@@ -1,37 +1,44 @@
-// Claude Tree：把 Claude Code session 投射成分支樹，並直接在介面上接續對話。
-// 從同一個根分岔出來的多個 session 會合併成一個「群組」顯示。
+// Claude Tree：把 Claude Code 與 Antigravity CLI (agy) 的對話投射成分支樹，並透過內嵌終端機直接接續或開新分支。
+// Claude 從同一個根分岔出來的多個 session 會合併成一個「群組」顯示；agy 每個對話為獨立群組。
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
 const { SessionState, assemble, turnDetail } = require('./lib/parse');
+const { AgySessionState, assembleAgy, extractUserText } = require('./lib/parse-agy');
 const { forkSession } = require('./lib/fork');
-const runner = require('./lib/runner');
-const commands = require('./lib/commands');
+const terminal = require('./lib/terminal');
 const annotations = require('./lib/annotations');
 
 const PORT = Number(process.env.PORT) || 4317;
-const ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
-// Claude Code 每個執行中的程序會在這裡留一個 <pid>.json（含 sessionId），用來判斷 session 是否在別處開著
+const CLAUDE_ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
+const AGY_DATA_DIR = process.env.AGY_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+const AGY_BRAIN_DIR = path.join(AGY_DATA_DIR, 'brain');
+const AGY_LS_ADDRESS = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+const AGY_CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+let titleRev = 0; // 原生改名後遞增，讓 SSE 立即推送新標題
+// Claude Code 每個執行中的程序會在這裡留一個 <pid>.json（含 sessionId），用來判斷 session 是否在外部終端機開著
 const LIVE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 let liveCache = { at: 0, map: new Map() };
-// 在別的終端機（WezTerm、VS Code…）開著的 session：sessionId -> { pid, entrypoint, status }
+// 在別的終端機（WezTerm、VS Code…）開著的 Claude session：sessionId -> { pid, entrypoint, status }
 function liveElsewhere() {
   if (Date.now() - liveCache.at < 2000) return liveCache.map;
   const map = new Map();
-  const mine = runner.ownPids();
+  const minePids = terminal.ownPids();
+  const mineSessions = terminal.ownSessionIds();
   let files = [];
   try { files = fs.readdirSync(LIVE_DIR).filter(f => /^\d+\.json$/.test(f)); } catch { /* 沒有這個資料夾 */ }
   for (const f of files) {
     let j;
     try { j = JSON.parse(fs.readFileSync(path.join(LIVE_DIR, f), 'utf8')); } catch { continue; }
-    if (!j || !j.sessionId || !j.pid || mine.has(j.pid) || runner.isRunning(j.sessionId) || !pidAlive(j.pid)) continue;
+    if (!j || !j.sessionId || !j.pid || minePids.has(j.pid) || mineSessions.has(j.sessionId) || !pidAlive(j.pid)) continue;
     map.set(j.sessionId, { pid: j.pid, entrypoint: j.entrypoint || '', status: j.status || '' });
   }
   liveCache = { at: Date.now(), map };
@@ -40,8 +47,18 @@ function liveElsewhere() {
 const PUBLIC = path.join(__dirname, 'public');
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 
-// ---- session 清單 / 群組 -----------------------------------------------------
-const metaCache = new Map(); // file -> { mtimeMs, title, cwd, firstPrompt, root }
+// 計算目前後端程式碼的修改時間戳，供 launch.js 偵測背景程序是否已過期並自動重啟
+function codeStamp() {
+  let max = 0;
+  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js']) {
+    try { max = Math.max(max, Math.floor(fs.statSync(path.join(__dirname, f)).mtimeMs)); } catch { /* ignore */ }
+  }
+  return max;
+}
+const BUILD_STAMP = codeStamp();
+
+// ---- session 清單 / 群組（Claude + Antigravity） ------------------------------
+const metaCache = new Map(); // file -> meta
 
 function readChunk(file, start, len) {
   const fd = fs.openSync(file, 'r');
@@ -52,21 +69,34 @@ function readChunk(file, start, len) {
   } finally { fs.closeSync(fd); }
 }
 
-function sessionMeta(file, st) {
+function claudeSessionMeta(file, st) {
   const hit = metaCache.get(file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
-  const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', firstPrompt: '', root: (hit && hit.root) || '' };
+  const meta = { mtimeMs: st.mtimeMs, customTitle: '', title: '', cwd: '', firstPrompt: '', root: (hit && hit.root) || '' };
   const head = readChunk(file, 0, Math.min(st.size, 256 * 1024));
   const tail = st.size > 256 * 1024 ? readChunk(file, st.size - 256 * 1024, 256 * 1024) : head;
+  let aiTitle = '';
   for (const line of tail.split('\n').reverse()) {
-    if (line.includes('"ai-title"')) {
-      try { meta.title = JSON.parse(line).aiTitle || ''; break; } catch { /* 片段行 */ }
+    if (!meta.customTitle && line.includes('"custom-title"')) {
+      try {
+        const r = JSON.parse(line);
+        if (r.type === 'custom-title' && typeof r.customTitle === 'string' && r.customTitle.trim()) {
+          meta.customTitle = r.customTitle.trim();
+        }
+      } catch { /* 片段行 */ }
     }
+    if (!aiTitle && line.includes('"ai-title"')) {
+      try {
+        const r = JSON.parse(line);
+        if (r.type === 'ai-title' && r.aiTitle) aiTitle = r.aiTitle;
+      } catch { /* 片段行 */ }
+    }
+    if (meta.customTitle && aiTitle) break;
   }
+  meta.title = meta.customTitle || aiTitle;
   for (const line of head.split('\n')) {
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (!meta.cwd && r.cwd) meta.cwd = r.cwd;
-    // 群組鍵：第一個使用者訊息的 uuid（分岔檔會保留相同的 uuid）
     if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = r.uuid;
     if (!meta.firstPrompt && r.type === 'user' && !r.isMeta && typeof (r.message && r.message.content) === 'string'
       && !r.message.content.startsWith('<')) meta.firstPrompt = r.message.content.slice(0, 80);
@@ -76,21 +106,22 @@ function sessionMeta(file, st) {
   return meta;
 }
 
-function listSessions() {
+function listClaudeSessions() {
   const out = [];
   let projects = [];
-  try { projects = fs.readdirSync(ROOT, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
+  try { projects = fs.readdirSync(CLAUDE_ROOT, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
   for (const p of projects) {
     let files = [];
-    try { files = fs.readdirSync(path.join(ROOT, p.name)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
+    try { files = fs.readdirSync(path.join(CLAUDE_ROOT, p.name)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
     for (const f of files) {
-      const file = path.join(ROOT, p.name, f);
+      const file = path.join(CLAUDE_ROOT, p.name, f);
       let st; try { st = fs.statSync(file); } catch { continue; }
       if (st.size === 0) continue;
-      const meta = sessionMeta(file, st);
+      const meta = claudeSessionMeta(file, st);
       const id = f.slice(0, -6);
       out.push({
-        project: p.name, id, file, mtime: st.mtimeMs, size: st.size,
+        source: 'claude', project: p.name, id, file, mtime: st.mtimeMs, size: st.size,
+        customTitle: meta.customTitle || '',
         title: meta.title || meta.firstPrompt || '(無標題)', cwd: meta.cwd,
         group: meta.root ? `g-${meta.root}` : `s-${id}`,
       });
@@ -99,29 +130,197 @@ function listSessions() {
   return out;
 }
 
-function listGroups() {
-  const groups = new Map();
-  for (const s of listSessions()) {
-    let g = groups.get(s.group);
-    if (!g) { g = { key: s.group, sessions: [], mtime: 0, title: '', cwd: s.cwd }; groups.set(s.group, g); }
-    g.sessions.push(s.id);
-    g.mtime = Math.max(g.mtime, s.mtime);
-    const t = s.title.trim().split('\n')[0];
-    if (!g.title || (g.title.startsWith('⑂') && !t.startsWith('⑂'))) g.title = t;
+function inferDirFromAgyToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls)) return '';
+  for (const tc of toolCalls) {
+    const raw = tc && tc.args && (tc.args.Path || tc.args.Cwd);
+    if (typeof raw !== 'string') continue;
+    let p = raw;
+    try { p = JSON.parse(raw); } catch { /* plain string */ }
+    if (typeof p !== 'string') continue;
+    if (!p.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(p)) continue;
+    if (/[\\/]\.gemini[\\/]|^\/(?:tmp|var|private|etc|usr|opt)\b/i.test(p)) continue;
+    return path.dirname(p);
   }
-  for (const g of groups.values()) g.title = g.title.replace(/^(⑂\s*)+/, '') || '(無標題)';
-  return [...groups.values()].sort((a, b) => b.mtime - a.mtime);
+  return '';
 }
 
-function groupFiles(key) {
-  return listSessions().filter(s => s.group === key).map(s => s.file);
+function agySessionMeta(file, st) {
+  const hit = metaCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', hasUserInput: false };
+  const head = readChunk(file, 0, Math.min(st.size, 128 * 1024));
+  for (const line of head.split('\n')) {
+    if (!line.trim()) continue;
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (!meta.hasUserInput && r.type === 'USER_INPUT' && (!r.source || r.source === 'USER_EXPLICIT')) {
+      const txt = extractUserText(r.content);
+      if (txt) {
+        meta.hasUserInput = true;
+        meta.title = txt.split('\n')[0].slice(0, 80);
+      }
+    }
+    if (!meta.cwd && r.type === 'PLANNER_RESPONSE' && r.tool_calls) {
+      meta.cwd = inferDirFromAgyToolCalls(r.tool_calls);
+    }
+    if (meta.hasUserInput && meta.cwd) break;
+  }
+  metaCache.set(file, meta);
+  return meta;
+}
+
+function agyTranscriptPath(convId) {
+  const logsDir = path.join(AGY_BRAIN_DIR, convId, '.system_generated', 'logs');
+  const compact = path.join(logsDir, 'transcript.jsonl');
+  if (fs.existsSync(compact)) return compact;
+  const full = path.join(logsDir, 'transcript_full.jsonl');
+  if (fs.existsSync(full)) return full;
+  return null;
+}
+
+// Antigravity 原生標題同步（當伺服器具備 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 時）
+const agyTitleCache = new Map(); // convId -> native title
+let agySyncInFlight = false;
+
+function callAgyService(method, payload) {
+  return new Promise((resolve, reject) => {
+    if (!AGY_LS_ADDRESS || !AGY_CSRF_TOKEN) {
+      return reject(Object.assign(new Error('未設定 Antigravity 連線環境變數'), { code: 503 }));
+    }
+    const [host, portStr] = AGY_LS_ADDRESS.split(':');
+    const body = JSON.stringify(payload || {});
+    const req = http.request({
+      hostname: host || '127.0.0.1',
+      port: Number(portStr) || 80,
+      path: `/product.v1.ConversationService/${method}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': AGY_CSRF_TOKEN,
+      },
+      timeout: 3500,
+    }, (res) => {
+      let s = '';
+      res.on('data', c => s += c);
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          return reject(Object.assign(new Error(`Antigravity API HTTP ${res.statusCode}: ${s.slice(0, 160)}`), { code: 502 }));
+        }
+        try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(Object.assign(new Error('Antigravity API 逾時'), { code: 504 })); });
+    req.on('error', (err) => reject(Object.assign(new Error(`無法連線 Antigravity 服務：${err.message}`), { code: 502 })));
+    req.write(body);
+    req.end();
+  });
+}
+
+async function refreshAgyTitles() {
+  if (!AGY_LS_ADDRESS || !AGY_CSRF_TOKEN || agySyncInFlight) return;
+  agySyncInFlight = true;
+  try {
+    const res = await callAgyService('ListConversations', { pageSize: 100, includeArchived: true });
+    let changed = false;
+    for (const c of (res.conversations || [])) {
+      const t = (c.annotations && c.annotations.title) || (c.state && c.state.summary) || '';
+      if (c.id && t && agyTitleCache.get(c.id) !== t) {
+        agyTitleCache.set(c.id, t);
+        changed = true;
+      }
+    }
+    if (changed) titleRev++;
+  } catch { /* 非 Antigravity 連線環境時靜默略過 */ }
+  finally { agySyncInFlight = false; }
+}
+if (AGY_LS_ADDRESS && AGY_CSRF_TOKEN) {
+  refreshAgyTitles();
+  setInterval(refreshAgyTitles, 5000);
+}
+
+function listAgySessions() {
+  const out = [];
+  let dirs = [];
+  try { dirs = fs.readdirSync(AGY_BRAIN_DIR, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
+  for (const d of dirs) {
+    if (!ID_RE.test(d.name)) continue;
+    const file = agyTranscriptPath(d.name);
+    if (!file) continue;
+    let st; try { st = fs.statSync(file); } catch { continue; }
+    if (st.size === 0) continue;
+    const meta = agySessionMeta(file, st);
+    if (!meta.hasUserInput) continue; // 略過沒有互動提問的子代理或空白目錄
+    const nativeTitle = agyTitleCache.get(d.name);
+    out.push({
+      source: 'agy',
+      project: 'agy',
+      id: d.name,
+      file,
+      mtime: st.mtimeMs,
+      size: st.size,
+      title: nativeTitle || meta.title || '(Antigravity 對話)',
+      cwd: meta.cwd,
+      group: `agy-${d.name}`,
+    });
+  }
+  return out;
+}
+
+function listGroups(sourceFilter = '') {
+  const groups = new Map();
+  if (!sourceFilter || sourceFilter === 'claude') {
+    for (const s of listClaudeSessions()) {
+      let g = groups.get(s.group);
+      if (!g) { g = { key: s.group, source: 'claude', sessions: [], mtime: 0, title: '', customTitle: '', customMtime: 0, cwd: s.cwd }; groups.set(s.group, g); }
+      g.sessions.push(s.id);
+      g.mtime = Math.max(g.mtime, s.mtime);
+      if (s.customTitle && s.mtime >= g.customMtime) {
+        g.customTitle = s.customTitle.trim().split('\n')[0];
+        g.customMtime = s.mtime;
+      }
+      const t = s.title.trim().split('\n')[0];
+      if (!g.title || (g.title.startsWith('⑂') && !t.startsWith('⑂'))) g.title = t;
+    }
+  }
+  if (!sourceFilter || sourceFilter === 'agy') {
+    for (const s of listAgySessions()) {
+      groups.set(s.group, {
+        key: s.group,
+        source: 'agy',
+        sessions: [s.id],
+        mtime: s.mtime,
+        title: s.title.trim().split('\n')[0] || '(Antigravity 對話)',
+        cwd: s.cwd,
+      });
+    }
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    const title = (g.customTitle || g.title).replace(/^(⑂\s*)+/, '') || '(無標題)';
+    out.push({ key: g.key, source: g.source, sessions: g.sessions, mtime: g.mtime, title, cwd: g.cwd });
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+
+function claudeGroupFiles(key) {
+  return listClaudeSessions().filter(s => s.group === key).map(s => s.file);
 }
 
 // ---- 解析狀態快取 -------------------------------------------------------------
-const states = new Map();
-function getState(file) {
-  let s = states.get(file);
-  if (!s) { s = new SessionState(file); states.set(file, s); }
+const claudeStates = new Map();
+function getClaudeState(file) {
+  let s = claudeStates.get(file);
+  if (!s) { s = new SessionState(file); claudeStates.set(file, s); }
+  s.update();
+  return s;
+}
+
+const agyStates = new Map();
+function getAgyState(convId, file) {
+  let s = agyStates.get(file);
+  if (!s) { s = new AgySessionState(convId, file); agyStates.set(file, s); }
   s.update();
   return s;
 }
@@ -129,25 +328,47 @@ function getState(file) {
 function withExternal(st, ids) {
   const live = liveElsewhere();
   for (const id of ids) if (live.has(id)) st[id] = { ...(st[id] || { running: false }), external: live.get(id) };
-  for (const id of ids) {
-    const q = queues.get(id);
-    if (q && q.length) st[id] = { ...(st[id] || { running: false }), queue: q.map(it => ({ id: it.id, text: it.text.slice(0, 300) })) };
-  }
   return st;
 }
 
 function buildGroup(key) {
-  const files = groupFiles(key);
-  const sts = files.map(getState);
+  if (key.startsWith('agy-')) {
+    const convId = key.slice(4);
+    const file = agyTranscriptPath(convId);
+    if (!file) {
+      return {
+        source: 'agy', a: { title: '找不到對話', turns: new Map(), out: [], latest: null }, sts: [],
+        payload: { key, source: 'agy', canBranch: false, title: '找不到對話', cwd: '', sessions: [], latestSession: null, status: {}, turns: [] },
+      };
+    }
+    const s = getAgyState(convId, file);
+    const cachedTitle = agyTitleCache.get(convId);
+    if (cachedTitle) s.title = cachedTitle;
+    const a = assembleAgy(s);
+    const ids = [s.id];
+    return {
+      source: 'agy', a, sts: [s],
+      payload: {
+        key, source: 'agy', canBranch: false, title: a.title, cwd: s.launchCwd,
+        sessions: [{ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: a.title }],
+        latestSession: s.id,
+        status: terminal.status(ids),
+        turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
+      },
+    };
+  }
+
+  const files = claudeGroupFiles(key);
+  const sts = files.map(getClaudeState);
   const a = assemble(sts);
   const ids = sts.map(s => s.id);
   return {
-    a, sts,
+    source: 'claude', a, sts,
     payload: {
-      key, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
+      key, source: 'claude', canBranch: true, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
       sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
       latestSession: a.latest ? a.latest.id : null,
-      status: withExternal(runner.status(ids), ids),
+      status: withExternal(terminal.status(ids), ids),
       turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     },
   };
@@ -161,10 +382,14 @@ function json(res, code, obj) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
-// 前端用的函式庫直接從 node_modules 提供（不需連外網）
+// 前端用的函式庫直接從 node_modules 提供（不需建置、不需連外網）
 const VENDOR = {
-  '/vendor/marked.js': path.join(__dirname, 'node_modules', 'marked', 'lib', 'marked.umd.js'),
-  '/vendor/purify.js': path.join(__dirname, 'node_modules', 'dompurify', 'dist', 'purify.min.js'),
+  '/vendor/marked.js': { file: path.join(__dirname, 'node_modules', 'marked', 'lib', 'marked.umd.js'), type: 'text/javascript' },
+  '/vendor/purify.js': { file: path.join(__dirname, 'node_modules', 'dompurify', 'dist', 'purify.min.js'), type: 'text/javascript' },
+  '/vendor/xterm.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'xterm', 'lib', 'xterm.js'), type: 'text/javascript' },
+  '/vendor/xterm.css': { file: path.join(__dirname, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), type: 'text/css' },
+  '/vendor/xterm-fit.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'addon-fit', 'lib', 'addon-fit.js'), type: 'text/javascript' },
+  '/vendor/xterm-links.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'addon-web-links', 'lib', 'addon-web-links.js'), type: 'text/javascript' },
 };
 function serveFile(res, file, type) {
   fs.readFile(file, (err, data) => {
@@ -185,14 +410,14 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-// 即時推送：輪詢群組內所有檔案（含新長出來的分岔檔）與執行狀態。
+// 即時推送：輪詢群組內所有檔案與終端機狀態。
 function streamGroup(req, res, key) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
   let last = '';
   const tick = () => {
     try {
       const { payload } = buildGroup(key);
-      const sig = JSON.stringify([annotations.rev(), payload.sessions, payload.status, payload.turns.length,
+      const sig = JSON.stringify([annotations.rev(), titleRev, payload.title, payload.sessions, payload.status, payload.turns.length,
         payload.turns.map(t => t.lastTs).join()]);
       if (sig !== last) { last = sig; res.write(`event: tree\ndata: ${JSON.stringify(payload)}\n\n`); }
       else res.write(': ping\n\n');
@@ -206,129 +431,179 @@ function streamGroup(req, res, key) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let s = '';
-    // 貼上的圖片會以 base64 夾帶，所以上限放寬到 60 MB
-    req.on('data', (c) => { s += c; if (s.length > 60e6) { reject(Object.assign(new Error('內容太大'), { code: 413 })); req.destroy(); } });
+    req.on('data', (c) => { s += c; if (s.length > 2e6) { reject(Object.assign(new Error('內容太大'), { code: 413 })); req.destroy(); } });
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
     req.on('error', reject);
   });
 }
 
-// 會執行 claude 的 API 只接受本機介面發出的請求（防止其他網頁跨站呼叫）。
-function allowAction(req) {
+function isLocalOrigin(req, requireOrigin = false) {
   const host = String(req.headers.host || '');
   const okHost = host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
   const origin = req.headers.origin;
-  const okOrigin = !origin || origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
-  return req.method === 'POST' && okHost && okOrigin && req.headers['x-claude-tree'] === '1'
+  const okOrigin = origin
+    ? (origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`)
+    : !requireOrigin;
+  return okHost && okOrigin;
+}
+
+function allowAction(req) {
+  return req.method === 'POST' && isLocalOrigin(req, false) && req.headers['x-claude-tree'] === '1'
     && String(req.headers['content-type'] || '').startsWith('application/json');
 }
 
-const runOpts = (body) => ({
-  model: body.model ? String(body.model) : undefined,
-  permissionMode: body.permissionMode ? String(body.permissionMode) : undefined,
-  effort: body.effort ? String(body.effort) : undefined,
-  images: cleanImages(body.images),
-});
+// 從群組中的某個節點開啟內嵌終端機（支援 Claude 與 Antigravity）
+function openInGroup(key, body) {
+  const { source, a, sts } = buildGroup(key);
 
-const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-function cleanImages(list) {
-  if (!Array.isArray(list)) return [];
-  if (list.length > 20) throw Object.assign(new Error('一次最多 20 張圖片'), { code: 400 });
-  return list.map((im) => {
-    const mediaType = String(im && im.mediaType || '');
-    const data = String(im && im.data || '');
-    if (!IMAGE_TYPES.has(mediaType) || !/^[A-Za-z0-9+/=]+$/.test(data)) throw Object.assign(new Error('不支援的圖片格式'), { code: 400 });
-    return { mediaType, data };
-  });
-}
+  if (source === 'agy') {
+    if (body.branch) throw Object.assign(new Error('Antigravity 對話暫不支援從歷史節點分岔，請直接接續對話'), { code: 400 });
+    const s = sts[0];
+    if (!s) throw Object.assign(new Error('找不到這個 Antigravity 對話'), { code: 404 });
+    const existing = terminal.findBySession(s.id, true);
+    if (existing) return { term: terminal.list().find(t => t.id === existing.id), reused: true, forked: false };
+    const term = terminal.create({
+      engine: 'agy',
+      sessionId: s.id,
+      resume: true,
+      cwd: s.launchCwd,
+      groupKey: key,
+      label: `agy · ${(a.title || '').slice(0, 18)}`,
+      cols: body.cols,
+      rows: body.rows,
+    });
+    return { term, reused: false, forked: false };
+  }
 
-// 從某個回合接續：若它剛好是某個 session 的最新位置就直接接續，否則先分岔出新 session。
-// 排隊中的訊息：某條分支正在回覆時送出的內容，等回合結束後自動送出（和 Claude Code CLI 一樣）
-// sessionId -> [{ id, text, images, opts, file, at }]
-const queues = new Map();
-let queueSeq = 0;
-
-function enqueue(s, text, opts) {
-  const q = queues.get(s.id) || [];
-  const item = { id: String(++queueSeq), text, opts, file: s.file, at: Date.now() };
-  q.push(item);
-  queues.set(s.id, q);
-  return item;
-}
-
-// 回合結束：被使用者停止就保留佇列（由停止動作取回），否則把排隊的訊息合併成一則送出
-runner.onFinish((sessionId, result) => {
-  const q = queues.get(sessionId);
-  if (!q || !q.length || (result && result.stopped)) return;
-  queues.delete(sessionId);
-  const s = getState(q[0].file);
-  const last = q[q.length - 1];
-  const opts = { ...last.opts, images: q.flatMap(it => it.opts.images || []) };
-  setTimeout(() => {  // 等 claude 把檔案寫完、程序完全結束
-    try { runner.start({ sessionId, resume: true, cwd: s.launchCwd, text: q.map(it => it.text).join('\n\n'), ...opts }); }
-    catch (e) { console.error('送出排隊訊息失敗', e.message); }
-  }, 300);
-});
-
-const recentSends = new Map();  // 防止重複送出：`${群組}|${節點}|${內容}` -> 時間
-
-async function sendInGroup(key, body) {
-  const text = String(body.text || '').replace(/\r\n/g, '\n').trim();
-  if (!text) throw Object.assign(new Error('沒有內容'), { code: 400 });
-  const opts = runOpts(body);  // 先驗證，避免分岔後才發現圖片格式不對
-  const { a, sts } = buildGroup(key);
   const from = body.from || (a.latest && a.latest.leaf);
   if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
-  if (from === 'root') throw Object.assign(new Error('要從頭開始請用「新對話」'), { code: 400 });
-
-  // 同一段內容短時間內又送一次（連按 Enter、重複點擊）就擋下，避免一次開出兩個節點
-  const dupKey = `${key}|${from}|${text}`;
-  const lastAt = recentSends.get(dupKey);
-  if (lastAt && Date.now() - lastAt < 10000) throw Object.assign(new Error('剛剛已經送出相同的內容'), { code: 409 });
+  if (from === 'root') throw Object.assign(new Error('要從頭開始請用「＋ 新對話」'), { code: 400 });
 
   const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
   const atLeaf = byRecent.filter(s => s.leaf === from);
-  // 這條分支正在回覆中：先排隊，回合結束後自動送出（要另開分支請用節點上的「⑂ 新分支」）
-  if (!body.branch && atLeaf.length && atLeaf.every(s => runner.isRunning(s.id))) {
-    recentSends.set(dupKey, Date.now());
-    const item = enqueue(atLeaf[0], text, opts);
-    return { sessionId: atLeaf[0].id, forked: false, queued: true, queueId: item.id };
+  const wantBranch = !!body.branch;
+  const auto = !!body.auto;
+
+  if (!wantBranch) {
+    for (const s of atLeaf) {
+      const existing = terminal.findBySession(s.id, true);
+      if (existing) return { term: terminal.list().find(t => t.id === existing.id), reused: true, forked: false };
+    }
   }
-  // 在終端機開著的 session 不能同時從這裡寫入，否則兩邊會各自接在自己記得的位置，檔案裡憑空長出分支
+
   const live = liveElsewhere();
-  let target = atLeaf.find(s => !runner.isRunning(s.id) && !live.has(s.id));
-  const reason = !target && atLeaf.some(s => live.has(s.id)) ? 'external' : (!target ? 'branch' : null);
-  recentSends.set(dupKey, Date.now());
-  for (const [k, t] of recentSends) if (Date.now() - t > 60000) recentSends.delete(k);
+  let target = !wantBranch ? atLeaf.find(s => !live.has(s.id)) : null;
+  const reason = !target && !wantBranch && atLeaf.some(s => live.has(s.id)) ? 'external' : (!target ? 'branch' : null);
+
+  // 自動載入（切換對話或點節點）時不自動複製分岔，避免瀏覽歷史或外部開啟的 session 時誤產多餘檔案
+  if (auto && !target) {
+    return { term: null, reused: false, forked: false, skipped: true, reason };
+  }
+
   let forked = false;
+  let cwd = target ? target.launchCwd : '';
+  let sessionId = target ? target.id : '';
+
   if (!target) {
     const src = byRecent.find(s => s.records.has(from));
     if (!src) throw Object.assign(new Error('找不到包含這個節點的 session'), { code: 400 });
     const f = forkSession(src, from);
-    target = getState(f.file);
+    getClaudeState(f.file);
+    sessionId = f.id;
+    cwd = src.launchCwd;
     forked = true;
   }
-  try {
-    runner.start({ sessionId: target.id, resume: true, cwd: target.launchCwd, text, ...opts });
-  } catch (e) { recentSends.delete(dupKey); throw e; }
-  return { sessionId: target.id, forked, reason: forked ? reason : null };
+
+  const idx = sts.findIndex(s => s.id === sessionId);
+  const label = forked ? `⑂ S${sts.length + 1}` : (idx >= 0 ? `S${idx + 1}` : sessionId.slice(0, 6));
+  const term = terminal.create({
+    engine: 'claude',
+    sessionId,
+    resume: true,
+    cwd,
+    groupKey: key,
+    label: `${label} · ${(a.title || '').slice(0, 18)}`,
+    cols: body.cols,
+    rows: body.rows,
+  });
+  return { term, reused: false, forked, reason: forked ? reason : null };
 }
 
-// 查詢類指令（/usage、/context…）：在不存檔的分身裡執行，只回傳輸出文字。
-async function runInfo(key, body) {
-  const text = String(body.text || '').trim();
-  const m = text.match(/^\/([\w:.-]+)(\s[\s\S]*)?$/);
-  if (!m || !commands.INFO_COMMANDS.has(m[1])) throw Object.assign(new Error('不是查詢類指令'), { code: 400 });
-  let cwd = String(body.cwd || '').trim(), resumeId = null;
-  if (key) {
-    const { a, sts } = buildGroup(key);
-    const from = body.from || (a.latest && a.latest.leaf);
-    const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
-    const s = byRecent.find(x => x.leaf === from) || byRecent.find(x => x.records.has(from)) || byRecent[0];
-    if (s) { resumeId = s.id; cwd = s.launchCwd; }
+// 原生修改 session 標題：
+// - Claude Code：追加原生 `custom-title` 紀錄至群組內每個 .jsonl（並同步更新 sessions-index.json 若存在），與 `claude --resume` 完全同步
+// - Antigravity (agy)：呼叫官方 `ConversationService/UpdateConversation` 同步修改 `annotations.title`
+function appendClaudeCustomTitle(file, sessionId, title) {
+  let prefix = '';
+  try {
+    const st = fs.statSync(file);
+    if (st.size > 0) {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(1);
+        fs.readSync(fd, buf, 0, 1, st.size - 1);
+        if (buf[0] !== 0x0a) prefix = '\n';
+      } finally { fs.closeSync(fd); }
+    }
+  } catch { /* ignore */ }
+  const line = JSON.stringify({ type: 'custom-title', customTitle: title, sessionId });
+  fs.appendFileSync(file, prefix + line + '\n', 'utf8');
+}
+
+function syncClaudeSessionsIndex(dir, updates) {
+  const indexFile = path.join(dir, 'sessions-index.json');
+  if (!fs.existsSync(indexFile)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    const entries = Array.isArray(raw) ? raw : (Array.isArray(raw && raw.entries) ? raw.entries : null);
+    if (!entries) return;
+    let touched = false;
+    for (const e of entries) {
+      if (e && e.sessionId && updates.has(e.sessionId)) {
+        e.customTitle = updates.get(e.sessionId);
+        touched = true;
+      }
+    }
+    if (touched) {
+      const tmp = indexFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(raw, null, 2), 'utf8');
+      fs.renameSync(tmp, indexFile);
+    }
+  } catch { /* 若索引檔格式不同或鎖定則略過，.jsonl 本身已寫入原生標題 */ }
+}
+
+async function renameGroup(key, body) {
+  const title = String((body && body.title) || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+  if (!title) throw Object.assign(new Error('標題不可為空'), { code: 400 });
+
+  if (key.startsWith('agy-')) {
+    const convId = key.slice(4);
+    const file = agyTranscriptPath(convId);
+    if (!file) throw Object.assign(new Error('找不到這個 Antigravity 對話'), { code: 404 });
+    if (!AGY_LS_ADDRESS || !AGY_CSRF_TOKEN) {
+      throw Object.assign(new Error('Antigravity 原生改名需要連線環境變數（ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN）'), { code: 503 });
+    }
+    await callAgyService('UpdateConversation', { conversationId: convId, annotations: { title } });
+    agyTitleCache.set(convId, title);
+    const st = agyStates.get(file);
+    if (st) st.title = title;
+    titleRev++;
+    return { key, source: 'agy', title, synced: true };
   }
-  if (cwd && !(fs.existsSync(cwd) && fs.statSync(cwd).isDirectory())) cwd = '';
-  return runner.runOnce({ cwd: cwd || os.homedir(), resumeId, text });
+
+  const sessions = listClaudeSessions().filter(s => s.group === key);
+  if (!sessions.length) throw Object.assign(new Error('找不到這個 Claude 對話群組'), { code: 404 });
+  const byDir = new Map();
+  for (const s of sessions) {
+    appendClaudeCustomTitle(s.file, s.id, title);
+    metaCache.delete(s.file);
+    getClaudeState(s.file);
+    const dir = path.dirname(s.file);
+    if (!byDir.has(dir)) byDir.set(dir, new Map());
+    byDir.get(dir).set(s.id, title);
+  }
+  for (const [dir, updates] of byDir) syncClaudeSessionsIndex(dir, updates);
+  titleRev++;
+  return { key, source: 'claude', title, synced: true, filesUpdated: sessions.length };
 }
 
 async function handleAction(req, res, action, key) {
@@ -336,30 +611,37 @@ async function handleAction(req, res, action, key) {
   let body;
   try { body = await readBody(req); } catch (e) { return json(res, e.code || 400, { error: String(e.message || e) }); }
   try {
-    if (action === 'send') return json(res, 200, { ok: true, ...(await sendInGroup(key, body)) });
-    if (action === 'stop') {
-      // 停止時取回排隊中的訊息，讓介面放回輸入框
-      const id = String(body.sessionId || '');
-      const q = queues.get(id) || [];
-      queues.delete(id);
-      return json(res, 200, { ok: runner.stop(id), returned: q.map(it => it.text) });
-    }
-    if (action === 'unqueue') {
-      const id = String(body.sessionId || '');
-      const q = (queues.get(id) || []).filter(it => it.id !== String(body.queueId || ''));
-      if (q.length) queues.set(id, q); else queues.delete(id);
-      return json(res, 200, { ok: true });
-    }
-    if (action === 'info') return json(res, 200, await runInfo(key, body));
+    if (action === 'open') return json(res, 200, { ok: true, ...openInGroup(key, body) });
+    if (action === 'rename') return json(res, 200, { ok: true, ...(await renameGroup(key, body)) });
     if (action === 'annotate') return json(res, 200, { ok: true, ann: annotations.set(String(body.id || ''), body) });
-    if (action === 'new') {
-      const cwd = String(body.cwd || '').trim();
-      const text = String(body.text || '').trim();
-      if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: '工作目錄不存在' });
-      if (!text) return json(res, 400, { error: '沒有內容' });
-      const sessionId = crypto.randomUUID();
-      runner.start({ sessionId, resume: false, cwd, text, ...runOpts(body) });
-      return json(res, 200, { ok: true, sessionId });
+    if (action === 'term-new') {
+      const engine = body.engine === 'agy' ? 'agy' : 'claude';
+      const cwd = String(body.cwd || '').trim() || os.homedir();
+      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: '工作目錄不存在' });
+      const sessionId = engine === 'claude' ? crypto.randomUUID() : null;
+      const base = path.basename(cwd) || cwd;
+      const term = terminal.create({
+        engine,
+        sessionId,
+        resume: false,
+        cwd,
+        groupKey: null,
+        label: engine === 'agy' ? `＋ agy · ${base}` : `＋ ${base}`,
+        cols: body.cols,
+        rows: body.rows,
+      });
+      return json(res, 200, { ok: true, term, engine, sessionId, startedAt: Date.now() });
+    }
+    if (action === 'term-close') {
+      return json(res, 200, { ok: terminal.close(key) });
+    }
+    if (action === 'term-restart') {
+      const t = terminal.get(key);
+      if (!t) return json(res, 404, { error: '找不到這個終端機分頁' });
+      const hasFile = t.engine === 'agy'
+        ? !!(t.sessionId && agyTranscriptPath(t.sessionId))
+        : !!listClaudeSessions().find(s => s.id === t.sessionId);
+      return json(res, 200, { ok: true, term: terminal.restart(key, { resume: hasFile }) });
     }
   } catch (e) {
     return json(res, e.code || 500, { error: String(e.message || e) });
@@ -371,25 +653,58 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
-    if (p === '/api/groups') return json(res, 200, listGroups().slice(0, 200));
-    if (p === '/api/commands') return json(res, 200, commands.list(url.searchParams.get('cwd') || ''));
-    if (VENDOR[p]) return serveFile(res, VENDOR[p], 'text/javascript');
-    if (p === '/api/new') return await handleAction(req, res, 'new');
-    if (p === '/api/info') return await handleAction(req, res, 'info');
-    if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
-    if (p === '/api/tags') return json(res, 200, annotations.allTags());
-    if (p === '/api/find') { // 由 session id 找群組（新對話建立後用）
-      const id = url.searchParams.get('session');
-      const s = listSessions().find(x => x.id === id);
-      // 第一個提問還沒寫入前，群組代號是暫時的 s-…（之後會變成 g-…），先不要回傳；any=1 時接受暫時代號
-      const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
-      return ready ? json(res, 200, { group: s.group }) : json(res, 404, { error: 'not yet' });
+    if (p === '/api/health') return json(res, 200, { ok: true, pid: process.pid, build: BUILD_STAMP });
+    if (p === '/api/groups') {
+      const src = url.searchParams.get('source') || '';
+      const valid = (src === 'claude' || src === 'agy') ? src : '';
+      return json(res, 200, listGroups(valid).slice(0, 300));
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|send|stop|info|unqueue)$/);
+    if (p === '/api/terminals') return json(res, 200, terminal.list());
+    if (VENDOR[p]) return serveFile(res, VENDOR[p].file, VENDOR[p].type);
+    if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
+    if (p === '/api/terminals/new') return await handleAction(req, res, 'term-new');
+    if (p === '/api/tags') return json(res, 200, annotations.allTags());
+    if (p === '/api/find') { // 由 session id（Claude）或啟動時間（agy）找新建立的群組
+      const id = url.searchParams.get('session');
+      if (id) {
+        const s = listClaudeSessions().find(x => x.id === id);
+        const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
+        if (ready) {
+          const t = terminal.findBySession(id, false);
+          if (t && !t.groupKey) terminal.updateMeta(t.id, { groupKey: s.group, label: `S1 · ${(s.title || '').slice(0, 18)}` });
+          return json(res, 200, { group: s.group });
+        }
+        return json(res, 404, { error: 'not yet' });
+      }
+      const since = Number(url.searchParams.get('agySince') || 0);
+      const termId = url.searchParams.get('termId') || '';
+      if (since > 0) {
+        const recent = listAgySessions().filter(x => x.mtime >= since).sort((a, b) => b.mtime - a.mtime)[0];
+        if (recent) {
+          if (termId) {
+            const t = terminal.get(termId);
+            if (t && !t.groupKey) {
+              t.sessionId = recent.id;
+              terminal.updateMeta(termId, { groupKey: recent.group, label: `agy · ${(recent.title || '').slice(0, 18)}` });
+            }
+          }
+          return json(res, 200, { group: recent.group });
+        }
+      }
+      return json(res, 404, { error: 'not yet' });
+    }
+    const tm = p.match(/^\/api\/terminals\/([^/]+)\/(close|restart)$/);
+    if (tm) {
+      const id = decodeURIComponent(tm[1]);
+      if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
+      return await handleAction(req, res, `term-${tm[2]}`, id);
+    }
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
-      if (['send', 'stop', 'info', 'unqueue'].includes(m[2])) return await handleAction(req, res, m[2], key);
+      if (m[2] === 'open') return await handleAction(req, res, 'open', key);
+      if (m[2] === 'rename') return await handleAction(req, res, 'rename', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       const { a } = buildGroup(key);
       const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');
@@ -403,8 +718,36 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// ---- WebSocket（內嵌終端機 I/O） ----------------------------------------------
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const m = url.pathname.match(/^\/ws\/term\/([^/]+)$/);
+    if (!m || !ID_RE.test(m[1]) || !isLocalOrigin(req, true)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      terminal.attach(m[1], ws);
+    });
+  } catch {
+    socket.destroy();
+  }
+});
+
+const shutdown = () => {
+  terminal.disposeAll();
+  process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Claude Tree 已啟動：http://localhost:${PORT}`);
-  console.log(`讀取：${ROOT}`);
-  console.log(`claude：${runner.CLAUDE_BIN}`);
+  console.log(`讀取 Claude：${CLAUDE_ROOT}`);
+  console.log(`讀取 agy：${AGY_BRAIN_DIR}`);
+  console.log(`claude：${terminal.CLAUDE_BIN}`);
+  console.log(`agy：${terminal.AGY_BIN}`);
 });
