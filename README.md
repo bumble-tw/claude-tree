@@ -1,33 +1,43 @@
-# Claude Tree
+# Session Mind
 
-把 **Claude Code** 與 **Antigravity CLI (`agy`)** 的 session 對話投射成樹狀圖（概念類似 Nodea Tree），並在下方直接內嵌真實終端機（`xterm.js` + `node-pty`）執行原生互動式 `claude` 或 `agy` CLI。
+把 **Claude Code** 與 **Antigravity CLI (`agy`)** 的 session 對話投射成**心智圖與分支樹**，並在下方直接內嵌真實終端機（`xterm.js` + `node-pty`）執行原生互動式 `claude` 或 `agy` CLI。
 
-主角是**樹狀圖與節點**；所有對話輸入、`/` 指令、模型／effort 切換、權限確認、貼圖與排隊全部交給原生 CLI，不需要手動維護一套自製輸入框，也不需要使用者額外安裝 WezTerm。
+主角是**心智圖與節點**；所有對話輸入、`/` 指令、模型／effort 切換、權限確認、貼圖與排隊全部交給原生 CLI，不需要手動維護一套自製輸入框，也不需要使用者額外安裝 WezTerm。
 
 ## 使用
 
 ```bash
-cd claude-tree
 npm install     # 第一次（含 node-pty 與 xterm.js）
-npm run app     # 背景啟動伺服器，並用 Chrome / Edge app 模式開獨立視窗（Windows / macOS / Linux）
-# 或
-npm start       # 只啟動伺服器，自己開 http://localhost:4317
+npm link        # 註冊全域指令 session-mind（短別名 smind，亦相容 claude-tree）
 ```
 
-啟動時會開啟最近更新的對話群組。有新回合時樹會自動捲過去；手動拖曳或縮放後暫停跟隨，按 `⌖` 或開啟終端機後恢復。左側清單、右側內容面板、下方終端機面板都可以拖拉邊緣調整大小（雙擊恢復預設）。
+註冊後可在**任何目錄**直接執行：
+
+```bash
+session-mind               # 背景啟動伺服器（程式更新會自動重啟）並開獨立視窗（亦可用 smind）
+session-mind --status      # 查看執行狀態與 PID
+session-mind --restart     # 強制重啟背景伺服器
+session-mind --stop        # 關閉背景伺服器
+session-mind --port 4320   # 指定連接埠
+session-mind --no-open     # 只確保背景伺服器啟動，不開視窗
+```
+
+不註冊全域指令時，也可在專案目錄執行 `npm run app` 或 `npm start`（開 http://localhost:4317 ）。
+
+啟動時會開啟最近更新的對話群組。有新回合時畫布會自動跟隨；手動拖曳或縮放後暫停跟隨，按定位鈕或開啟終端機後恢復。左側清單、右側內容面板、下方終端機面板都可以拖拉邊緣調整大小（雙擊恢復預設），窄螢幕下會自動收合為側邊抽屜。
 
 ## 主要功能
 
 | 功能 | 說明 |
 |---|---|
-| 雙來源清單與篩選 | 同時讀取 Claude Code（`~/.claude/projects/`）與 Antigravity CLI（`~/.gemini/antigravity-cli/brain/`），左側可切換篩選 **全部 / Claude / agy**。 |
-| 樹狀圖與分支 | 即時監看 `.jsonl` / `transcript.jsonl`，以提問為節點繪製對話樹。Claude 同根分岔出的多個 session 自動合併成一棵樹（標註 `S1`、`S2`）。 |
+| 雙來源清單與原生改名 | 同時讀取 Claude Code（`~/.claude/projects/`）與 Antigravity CLI（`~/.gemini/antigravity-cli/brain/`），左側極簡顯示標題、支援篩選 **全部 / Claude / agy**，並可雙擊或點編輯鈕原生修改 session 標題。 |
+| 心智圖與樹狀雙模式 | 即時監看 `.jsonl` / `transcript.jsonl`，預設以橫向心智圖（多分支語意色帶＋子樹摺疊）呈現，並可一鍵切換直向樹狀圖。Claude 同根分岔出的多個 session 自動合併成一張圖。 |
 | 點節點看內容 | 右側面板以 Markdown（marked + DOMPurify）渲染完整回覆、可展開每個工具呼叫的輸入與結果，並支援顯示附加圖片。 |
-| 節點標註 | 在右側面板替節點命名（🏷）、加 tags、寫備註，自動儲存在 `~/.claude-tree/annotations.json`；上方 Tag 選單可篩選突顯（Claude 與 agy 皆適用）。 |
-| 內嵌終端機（▶ 接續） | 懸停葉節點按 **▶ 接續**（或按終端機列上的 **▶ 接續最新**），直接在下方開分頁執行 `claude --resume <id>` 或 `agy --resume <id>`。若該分頁已開著會直接切過去，不會重複開啟。 |
-| ⑂ 新分支（Claude） | 在 Claude 任一歷史或最新節點按 **⑂ 新分支**，後端把「根 → 該節點」複製成新的 `.jsonl`（原檔不動），立即在下方終端機開啟新分頁接續對話。 |
-| ＋ 新對話 | 可選擇啟動 **Claude Code** 或 **Antigravity (agy)**，選好工作目錄後直接在下方終端機啟動；送出第一則提問後，樹狀圖會自動切換過去並即時繪製。 |
-| 外部終端機防衝突 | 若某個 Claude session 正在外部終端機（WezTerm、VS Code 等）開著，節點上會標 `🖥 外部`，從 Claude Tree 接續時會自動先分岔，避免兩個程序同時寫入同一檔案。 |
+| 節點標註 | 在右側面板替節點命名、加 tags、寫備註，自動儲存在 `~/.session-mind/annotations.json`（相容舊 `~/.claude-tree/annotations.json`）；上方 Tag 選單可篩選突顯（Claude 與 agy 皆適用）。 |
+| 內嵌終端機（接續） | 懸停葉節點按 **接續**（或按終端機列上的 **接續最新**），直接在下方開分頁執行 `claude --resume <id>` 或 `agy --resume <id>`。若該分頁已開著會直接切過去，不會重複開啟。 |
+| 新分支（Claude） | 在 Claude 任一歷史或最新節點按 **新分支**，後端把「根 → 該節點」複製成新的 `.jsonl`（原檔不動），立即在下方終端機開啟新分頁接續對話。 |
+| 新對話 | 可選擇啟動 **Claude Code** 或 **Antigravity (agy)**，選好工作目錄後直接在下方終端機啟動；送出第一則提問後，心智圖會自動切換過去並即時繪製。 |
+| 外部終端機防衝突 | 若某個 Claude session 正在外部終端機（WezTerm、VS Code 等）開著，從 Session Mind 接續時會自動先分岔，避免兩個程序同時寫入同一檔案。 |
 
 ## 環境變數
 

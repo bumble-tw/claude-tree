@@ -1,9 +1,14 @@
 {
-  "name": "claude-tree",
+  "name": "session-mind",
   "version": "0.2.0",
-  "description": "把 Claude Code session 對話投射成分支樹，並內嵌原生互動式終端機接續或分岔對話",
+  "description": "把 Claude Code 與 Antigravity CLI 對話投射成心智圖與分支樹，並內嵌原生互動式終端機接續或分岔對話",
   "private": true,
   "main": "server.js",
+  "bin": {
+    "session-mind": "launch.js",
+    "smind": "launch.js",
+    "claude-tree": "launch.js"
+  },
   "scripts": {
     "start": "node server.js",
     "app": "node launch.js",

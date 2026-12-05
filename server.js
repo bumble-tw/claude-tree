@@ -1,4 +1,4 @@
-// Claude Tree：把 Claude Code 與 Antigravity CLI (agy) 的對話投射成分支樹，並透過內嵌終端機直接接續或開新分支。
+// Session Mind：把 Claude Code 與 Antigravity CLI (agy) 的對話投射成心智圖與分支樹，並透過內嵌終端機直接接續或開新分支。
 // Claude 從同一個根分岔出來的多個 session 會合併成一個「群組」顯示；agy 每個對話為獨立群組。
 'use strict';
 const http = require('http');
@@ -448,7 +448,8 @@ function isLocalOrigin(req, requireOrigin = false) {
 }
 
 function allowAction(req) {
-  return req.method === 'POST' && isLocalOrigin(req, false) && req.headers['x-claude-tree'] === '1'
+  const hdr = req.headers['x-session-mind'] === '1' || req.headers['x-claude-tree'] === '1';
+  return req.method === 'POST' && isLocalOrigin(req, false) && hdr
     && String(req.headers['content-type'] || '').startsWith('application/json');
 }
 
@@ -745,7 +746,7 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Claude Tree 已啟動：http://localhost:${PORT}`);
+  console.log(`Session Mind 已啟動：http://localhost:${PORT}`);
   console.log(`讀取 Claude：${CLAUDE_ROOT}`);
   console.log(`讀取 agy：${AGY_BRAIN_DIR}`);
   console.log(`claude：${terminal.CLAUDE_BIN}`);

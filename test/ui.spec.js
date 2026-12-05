@@ -12,6 +12,7 @@ test.beforeAll(() => {
 
 async function waitForDemoTree(page) {
   await page.goto('/');
+  await expect(page).toHaveTitle('Session Mind');
   await expect(page.locator('#sessList li')).toHaveCount(1);
   // 1 個 root 節點 + 6 個對話回合節點 = 7 個節點、6 條連線
   await expect(page.locator('#nodes .node')).toHaveCount(7);

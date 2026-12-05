@@ -83,7 +83,7 @@ function toast(msg, ms = 3500) {
 
 async function post(url, body) {
   const r = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Claude-Tree': '1' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Session-Mind': '1' }, body: JSON.stringify(body),
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
