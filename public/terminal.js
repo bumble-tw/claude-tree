@@ -168,8 +168,24 @@ window.TermPanel = (() => {
     }
     term.open(slotEl);
 
-    // 複製／貼上捷徑：有選取文字時 Ctrl+C / Cmd+C 複製，沒選取時 Ctrl+C 照常送中斷訊號給 Claude
+    // 終端機快捷鍵：
+    // - Ctrl+Enter / Shift+Enter 送出 LF（\n，等同 Ctrl+J）做換行，避免 xterm 預設送出 CR（\r）直接送出訊息
+    // - 有選取文字時 Ctrl+C / Cmd+C 複製，沒選取時 Ctrl+C 照常送中斷訊號給 CLI
     term.attachCustomKeyEventHandler((e) => {
+      const isEnter = e.key === 'Enter' || e.keyCode === 13;
+      const isNewlineCombo = isEnter && !e.altKey && !e.metaKey && (e.ctrlKey || e.shiftKey);
+      if (isNewlineCombo && !e.isComposing && e.keyCode !== 229) {
+        if (e.type === 'keydown') {
+          e.preventDefault();
+          term.input('\n', true);
+          return false;
+        }
+        if (e.type === 'keypress') {
+          e.preventDefault();
+          return false;
+        }
+        return true;
+      }
       if (e.type !== 'keydown') return true;
       const isMac = navigator.platform.toUpperCase().includes('MAC');
       const mod = isMac ? e.metaKey : (e.ctrlKey && e.shiftKey);

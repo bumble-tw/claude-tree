@@ -110,6 +110,46 @@ test('核心畫面載入、心智圖／樹狀切換、子樹摺疊與無 JS 錯�
   expect(errors).toEqual([]);
 });
 
+test('內嵌終端機按 Ctrl+Enter 與 Shift+Enter 應送出換行（LF），按 Enter 才送出（CR）', async ({ page }) => {
+  const sentInputs = [];
+  await page.routeWebSocket(/\/ws\/term\/term-newline-test/, (ws) => {
+    ws.send(JSON.stringify({
+      type: 'init',
+      term: { id: 'term-newline-test', engine: 'claude', label: '測試終端機', cwd: '/tmp', alive: true },
+      data: '',
+    }));
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === 'input') sentInputs.push(msg.data);
+    });
+  });
+
+  await waitForDemoTree(page);
+  await page.evaluate(() => {
+    window.TermPanel.openOrFocus({
+      id: 'term-newline-test',
+      engine: 'claude',
+      label: '測試終端機',
+      cwd: '/tmp',
+      alive: true,
+    });
+  });
+
+  const termTextarea = page.locator('#termStage .xterm-helper-textarea');
+  await expect(termTextarea).toBeAttached();
+  await page.locator('#termStage .xterm').click();
+  await expect(termTextarea).toBeFocused();
+
+  await page.keyboard.type('a');
+  await page.keyboard.press('Control+Enter');
+  await page.keyboard.type('b');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('c');
+  await page.keyboard.press('Enter');
+
+  await expect.poll(() => sentInputs.join('')).toBe('a\nb\nc\r');
+});
+
 test('左側原生修改 session 標題並同步寫回 .jsonl 紀錄檔', async ({ page }) => {
   const demoFile = path.join(__dirname, 'fixture', 'C--demo', 'demo.jsonl');
   const origContent = fs.readFileSync(demoFile, 'utf8');
