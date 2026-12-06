@@ -204,6 +204,86 @@ test('有新對話回合寫入時，高亮外框與詳情面板自動跳到最�
   }
 });
 
+test('Claude 子代理（subagent）應即時長出子分支節點，點開右側可檢視子對話詳情', async ({ page }) => {
+  const demoDir = path.join(__dirname, 'fixture', 'C--demo');
+  const demoFile = path.join(demoDir, 'demo.jsonl');
+  const subDir = path.join(demoDir, 'demo', 'subagents');
+  const subFile = path.join(subDir, 'agent-e2e01.jsonl');
+  const origContent = fs.readFileSync(demoFile, 'utf8');
+
+  try {
+    await waitForDemoTree(page);
+
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(subFile, [
+      JSON.stringify({
+        isSidechain: true, sessionId: 'demo', agentId: 'e2e01',
+        type: 'user', uuid: 'sub-e2e-u1', parentUuid: null, timestamp: '2026-12-04T05:27:01Z',
+        message: { role: 'user', content: '檢查資料庫 schema 索引' },
+      }),
+      JSON.stringify({
+        isSidechain: true, sessionId: 'demo', agentId: 'e2e01',
+        type: 'assistant', uuid: 'sub-e2e-a1', parentUuid: 'sub-e2e-u1', timestamp: '2026-12-04T05:27:02Z',
+        message: {
+          id: 'sub-e2e-m1',
+          content: [
+            { type: 'tool_use', id: 'sub-e2e-t1', name: 'Grep', input: { pattern: 'CREATE TABLE' } },
+            { type: 'text', text: '已確認 todos 表索引完整。' },
+          ],
+        },
+      }),
+      JSON.stringify({
+        isSidechain: true, sessionId: 'demo', agentId: 'e2e01',
+        type: 'user', uuid: 'sub-e2e-u2', parentUuid: 'sub-e2e-a1', timestamp: '2026-12-04T05:27:03Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sub-e2e-t1', content: 'CREATE TABLE todos (...)' }] },
+      }),
+    ].join('\n') + '\n', 'utf8');
+
+    const agentCall = JSON.stringify({
+      type: 'assistant',
+      uuid: '44444444-4444-4444-8444-444444444444',
+      parentUuid: '3865b28c-7b80-48e1-8fa9-8befa3b3615f',
+      timestamp: '2026-12-04T05:27:00Z',
+      sessionId: 'demo',
+      cwd: 'C:\\demo',
+      message: {
+        id: 'msg-sub-call',
+        content: [{
+          type: 'tool_use', id: 'toolu-sub-e2e01', name: 'Agent',
+          input: { description: '背景檢查資料庫索引', subagent_type: 'Explore', prompt: '檢查資料庫 schema 索引' },
+        }],
+      },
+    });
+    const agentProg = JSON.stringify({
+      type: 'progress',
+      uuid: '55555555-5555-4555-8555-555555555555',
+      parentUuid: '44444444-4444-4444-8444-444444444444',
+      parentToolUseID: 'toolu-sub-e2e01',
+      timestamp: '2026-12-04T05:27:02Z',
+      data: { type: 'agent_progress', agentId: 'e2e01' },
+    });
+    fs.appendFileSync(demoFile, '\n' + agentCall + '\n' + agentProg + '\n', 'utf8');
+
+    const subNode = page.locator('#nodes .node.subagent');
+    await expect(subNode).toHaveCount(1, { timeout: 5000 });
+    await expect(subNode).toContainText('背景檢查資料庫索引');
+    await expect(subNode.locator('.sub-badge')).toHaveText('Explore');
+    await expect(subNode.locator('.sub-tools')).toContainText('工具 ×1');
+    await expect(page.locator('#edges path.subagent-edge')).toHaveCount(1);
+
+    // 點擊子代理節點 → 右側顯示子代理詳情且隱藏「開新分支」鈕
+    await subNode.click();
+    await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
+    await expect(page.locator('#detailKind')).toContainText('子代理 · Explore');
+    await expect(page.locator('#detailBranchBtn')).toHaveClass(/\bhidden\b/);
+    await expect(page.locator('#detailBody')).toContainText('檢查資料庫 schema 索引');
+    await expect(page.locator('#detailBody')).toContainText('已確認 todos 表索引完整');
+  } finally {
+    fs.writeFileSync(demoFile, origContent, 'utf8');
+    fs.rmSync(path.join(demoDir, 'demo'), { recursive: true, force: true });
+  }
+});
+
 test('窄螢幕響應式抽屜不擠壓畫布並支援互斥與遮罩收合', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 720 });
   await waitForDemoTree(page);

@@ -7,7 +7,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { SessionState, assemble, turnDetail } = require('./lib/parse');
+const { SessionState, SubagentState, assemble, turnDetail } = require('./lib/parse');
 const { AgySessionState, assembleAgy, extractUserText } = require('./lib/parse-agy');
 const { forkSession } = require('./lib/fork');
 const terminal = require('./lib/terminal');
@@ -58,30 +58,79 @@ function codeStamp() {
 const BUILD_STAMP = codeStamp();
 
 // ---- session 清單 / 群組（Claude + Antigravity） ------------------------------
-const metaCache = new Map(); // file -> meta
+const MAX_META_CACHE = 1500;
+const MAX_STATE_CACHE = 12;
+const MAX_SUBAGENT_CACHE = 40;
+const MAX_ASSEMBLE_CACHE = 16;
+const LIST_TTL_MS = 4000;
+const GROUP_FILES_TTL_MS = 10000;
+const INTERNAL_SUBAGENT_RE = /^agent-(?:aprompt_suggestion|acompact)-/;
+
+function lruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const v = map.get(key);
+  map.delete(key);
+  map.set(key, v);
+  return v;
+}
+function lruSet(map, key, val, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+const metaCache = new Map(); // file -> meta (LRU)
+let claudeListCache = { at: 0, list: null };
+let legacySubagentsBySession = new Map(); // sessionId -> [agent-*.jsonl]
+let agyListCache = { at: 0, list: null };
+const groupFilesCache = new Map(); // groupKey -> { at, files }
+
+function invalidateListCaches(groupKey = null) {
+  claudeListCache.at = 0;
+  agyListCache.at = 0;
+  if (groupKey) groupFilesCache.delete(groupKey);
+  else groupFilesCache.clear();
+}
 
 function readChunk(file, start, len) {
   const fd = fs.openSync(file, 'r');
   try {
-    const buf = Buffer.alloc(len);
+    const buf = Buffer.allocUnsafe(len);
     const n = fs.readSync(fd, buf, 0, len, start);
     return buf.toString('utf8', 0, n);
   } finally { fs.closeSync(fd); }
 }
 
+function detachStr(s) {
+  return s ? Buffer.from(s, 'utf8').toString('utf8') : '';
+}
+
 function claudeSessionMeta(file, st) {
-  const hit = metaCache.get(file);
+  const hit = lruGet(metaCache, file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
-  const meta = { mtimeMs: st.mtimeMs, customTitle: '', title: '', cwd: '', firstPrompt: '', root: (hit && hit.root) || '' };
-  const head = readChunk(file, 0, Math.min(st.size, 256 * 1024));
-  const tail = st.size > 256 * 1024 ? readChunk(file, st.size - 256 * 1024, 256 * 1024) : head;
+  const needHead = !hit || !hit.root || !hit.cwd || !hit.firstPrompt;
+  const meta = {
+    mtimeMs: st.mtimeMs,
+    customTitle: (hit && hit.customTitle) || '',
+    aiTitle: (hit && hit.aiTitle) || '',
+    title: '',
+    cwd: (hit && hit.cwd) || '',
+    firstPrompt: (hit && hit.firstPrompt) || '',
+    root: (hit && hit.root) || '',
+  };
+  const tailLen = Math.min(st.size, 64 * 1024);
+  const tail = readChunk(file, st.size - tailLen, tailLen);
+  let customTitle = '';
   let aiTitle = '';
   for (const line of tail.split('\n').reverse()) {
-    if (!meta.customTitle && line.includes('"custom-title"')) {
+    if (!customTitle && line.includes('"custom-title"')) {
       try {
         const r = JSON.parse(line);
         if (r.type === 'custom-title' && typeof r.customTitle === 'string' && r.customTitle.trim()) {
-          meta.customTitle = r.customTitle.trim();
+          customTitle = r.customTitle.trim();
         }
       } catch { /* 片段行 */ }
     }
@@ -91,23 +140,49 @@ function claudeSessionMeta(file, st) {
         if (r.type === 'ai-title' && r.aiTitle) aiTitle = r.aiTitle;
       } catch { /* 片段行 */ }
     }
-    if (meta.customTitle && aiTitle) break;
+    if (customTitle && aiTitle) break;
   }
-  meta.title = meta.customTitle || aiTitle;
-  for (const line of head.split('\n')) {
-    let r; try { r = JSON.parse(line); } catch { continue; }
-    if (!meta.cwd && r.cwd) meta.cwd = r.cwd;
-    if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = r.uuid;
-    if (!meta.firstPrompt && r.type === 'user' && !r.isMeta && typeof (r.message && r.message.content) === 'string'
-      && !r.message.content.startsWith('<')) meta.firstPrompt = r.message.content.slice(0, 80);
-    if (meta.cwd && meta.firstPrompt && meta.root) break;
+  if (customTitle) meta.customTitle = customTitle;
+  if (aiTitle) meta.aiTitle = aiTitle;
+  meta.title = meta.customTitle || meta.aiTitle;
+  if (needHead) {
+    const head = st.size <= tailLen ? tail : readChunk(file, 0, Math.min(st.size, 256 * 1024));
+    for (const line of head.split('\n')) {
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (!meta.cwd && r.cwd) meta.cwd = r.cwd;
+      if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = r.uuid;
+      if (!meta.firstPrompt && r.type === 'user' && !r.isMeta && typeof (r.message && r.message.content) === 'string'
+        && !r.message.content.startsWith('<')) meta.firstPrompt = detachStr(r.message.content.slice(0, 80));
+      if (meta.cwd && meta.firstPrompt && meta.root) break;
+    }
   }
-  metaCache.set(file, meta);
+  lruSet(metaCache, file, meta, MAX_META_CACHE);
   return meta;
 }
 
-function listClaudeSessions() {
+function legacyAgentInfo(file, st) {
+  const hit = lruGet(metaCache, file);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  const info = { mtimeMs: st.mtimeMs, isSubagent: false, sessionId: '' };
+  const head = readChunk(file, 0, Math.min(st.size, 16 * 1024));
+  for (const line of head.split('\n')) {
+    if (!line.trim()) continue;
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r.isSidechain || r.agentId) info.isSubagent = true;
+    if (r.sessionId) info.sessionId = detachStr(String(r.sessionId));
+    if (info.isSubagent && info.sessionId) break;
+  }
+  lruSet(metaCache, file, info, MAX_META_CACHE);
+  return info;
+}
+
+function listClaudeSessions({ fresh = false } = {}) {
+  const now = Date.now();
+  if (!fresh && claudeListCache.list && (now - claudeListCache.at < LIST_TTL_MS)) {
+    return claudeListCache.list;
+  }
   const out = [];
+  const legacyMap = new Map();
   let projects = [];
   try { projects = fs.readdirSync(CLAUDE_ROOT, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
   for (const p of projects) {
@@ -117,6 +192,18 @@ function listClaudeSessions() {
       const file = path.join(CLAUDE_ROOT, p.name, f);
       let st; try { st = fs.statSync(file); } catch { continue; }
       if (st.size === 0) continue;
+      // 舊版 Claude Code 會把子代理檔 agent-*.jsonl 放在專案根目錄：歸入父 session 而不單獨列在左側清單
+      if (f.startsWith('agent-')) {
+        if (INTERNAL_SUBAGENT_RE.test(f)) continue;
+        const info = legacyAgentInfo(file, st);
+        if (info.isSubagent) {
+          if (info.sessionId) {
+            if (!legacyMap.has(info.sessionId)) legacyMap.set(info.sessionId, []);
+            legacyMap.get(info.sessionId).push(file);
+          }
+          continue;
+        }
+      }
       const meta = claudeSessionMeta(file, st);
       const id = f.slice(0, -6);
       out.push({
@@ -127,6 +214,8 @@ function listClaudeSessions() {
       });
     }
   }
+  legacySubagentsBySession = legacyMap;
+  claudeListCache = { at: now, list: out };
   return out;
 }
 
@@ -146,8 +235,13 @@ function inferDirFromAgyToolCalls(toolCalls) {
 }
 
 function agySessionMeta(file, st) {
-  const hit = metaCache.get(file);
+  const hit = lruGet(metaCache, file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  // 檔案頭部的使用者首則提問與工作目錄一旦取得就不會改變，不需在對話進行中每次重讀 128KB
+  if (hit && hit.hasUserInput && hit.cwd) {
+    hit.mtimeMs = st.mtimeMs;
+    return hit;
+  }
   const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', hasUserInput: false };
   const head = readChunk(file, 0, Math.min(st.size, 128 * 1024));
   for (const line of head.split('\n')) {
@@ -157,7 +251,7 @@ function agySessionMeta(file, st) {
       const txt = extractUserText(r.content);
       if (txt) {
         meta.hasUserInput = true;
-        meta.title = txt.split('\n')[0].slice(0, 80);
+        meta.title = detachStr(txt.split('\n')[0].slice(0, 80));
       }
     }
     if (!meta.cwd && r.type === 'PLANNER_RESPONSE' && r.tool_calls) {
@@ -165,7 +259,7 @@ function agySessionMeta(file, st) {
     }
     if (meta.hasUserInput && meta.cwd) break;
   }
-  metaCache.set(file, meta);
+  lruSet(metaCache, file, meta, MAX_META_CACHE);
   return meta;
 }
 
@@ -240,7 +334,11 @@ if (AGY_LS_ADDRESS && AGY_CSRF_TOKEN) {
   setInterval(refreshAgyTitles, 5000);
 }
 
-function listAgySessions() {
+function listAgySessions({ fresh = false } = {}) {
+  const now = Date.now();
+  if (!fresh && agyListCache.list && (now - agyListCache.at < LIST_TTL_MS)) {
+    return agyListCache.list;
+  }
   const out = [];
   let dirs = [];
   try { dirs = fs.readdirSync(AGY_BRAIN_DIR, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
@@ -265,6 +363,7 @@ function listAgySessions() {
       group: `agy-${d.name}`,
     });
   }
+  agyListCache = { at: now, list: out };
   return out;
 }
 
@@ -304,26 +403,70 @@ function listGroups(sourceFilter = '') {
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-function claudeGroupFiles(key) {
-  return listClaudeSessions().filter(s => s.group === key).map(s => s.file);
+function claudeGroupFiles(key, { fresh = false } = {}) {
+  const now = Date.now();
+  const hit = groupFilesCache.get(key);
+  if (!fresh && hit && (now - hit.at < GROUP_FILES_TTL_MS)) {
+    return hit.files;
+  }
+  const files = listClaudeSessions({ fresh }).filter(s => s.group === key).map(s => s.file);
+  lruSet(groupFilesCache, key, { at: now, files }, 64);
+  return files;
 }
 
-// ---- 解析狀態快取 -------------------------------------------------------------
+// ---- 解析狀態快取（LRU，避免常駐後端記憶體無限膨脹） ----------------------------
 const claudeStates = new Map();
 function getClaudeState(file) {
-  let s = claudeStates.get(file);
-  if (!s) { s = new SessionState(file); claudeStates.set(file, s); }
+  let s = lruGet(claudeStates, file);
+  if (!s) { s = new SessionState(file); lruSet(claudeStates, file, s, MAX_STATE_CACHE); }
   s.update();
   return s;
+}
+
+const subagentStates = new Map();
+function getSubagentState(file, sessionId) {
+  let s = lruGet(subagentStates, file);
+  if (!s) { s = new SubagentState(file, { sessionId }); lruSet(subagentStates, file, s, MAX_SUBAGENT_CACHE); }
+  s.update();
+  return s;
+}
+
+function discoverSubagentsForSessions(sts) {
+  const out = [];
+  const seen = new Set();
+  for (const s of sts) {
+    const subDir = path.join(path.dirname(s.file), s.id, 'subagents');
+    let files = [];
+    try {
+      files = fs.readdirSync(subDir).filter(f => f.endsWith('.jsonl') && !INTERNAL_SUBAGENT_RE.test(f));
+    } catch { /* 此 session 沒有 subagents 資料夾 */ }
+    for (const f of files) {
+      const full = path.join(subDir, f);
+      if (seen.has(full)) continue;
+      seen.add(full);
+      out.push(getSubagentState(full, s.id));
+    }
+    const legacy = legacySubagentsBySession.get(s.id);
+    if (legacy) {
+      for (const full of legacy) {
+        if (seen.has(full)) continue;
+        seen.add(full);
+        out.push(getSubagentState(full, s.id));
+      }
+    }
+  }
+  return out;
 }
 
 const agyStates = new Map();
 function getAgyState(convId, file) {
-  let s = agyStates.get(file);
-  if (!s) { s = new AgySessionState(convId, file); agyStates.set(file, s); }
+  let s = lruGet(agyStates, file);
+  if (!s) { s = new AgySessionState(convId, file); lruSet(agyStates, file, s, MAX_STATE_CACHE); }
   s.update();
   return s;
 }
+
+const groupAssembleCache = new Map(); // groupKey -> { sig, a }
 
 function withExternal(st, ids) {
   const live = liveElsewhere();
@@ -360,15 +503,32 @@ function buildGroup(key) {
 
   const files = claudeGroupFiles(key);
   const sts = files.map(getClaudeState);
-  const a = assemble(sts);
   const ids = sts.map(s => s.id);
+  const status = withExternal(terminal.status(ids), ids);
+  const sessionLive = {};
+  for (const id of ids) sessionLive[id] = !!(status[id] && (status[id].alive || status[id].external));
+  const subagents = discoverSubagentsForSessions(sts);
+  const now = Date.now();
+  const asmSig = [
+    sts.map(s => `${s.file}:${s.version}:${s.mtimeMs}`).join('|'),
+    subagents.map(s => `${s.file}:${s.version}:${s.mtimeMs}:${(now - s.mtimeMs < 8000) ? 1 : 0}`).join('|'),
+    ids.map(id => (sessionLive[id] ? '1' : '0')).join(''),
+  ].join('#');
+  const hit = lruGet(groupAssembleCache, key);
+  let a;
+  if (hit && hit.sig === asmSig) {
+    a = hit.a;
+  } else {
+    a = assemble(sts, { subagents, sessionLive, now });
+    lruSet(groupAssembleCache, key, { sig: asmSig, a }, MAX_ASSEMBLE_CACHE);
+  }
   return {
     source: 'claude', a, sts,
     payload: {
       key, source: 'claude', canBranch: true, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
       sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
       latestSession: a.latest ? a.latest.id : null,
-      status: withExternal(terminal.status(ids), ids),
+      status,
       turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     },
   };
@@ -414,18 +574,26 @@ function serveStatic(req, res, pathname) {
 function streamGroup(req, res, key) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
   let last = '';
+  let closed = false;
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(timer);
+  };
   const tick = () => {
+    if (closed || res.writableEnded || res.destroyed) return stop();
     try {
       const { payload } = buildGroup(key);
       const sig = JSON.stringify([annotations.rev(), titleRev, payload.title, payload.sessions, payload.status, payload.turns.length,
-        payload.turns.map(t => t.lastTs).join()]);
+        payload.turns.map(t => `${t.lastTs || ''}:${t.tools || 0}:${t.running ? 1 : 0}:${t.subagentStatus || ''}`).join()]);
       if (sig !== last) { last = sig; res.write(`event: tree\ndata: ${JSON.stringify(payload)}\n\n`); }
       else res.write(': ping\n\n');
     } catch (e) { console.error(e); }
   };
-  tick();
   const timer = setInterval(tick, 1000);
-  req.on('close', () => clearInterval(timer));
+  req.on('close', stop);
+  res.on('close', stop);
+  tick();
 }
 
 function readBody(req) {
@@ -510,6 +678,8 @@ function openInGroup(key, body) {
     if (!src) throw Object.assign(new Error('找不到包含這個節點的 session'), { code: 400 });
     const f = forkSession(src, from);
     getClaudeState(f.file);
+    invalidateListCaches(key);
+    groupAssembleCache.delete(key);
     sessionId = f.id;
     cwd = src.launchCwd;
     forked = true;
@@ -587,11 +757,12 @@ async function renameGroup(key, body) {
     agyTitleCache.set(convId, title);
     const st = agyStates.get(file);
     if (st) st.title = title;
+    invalidateListCaches(key);
     titleRev++;
     return { key, source: 'agy', title, synced: true };
   }
 
-  const sessions = listClaudeSessions().filter(s => s.group === key);
+  const sessions = listClaudeSessions({ fresh: true }).filter(s => s.group === key);
   if (!sessions.length) throw Object.assign(new Error('找不到這個 Claude 對話群組'), { code: 404 });
   const byDir = new Map();
   for (const s of sessions) {
@@ -603,6 +774,8 @@ async function renameGroup(key, body) {
     byDir.get(dir).set(s.id, title);
   }
   for (const [dir, updates] of byDir) syncClaudeSessionsIndex(dir, updates);
+  invalidateListCaches(key);
+  groupAssembleCache.delete(key);
   titleRev++;
   return { key, source: 'claude', title, synced: true, filesUpdated: sessions.length };
 }
@@ -668,7 +841,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/find') { // 由 session id（Claude）或啟動時間（agy）找新建立的群組
       const id = url.searchParams.get('session');
       if (id) {
-        const s = listClaudeSessions().find(x => x.id === id);
+        const s = listClaudeSessions({ fresh: true }).find(x => x.id === id);
         const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
         if (ready) {
           const t = terminal.findBySession(id, false);
@@ -680,7 +853,7 @@ const server = http.createServer(async (req, res) => {
       const since = Number(url.searchParams.get('agySince') || 0);
       const termId = url.searchParams.get('termId') || '';
       if (since > 0) {
-        const recent = listAgySessions().filter(x => x.mtime >= since).sort((a, b) => b.mtime - a.mtime)[0];
+        const recent = listAgySessions({ fresh: true }).filter(x => x.mtime >= since).sort((a, b) => b.mtime - a.mtime)[0];
         if (recent) {
           if (termId) {
             const t = terminal.get(termId);

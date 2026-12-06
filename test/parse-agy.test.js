@@ -71,4 +71,33 @@ describe('parse-agy: assembleAgy', () => {
       assert.equal(cur.id, 'root');
     }
   });
+
+  it('ingest 應立即截斷大型原始輸出，且無變動時 assembleAgy 重用快取結果', () => {
+    const huge = 'X'.repeat(50_000);
+    const s = makeState([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-05T06:00:00Z', content: `<USER_REQUEST>${huge}</USER_REQUEST>` },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T06:00:02Z',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/a.txt"', Payload: JSON.stringify(huge) } }],
+        content: huge,
+      },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', created_at: '2026-12-05T06:00:03Z', content: huge },
+    ]);
+
+    // 確認記憶體中步驟已截斷，不保存原始 50KB 巨字串
+    const serialized = JSON.stringify(s.steps);
+    assert.ok(serialized.length < 15_000, `步驟未截斷，長度為 ${serialized.length}`);
+
+    const a1 = assembleAgy(s);
+    const a2 = assembleAgy(s);
+    assert.equal(a1, a2, '資料未變更時應直接命中快取');
+
+    // 新增一步後快取應失效並重新組裝
+    s.ingest(JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: '2026-12-05T06:01:00Z', content: '<USER_REQUEST>下一題</USER_REQUEST>' }));
+    const a3 = assembleAgy(s);
+    assert.notEqual(a3, a1, '新增步驟後應重新組裝');
+    assert.equal(a3.out.length, 3);
+  });
 });

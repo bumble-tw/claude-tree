@@ -34,12 +34,16 @@ window.TermPanel = (() => {
     brightWhite: '#ffffff',
   };
 
-  const tabs = new Map(); // termId -> { meta, term, fit, ws, slotEl, busyTimer }
+  const tabs = new Map(); // termId -> { meta, term, fit, ws, slotEl, busyTimer, ... }
   let activeId = null;
   let collapsed = store.get('ct.termCollapsed', '0') === '1';
   let onSelectTabCb = null;
   let onNotifyCb = null;
   let postFn = null;
+  let lastTabsSig = '';
+
+  const ACK_BATCH_BYTES = 8192;
+  const ACK_FLUSH_MS = 120;
 
   function notify(msg, ms = 3500) {
     if (onNotifyCb) onNotifyCb(msg, ms);
@@ -62,36 +66,46 @@ window.TermPanel = (() => {
     if (!collapsed) fitActive();
   }
 
-  function renderTabs() {
+  function renderTabs(force = false) {
     const list = [...tabs.values()];
     $('termEmpty').classList.toggle('hidden', list.length > 0);
     const active = activeId ? tabs.get(activeId) : null;
     $('termRestartBtn').classList.toggle('hidden', !active || active.meta.alive);
+    const sig = activeId + '|' + list.map(({ meta, disconnected }) =>
+      `${meta.id}:${meta.alive ? 1 : 0}:${meta.busy ? 1 : 0}:${disconnected ? 1 : 0}:${meta.engine}:${meta.label}:${meta.exitCode ?? ''}`
+    ).join('|');
+    if (!force && sig === lastTabsSig) return;
+    lastTabsSig = sig;
     const closeIco = window.Icons ? window.Icons.svg('x', 'ico-xs') : '✕';
-    $('termTabs').innerHTML = list.map(({ meta }) => {
+    $('termTabs').innerHTML = list.map(({ meta, disconnected }) => {
       const dotCls = !meta.alive ? 'dead' : (meta.busy ? 'busy' : '');
       const eng = meta.engine === 'agy' ? 'agy' : 'claude';
       const isOn = meta.id === activeId;
-      const title = `[${eng}] ${meta.label}\n${meta.cwd}${meta.alive ? '' : `（已結束，代碼 ${meta.exitCode ?? '?'}）`}`;
+      const connHint = disconnected ? '（重新連線中…）' : '';
+      const title = `[${eng}] ${meta.label}${connHint}\n${meta.cwd}${meta.alive ? '' : `（已結束，代碼 ${meta.exitCode ?? '?'}）`}`;
       return `<div class="term-tab-wrap ${isOn ? 'on' : ''}" title="${esc(title)}">
         <button type="button" class="term-tab" aria-pressed="${isOn}" data-id="${esc(meta.id)}">
           <span class="dot ${dotCls}" aria-hidden="true"></span>
           <span class="src-badge ${eng}">${eng === 'agy' ? 'agy' : 'C'}</span>
-          <span class="lbl">${esc(meta.label)}</span>
+          <span class="lbl">${esc(meta.label)}${disconnected ? ' ⟳' : ''}</span>
         </button>
         <button type="button" class="term-tab-x" data-close="${esc(meta.id)}" aria-label="關閉分頁 ${esc(meta.label)}" title="關閉終端機分頁">${closeIco}</button>
       </div>`;
     }).join('');
   }
 
-  function fitActive() {
+  function fitActive(forceSend = false) {
     if (collapsed || !activeId) return;
     const entry = tabs.get(activeId);
     if (!entry) return;
     try {
       entry.fit.fit();
-      if (entry.ws && entry.ws.readyState === 1) {
-        entry.ws.send(JSON.stringify({ type: 'resize', cols: entry.term.cols, rows: entry.term.rows }));
+      const cols = entry.term.cols;
+      const rows = entry.term.rows;
+      if (entry.ws && entry.ws.readyState === 1 && (forceSend || cols !== entry.lastCols || rows !== entry.lastRows)) {
+        entry.lastCols = cols;
+        entry.lastRows = rows;
+        entry.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
       }
     } catch { /* container might be hidden */ }
   }
@@ -115,6 +129,16 @@ window.TermPanel = (() => {
     }
   }
 
+  function disposeEntry(entry) {
+    entry.disposed = true;
+    clearTimeout(entry.busyTimer);
+    clearTimeout(entry.reconnectTimer);
+    clearTimeout(entry.ackTimer);
+    if (entry.ws) { try { entry.ws.close(1000, 'disposed'); } catch { /* ignore */ } entry.ws = null; }
+    entry.term.dispose();
+    entry.slotEl.remove();
+  }
+
   function createSlot(meta) {
     if (tabs.has(meta.id)) {
       const existing = tabs.get(meta.id);
@@ -131,7 +155,7 @@ window.TermPanel = (() => {
       fontSize: 13,
       lineHeight: 1.25,
       fontFamily: '"Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
-      scrollback: 5000,
+      scrollback: 2000,
       theme: DARK_THEME,
       allowProposedApi: true,
     });
@@ -163,12 +187,33 @@ window.TermPanel = (() => {
       return true;
     });
 
-    const entry = { meta: { ...meta }, term, fit, ws: null, slotEl, busyTimer: null };
+    const entry = {
+      meta: { ...meta },
+      term,
+      fit,
+      ws: null,
+      slotEl,
+      busyTimer: null,
+      reconnectTimer: null,
+      reconnectAttempt: 0,
+      ackPending: 0,
+      ackTimer: null,
+      hasInited: false,
+      disconnected: false,
+      disposed: false,
+      lastCols: 0,
+      lastRows: 0,
+    };
     tabs.set(meta.id, entry);
 
     term.onData((data) => {
       if (entry.ws && entry.ws.readyState === 1) {
         entry.ws.send(JSON.stringify({ type: 'input', data }));
+      } else if (!entry.disposed && (!entry.ws || entry.ws.readyState >= 2)) {
+        // 斷線時立即嘗試重連，避免鍵盤輸入被靜默丟棄
+        clearTimeout(entry.reconnectTimer);
+        entry.reconnectAttempt = 0;
+        connectWs(entry);
       }
     });
 
@@ -177,23 +222,62 @@ window.TermPanel = (() => {
     return entry;
   }
 
+  function flushAck(entry) {
+    clearTimeout(entry.ackTimer);
+    entry.ackTimer = null;
+    if (!entry.ackPending) return;
+    const bytes = entry.ackPending;
+    entry.ackPending = 0;
+    if (entry.ws && entry.ws.readyState === 1) {
+      try { entry.ws.send(JSON.stringify({ type: 'ack', bytes })); } catch { /* ignore */ }
+    }
+  }
+
+  function scheduleAck(entry, len) {
+    entry.ackPending += len;
+    if (entry.ackPending >= ACK_BATCH_BYTES) {
+      flushAck(entry);
+    } else if (!entry.ackTimer) {
+      entry.ackTimer = setTimeout(() => flushAck(entry), ACK_FLUSH_MS);
+    }
+  }
+
   function connectWs(entry) {
-    if (entry.ws) { try { entry.ws.close(); } catch { /* ignore */ } }
+    if (entry.disposed) return;
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+    if (entry.ws) {
+      try { entry.ws.close(1000, 'reconnect'); } catch { /* ignore */ }
+    }
     const ws = new WebSocket(wsUrl(entry.meta.id));
     entry.ws = ws;
     ws.addEventListener('open', () => {
-      if (entry.meta.id === activeId) fitActive();
+      if (entry.ws !== ws || entry.disposed) return;
+      entry.reconnectAttempt = 0;
+      entry.disconnected = false;
+      entry.ackPending = 0;
+      entry.lastCols = 0;
+      entry.lastRows = 0;
+      try { ws.send(JSON.stringify({ type: 'visibility', visible: !document.hidden })); } catch { /* ignore */ }
+      renderTabs();
+      if (entry.meta.id === activeId) fitActive(true);
     });
     ws.addEventListener('message', (ev) => {
+      if (entry.ws !== ws || entry.disposed) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'init') {
         if (msg.term) Object.assign(entry.meta, msg.term);
+        if (entry.hasInited) entry.term.reset();
+        entry.hasInited = true;
         if (msg.data) entry.term.write(msg.data);
         renderTabs();
         if (entry.meta.id === activeId) fitActive();
       } else if (msg.type === 'data') {
-        entry.term.write(msg.data);
+        const len = typeof msg.data === 'string' ? msg.data.length : 0;
+        entry.term.write(msg.data, () => {
+          if (entry.ws === ws && !entry.disposed && len > 0) scheduleAck(entry, len);
+        });
         if (entry.meta.alive) {
           if (!entry.meta.busy) { entry.meta.busy = true; renderTabs(); }
           clearTimeout(entry.busyTimer);
@@ -209,24 +293,39 @@ window.TermPanel = (() => {
         entry.term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
       }
     });
+    ws.addEventListener('close', (ev) => {
+      if (entry.ws !== ws || entry.disposed) return;
+      clearTimeout(entry.ackTimer);
+      entry.ackTimer = null;
+      entry.ackPending = 0;
+      if (ev.code === 1000 || ev.code === 1008) return;
+      entry.disconnected = true;
+      renderTabs();
+      const delay = Math.min(5000, 500 * Math.pow(2, entry.reconnectAttempt));
+      entry.reconnectAttempt++;
+      entry.reconnectTimer = setTimeout(() => {
+        if (!entry.disposed && tabs.has(entry.meta.id)) connectWs(entry);
+      }, delay);
+    });
+    ws.addEventListener('error', () => {
+      if (entry.ws !== ws) return;
+      try { ws.close(); } catch { /* ignore */ }
+    });
   }
 
   async function closeTab(id) {
     const entry = tabs.get(id);
     if (!entry) return;
     if (postFn) await postFn(`/api/terminals/${encodeURIComponent(id)}/close`, {}).catch(() => {});
-    clearTimeout(entry.busyTimer);
-    if (entry.ws) { try { entry.ws.close(); } catch { /* ignore */ } }
-    entry.term.dispose();
-    entry.slotEl.remove();
+    disposeEntry(entry);
     tabs.delete(id);
     if (activeId === id) {
       const next = [...tabs.keys()].pop() || null;
       activeId = null;
       if (next) selectTab(next, { focus: true, notifyParent: false });
-      else renderTabs();
+      else renderTabs(true);
     } else {
-      renderTabs();
+      renderTabs(true);
     }
   }
 
@@ -258,12 +357,31 @@ window.TermPanel = (() => {
     selectTab(meta.id, { focus, notifyParent: false });
   }
 
-  function focusBySession(sessionId) {
+  function focusBySession(sessionId, { focus = true } = {}) {
     for (const [id, entry] of tabs) {
       if (entry.meta.sessionId === sessionId) {
-        selectTab(id, { focus: true, notifyParent: false });
+        selectTab(id, { focus, notifyParent: false });
         return true;
       }
+    }
+    return false;
+  }
+
+  function focusByGroup(groupKey, { focus = false } = {}) {
+    if (!groupKey) return false;
+    // 優先切換到同群組中還活著的終端機分頁，避免僅瀏覽歷史時就多開 CLI 子程序
+    let fallback = null;
+    for (const [id, entry] of tabs) {
+      if (entry.meta.groupKey !== groupKey) continue;
+      if (entry.meta.alive) {
+        selectTab(id, { focus, notifyParent: false });
+        return true;
+      }
+      fallback = id;
+    }
+    if (fallback) {
+      selectTab(fallback, { focus, notifyParent: false });
+      return true;
     }
     return false;
   }
@@ -279,10 +397,7 @@ window.TermPanel = (() => {
     for (const id of [...tabs.keys()]) {
       if (!ids.has(id)) {
         const entry = tabs.get(id);
-        clearTimeout(entry.busyTimer);
-        if (entry.ws) { try { entry.ws.close(); } catch { /* ignore */ } }
-        entry.term.dispose();
-        entry.slotEl.remove();
+        disposeEntry(entry);
         tabs.delete(id);
         if (activeId === id) activeId = null;
       }
@@ -348,9 +463,22 @@ window.TermPanel = (() => {
     });
     ro.observe($('termStage'));
 
+    document.addEventListener('visibilitychange', () => {
+      const visible = !document.hidden;
+      for (const entry of tabs.values()) {
+        if (entry.ws && entry.ws.readyState === 1) {
+          try { entry.ws.send(JSON.stringify({ type: 'visibility', visible })); } catch { /* ignore */ }
+        } else if (visible && !entry.disposed && (!entry.ws || entry.ws.readyState >= 2)) {
+          entry.reconnectAttempt = 0;
+          connectWs(entry);
+        }
+      }
+      if (visible) syncFromServer();
+    });
+
     syncFromServer();
-    setInterval(syncFromServer, 5000);
+    setInterval(() => { if (!document.hidden) syncFromServer(); }, 5000);
   }
 
-  return { init, openOrFocus, focusBySession, estimateSize, syncFromServer, fitActive };
+  return { init, openOrFocus, focusBySession, focusByGroup, estimateSize, syncFromServer, fitActive };
 })();

@@ -17,13 +17,14 @@ const state = {
   view: { x: 40, y: 30, k: 1 }, lastCurrentId: null,
   followLive: true, // 有新回合時自動捲過去；手動平移或縮放後暫停，按 ⌖ 或開啟終端機後恢復
   autoSelectLatest: false, // 切換對話後自動載入最新節點的內容（桌機模式）
-  autoOpenTerm: false,     // 切換對話後自動在下方終端機載入最新節點的 session
   tagFilter: '',
   srcFilter: '', // '' | 'claude' | 'agy'
   layout: 'mindmap', // 'mindmap'（橫向心智圖） | 'tree'（直向樹狀）
   collapsed: new Set(), // 摺疊子樹的節點 id
   lastNodes: [],
   renamingKey: null, // 正在左側行內改名的對話群組 key
+  lastGroupListSig: '',
+  lastTreeVisualSig: '',
 };
 
 // ---------- 工具 ----------
@@ -195,7 +196,7 @@ function filteredGroups() {
   });
 }
 
-function renderGroupList() {
+function renderGroupList(force = false) {
   const counts = { '': state.groups.length, claude: 0, agy: 0 };
   for (const g of state.groups) counts[g.source === 'agy' ? 'agy' : 'claude']++;
   for (const el of $('srcFilter').querySelectorAll('[data-cnt]')) {
@@ -205,6 +206,11 @@ function renderGroupList() {
   // 正在行內改名時不重繪列表，避免中斷輸入游標
   if (state.renamingKey) return;
   const list = filteredGroups();
+  const curKey = state.current ? state.current.key : '';
+  const sig = curKey + '|' + state.srcFilter + '|' + $('filter').value + '|' +
+    list.map(g => `${g.key}:${g.source}:${g.title}:${g.sessions.length}:${Math.floor(g.mtime / 60000)}`).join('\n');
+  if (!force && sig === state.lastGroupListSig) return;
+  state.lastGroupListSig = sig;
   const editIco = ico('pencil', 'ico-xs');
   $('sessList').innerHTML = list.map(g => {
     const src = g.source === 'agy' ? 'agy' : 'claude';
@@ -214,7 +220,7 @@ function renderGroupList() {
     if (g.sessions.length > 1) tipParts.push(`${g.sessions.length} 分支`);
     tipParts.push(ago(g.mtime));
     return `
-    <li data-key="${esc(g.key)}" class="${state.current && state.current.key === g.key ? 'sel' : ''}" title="${esc(tipParts.join(' · '))}">
+    <li data-key="${esc(g.key)}" class="${curKey === g.key ? 'sel' : ''}" title="${esc(tipParts.join(' · '))}">
       <div class="row-t">
         <span class="src-dot ${src}" aria-hidden="true"></span>
         <span class="t">${esc(g.title)}</span>
@@ -247,7 +253,7 @@ function startRenameGroup(key) {
     const next = input.value.replace(/[\r\n]+/g, ' ').trim();
     state.renamingKey = null;
     if (!save || !next || next === origTitle) {
-      renderGroupList();
+      renderGroupList(true);
       return;
     }
     try {
@@ -263,10 +269,10 @@ function startRenameGroup(key) {
           renderTree();
         }
       }
-      renderGroupList();
+      renderGroupList(true);
       toast(`已原生更新標題：「${g.title}」`, 2600);
     } catch (err) {
-      renderGroupList();
+      renderGroupList(true);
       toast('改名失敗：' + err.message, 5000);
     }
   };
@@ -309,13 +315,15 @@ function openGroup(g, { autoTerm = true } = {}) {
   state.tree = null;
   state.selected = null;
   state.lastCurrentId = null;
+  state.lastTreeVisualSig = '';
   state.collapsed.clear();
   state.followLive = true;
   state.autoSelectLatest = !isNarrow();
-  state.autoOpenTerm = autoTerm;
   closeDetail();
   history.replaceState(null, '', '#' + g.key);
   renderGroupList();
+  // 只切換到該對話已存在的終端機分頁，不在瀏覽歷史時自動啟動新 CLI 子程序，避免記憶體累積
+  if (autoTerm && window.TermPanel) window.TermPanel.focusByGroup(g.key, { focus: false });
   $('sessTitle').textContent = g.title;
   const initSrc = g.source === 'agy' ? 'Antigravity (agy)' : 'Claude Code';
   $('sessSub').textContent = [initSrc, shortCwd(g.cwd)].filter(Boolean).join(' · ');
@@ -345,7 +353,12 @@ function buildHierarchy(turns) {
     else if (!root || n.id === 'root') root = n;
   }
   for (const n of byId.values()) {
-    n.children.sort((a, b) => (b.active - a.active) || String(a.ts).localeCompare(String(b.ts)));
+    // 主線對話排在最前面（保持筆直主幹），子代理節點則作為分支並列展開
+    n.children.sort((a, b) =>
+      ((a.kind === 'subagent') - (b.kind === 'subagent')) ||
+      (b.active - a.active) ||
+      String(a.ts || '').localeCompare(String(b.ts || ''))
+    );
   }
 
   // 統計每棵子樹底下的總節點數（供摺疊膠囊顯示 +N）
@@ -474,7 +487,22 @@ function nodeTypeIcon(kind) {
   if (kind === 'root') return ico('compass', 'ico-sm');
   if (kind === 'command') return ico('terminal', 'ico-xs');
   if (kind === 'compact') return ico('layers', 'ico-xs');
+  if (kind === 'subagent') return ico('bot', 'ico-xs');
   return ico('message-square', 'ico-xs');
+}
+
+function computeTreeVisualSig(tree, onlyActive, isMM) {
+  const collapsedStr = state.collapsed.size ? [...state.collapsed].sort().join(',') : '';
+  const head = `${state.layout}|${onlyActive ? 1 : 0}|${state.tagFilter}|${tree.canBranch !== false ? 1 : 0}|${collapsedStr}|${isMM ? 1 : 0}`;
+  const parts = [head];
+  for (const t of tree.turns) {
+    if (onlyActive && !t.active) continue;
+    const isRunning = (t.kind === 'subagent' ? !!t.running : t.leaves.some(id => tree.status[id] && tree.status[id].running)) ? 1 : 0;
+    const annTitle = t.ann && t.ann.title ? t.ann.title : '';
+    const annTags = t.ann && t.ann.tags && t.ann.tags.length ? t.ann.tags.join(',') : '';
+    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${annTitle}\x1f${annTags}\x1f${t.text}`);
+  }
+  return parts.join('\x1e');
 }
 
 function renderTree() {
@@ -482,15 +510,21 @@ function renderTree() {
   $('empty').style.display = (tree && tree.turns.length > 1) ? 'none' : 'flex';
   if (!tree) return;
   const onlyActive = $('onlyActive').checked;
+  const isMM = state.layout === 'mindmap';
+  const visualSig = computeTreeVisualSig(tree, onlyActive, isMM);
+  if (visualSig === state.lastTreeVisualSig && state.lastNodes.length) {
+    return;
+  }
+  state.lastTreeVisualSig = visualSig;
+
   const turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
   const { root, nodes, byId } = buildHierarchy(turns);
-  const multi = tree.sessions.length > 1;
-  const isMM = state.layout === 'mindmap';
 
   // Pass 1：極簡只留標題的心智圖／樹狀節點 DOM（詳細內容點開右側面板檢視）
   $('nodes').innerHTML = nodes.map(n => {
+    const isSub = n.kind === 'subagent';
     const tagOff = state.tagFilter && !(n.ann && n.ann.tags.some(t => t.toLowerCase() === state.tagFilter.toLowerCase()));
-    const isRunning = n.leaves.some(id => tree.status[id] && tree.status[id].running);
+    const isRunning = isSub ? !!n.running : n.leaves.some(id => tree.status[id] && tree.status[id].running);
     const hasErr = !!(n.errors || n.interrupted);
     const cls = [
       'node',
@@ -514,7 +548,7 @@ function renderTree() {
 
     const isLeaf = n.leaves.length > 0;
     const canBranch = tree.canBranch !== false;
-    const acts = (n.kind === 'root' || (!isLeaf && !canBranch)) ? '' : `<div class="acts">
+    const acts = (n.kind === 'root' || isSub || (!isLeaf && !canBranch)) ? '' : `<div class="acts">
       ${isLeaf ? `<button type="button" class="act-resume" data-act="resume" title="在下方終端機接續這條分支">${ico('play', 'ico-xs')}<span>接續</span></button>` : ''}
       ${canBranch ? `<button type="button" class="${isLeaf ? '' : 'act-resume'}" data-act="branch" title="從這個節點複製出新分支，並在下方終端機接續">${ico('git-branch', 'ico-xs')}<span>新分支</span></button>` : ''}
     </div>`;
@@ -527,17 +561,27 @@ function renderTree() {
       ? `<div class="q">${ico('tag', 'ico-xs tag-mark')}<span class="nt">${esc(ann.title)}</span></div>`
       : `<div class="q">${esc(n.text)}</div>`;
 
+    const subMetaHtml = isSub
+      ? `<div class="sub-meta">
+          <span class="sub-badge">${esc(n.subagentType || 'Subagent')}</span>
+          ${isRunning ? '<span class="sub-state running">執行中</span>' : (n.subagentStatus === 'error' ? '<span class="sub-state error">有錯誤</span>' : '')}
+          ${n.tools ? `<span class="sub-tools">工具 ×${n.tools}</span>` : ''}
+        </div>`
+      : '';
+
     const tipParts = [ann && ann.title ? `${ann.title} — ${n.text.slice(0, 120)}` : n.text.slice(0, 160)];
+    if (isSub) tipParts.push(`子代理：${n.subagentType || 'Subagent'}${isRunning ? '（執行中）' : ''}`);
     if (n.ts) tipParts.push(fmtTime(n.ts));
     if (n.tools) tipParts.push(`工具×${n.tools}`);
 
-    return `<div class="${cls}" data-id="${esc(n.id)}" title="${esc(tipParts.join(' · '))}" style="--branch:var(--b${n.branchColor})">
+    const styleAttr = isSub ? '' : ` style="--branch:var(--b${n.branchColor})"`;
+    return `<div class="${cls}" data-id="${esc(n.id)}" title="${esc(tipParts.join(' · '))}"${styleAttr}>
       <div class="node-head">
         <span class="node-ico ${n.kind}">${nodeTypeIcon(n.kind)}</span>
         ${titleHtml}
         ${branchPill}
       </div>
-      ${acts}${collapseBtn}
+      ${subMetaHtml}${acts}${collapseBtn}
     </div>`;
   }).join('');
 
@@ -570,8 +614,13 @@ function renderTree() {
     const p = n.parent && byId.get(n.parent);
     if (!p || p.x === undefined) continue;
     const activeEdge = n.active && p.active;
-    const edgeColor = `var(--b${n.branchColor})`;
-    const edgeCls = activeEdge ? 'edge active' : 'edge dim';
+    const isSub = n.kind === 'subagent';
+    const edgeColor = isSub ? 'var(--b5)' : `var(--b${n.branchColor})`;
+    const edgeCls = [
+      activeEdge ? 'edge active' : 'edge dim',
+      isSub ? 'subagent-edge' : '',
+      (isSub && n.running) ? 'running' : '',
+    ].filter(Boolean).join(' ');
 
     let d, px1, py1, px2, py2;
     if (isMM) {
@@ -595,7 +644,7 @@ function renderTree() {
     }
 
     paths.push(`<path class="${edgeCls}" style="--branch:${edgeColor}" d="${d}"/>`);
-    ports.push(`<circle class="port ${activeEdge ? 'active' : 'dim'}" style="--branch:${edgeColor}" cx="${px2}" cy="${py2}" r="3.5"/>`);
+    ports.push(`<circle class="port ${activeEdge ? 'active' : 'dim'}${isSub ? ' subagent-port' : ''}" style="--branch:${edgeColor}" cx="${px2}" cy="${py2}" r="3.5"/>`);
   }
 
   const svg = $('edges');
@@ -608,10 +657,6 @@ function renderTree() {
   if (cur && state.autoSelectLatest && cur.id !== 'root') {
     state.autoSelectLatest = false;
     selectTurn(cur.id, { ensure: false });
-  }
-  if (cur && state.autoOpenTerm && cur.id !== 'root') {
-    state.autoOpenTerm = false;
-    openTerminalAt({ from: cur.id, branch: false, auto: true });
   }
   if (cur && cur.id !== state.lastCurrentId) {
     const prevCurrentId = state.lastCurrentId;
@@ -720,10 +765,12 @@ $('nodes').addEventListener('click', (e) => {
   if (act && act.dataset.act === 'resume') { openTerminalAt({ from: id, branch: false }); return; }
   if (act && act.dataset.act === 'branch') { openTerminalAt({ from: id, branch: true }); return; }
   selectTurn(id);
-  // 點到葉節點時，同步在下方終端機切換／載入該分支的 session（點歷史中間節點不自動分岔）
+  // 若這個葉節點已經有開啟中的終端機分頁，直接切換過去；不自動啟動新 CLI 子程序
   const turn = state.tree && state.tree.turns.find(t => t.id === id);
-  if (turn && turn.leaves && turn.leaves.length > 0) {
-    openTerminalAt({ from: id, branch: false, auto: true });
+  if (turn && turn.leaves && turn.leaves.length > 0 && window.TermPanel) {
+    for (const sid of turn.leaves) {
+      if (window.TermPanel.focusBySession(sid, { focus: false })) break;
+    }
   }
 });
 
@@ -842,7 +889,9 @@ async function selectTurn(id, { ensure = true } = {}) {
   $('detail').classList.remove('hidden');
   syncDrawerBackdrop();
   const canBranch = !state.tree || state.tree.canBranch !== false;
-  $('detailBranchBtn').classList.toggle('hidden', id === 'root' || !canBranch);
+  const turn = state.tree && state.tree.turns.find(x => x.id === id);
+  const isSub = !!(turn && turn.kind === 'subagent');
+  $('detailBranchBtn').classList.toggle('hidden', id === 'root' || isSub || !canBranch);
   if (ensure && el && !isNarrow()) ensureVisible(el);
   $('detailBody').innerHTML = '<div class="muted">載入中…</div>';
   await loadDetail(id, true);
@@ -854,10 +903,12 @@ async function loadDetail(id, scrollTop) {
   const r = await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`);
   if (!r.ok || !state.current || state.current.key !== groupKey || state.selected !== id) return;
   const d = await r.json();
-  const sig = id + ':' + d.items.length;
+  const sig = id + ':' + d.items.length + ':' + (d.subagentStatus || '');
   if (sig === detailSig && !scrollTop) return;
   detailSig = sig;
-  const kindLabel = { prompt: '提問', command: '指令', compact: '壓縮', root: '起點' }[d.kind] || d.kind;
+  const kindLabel = d.kind === 'subagent'
+    ? (d.subagentType ? `子代理 · ${d.subagentType}` : '子代理')
+    : ({ prompt: '提問', command: '指令', compact: '壓縮', root: '起點' }[d.kind] || d.kind);
   $('detailKind').innerHTML = `${nodeTypeIcon(d.kind)}<span>${esc(kindLabel)}</span>`;
   fillAnnot(id);
   $('detailTime').textContent = fmtTime(d.ts);
@@ -866,7 +917,8 @@ async function loadDetail(id, scrollTop) {
     .map(src => `<a href="${src}" target="_blank" rel="noopener noreferrer"><img src="${src}" alt="附加圖片"></a>`).join('');
   if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}${imgs ? `<div class="imgs">${imgs}</div>` : ''}</div>`);
   for (const it of d.items) {
-    if (it.t === 'text') parts.push(`<div class="msg text md">${md(it.raw ? it.text.replace(/\\/g, '\\\\') : it.text)}</div>`);
+    if (it.t === 'user') parts.push(`<div class="msg user">${esc(it.text)}</div>`);
+    else if (it.t === 'text') parts.push(`<div class="msg text md">${md(it.raw ? it.text.replace(/\\/g, '\\\\') : it.text)}</div>`);
     else if (it.t === 'note') parts.push(`<div class="msg note">${ico('alert-circle', 'ico-xs')}<span>${esc(it.text)}</span></div>`);
     else if (it.t === 'tool') {
       const err = it.result && it.result.error;
@@ -876,7 +928,12 @@ async function loadDetail(id, scrollTop) {
       </div></details>`);
     }
   }
-  if (!d.items.length && d.kind !== 'root') parts.push('<div class="muted">（這個回合沒有回覆，或還在進行中）</div>');
+  if (!d.items.length && d.kind !== 'root') {
+    const emptyMsg = d.kind === 'subagent'
+      ? (d.subagentStatus === 'running' ? '（子代理正在執行中，步驟會即時更新…）' : '（找不到這個子代理的詳細執行紀錄）')
+      : '（這個回合沒有回覆，或還在進行中）';
+    parts.push(`<div class="muted">${emptyMsg}</div>`);
+  }
   const body = $('detailBody');
   const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 30;
   body.innerHTML = parts.join('');
@@ -884,10 +941,30 @@ async function loadDetail(id, scrollTop) {
   else if (atBottom) body.scrollTop = body.scrollHeight;
 }
 
+let detailRefreshTimer = null;
+let lastDetailRefreshAt = 0;
 function refreshDetailIfLive() {
+  if ($('detail').classList.contains('hidden') || !state.selected) return;
   const t = state.tree && state.tree.turns.find(x => x.id === state.selected);
-  if (t && t.leaves.some(id => state.tree.status[id] && (state.tree.status[id].alive || state.tree.status[id].external))) {
+  if (!t) return;
+  const isLiveTurn = t.leaves.some(id => state.tree.status[id] && (state.tree.status[id].alive || state.tree.status[id].external));
+  const isLiveSub = t.kind === 'subagent' && (t.running || (t.sessionId && state.tree.status[t.sessionId] && (state.tree.status[t.sessionId].alive || state.tree.status[t.sessionId].external)));
+  if (!isLiveTurn && !isLiveSub) return;
+  const now = Date.now();
+  const wait = 1500 - (now - lastDetailRefreshAt);
+  if (wait <= 0) {
+    clearTimeout(detailRefreshTimer);
+    detailRefreshTimer = null;
+    lastDetailRefreshAt = now;
     loadDetail(state.selected, false);
+  } else if (!detailRefreshTimer) {
+    detailRefreshTimer = setTimeout(() => {
+      detailRefreshTimer = null;
+      if (!$('detail').classList.contains('hidden') && state.selected) {
+        lastDetailRefreshAt = Date.now();
+        loadDetail(state.selected, false);
+      }
+    }, wait);
   }
 }
 
@@ -986,6 +1063,8 @@ loadTags();
 
 function closeDetail() {
   if (annState.dirty) saveAnnot();
+  clearTimeout(detailRefreshTimer);
+  detailRefreshTimer = null;
   annState.id = null;
   $('detail').classList.add('hidden');
   state.selected = null;
@@ -1153,5 +1232,6 @@ async function watchNewSession({ sessionId, agySince, termId }) {
   const visible = filteredGroups();
   const g = (key && state.groups.find(x => x.key === key)) || visible[0] || state.groups[0];
   if (g && !state.current) openGroup(g);
-  setInterval(loadGroups, 3000);
+  setInterval(() => { if (!document.hidden) loadGroups(); }, 5000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadGroups(); });
 })();
