@@ -19,7 +19,9 @@ session-mind --status      # 查看執行狀態與 PID
 session-mind --restart     # 強制重啟背景伺服器
 session-mind --stop        # 關閉背景伺服器
 session-mind --port 4320   # 指定連接埠
-session-mind --no-open     # 只確保背景伺服器啟動，不開視窗
+session-mind --no-open          # 只確保背景伺服器啟動，不開視窗
+session-mind --install-shortcut # 建立 Windows 桌面與開始功能表無黑窗捷徑（可釘選工作列）
+session-mind --uninstall-shortcut # 移除已建立的 Windows 捷徑
 ```
 
 不註冊全域指令時，也可在專案目錄執行 `npm run app` 或 `npm start`（開 http://localhost:4317 ）。
@@ -34,7 +36,7 @@ session-mind --no-open     # 只確保背景伺服器啟動，不開視窗
 | 心智圖與樹狀雙模式 | 即時監看 `.jsonl` / `transcript.jsonl`，預設以橫向心智圖（多分支語意色帶＋子樹摺疊）呈現，並可一鍵切換直向樹狀圖。Claude 同根分岔出的多個 session 自動合併成一張圖。 |
 | 點節點看內容 | 右側面板以 Markdown（marked + DOMPurify）渲染完整回覆、可展開每個工具呼叫的輸入與結果，並支援顯示附加圖片。 |
 | 節點標註 | 在右側面板替節點命名、加 tags、寫備註，自動儲存在 `~/.session-mind/annotations.json`（相容舊 `~/.claude-tree/annotations.json`）；上方 Tag 選單可篩選突顯（Claude 與 agy 皆適用）。 |
-| 內嵌終端機（接續） | 懸停葉節點按 **接續**（或按終端機列上的 **接續最新**），直接在下方開分頁執行 `claude --resume <id>` 或 `agy --resume <id>`。若該分頁已開著會直接切過去，不會重複開啟。 |
+| 內嵌終端機（接續） | 懸停葉節點按 **接續**，直接在下方開分頁執行 `claude --resume <id>` 或 `agy --resume <id>`。若該分頁已開著會直接切過去，不會重複開啟。 |
 | 新分支（Claude） | 在 Claude 任一歷史或最新節點按 **新分支**，後端把「根 → 該節點」複製成新的 `.jsonl`（原檔不動），立即在下方終端機開啟新分頁接續對話。 |
 | 新對話 | 可選擇啟動 **Claude Code** 或 **Antigravity (agy)**，選好工作目錄後直接在下方終端機啟動；送出第一則提問後，心智圖會自動切換過去並即時繪製。 |
 | 外部終端機防衝突 | 若某個 Claude session 正在外部終端機（WezTerm、VS Code 等）開著，從 Session Mind 接續時會自動先分岔，避免兩個程序同時寫入同一檔案。 |

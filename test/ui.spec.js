@@ -100,12 +100,34 @@ test('核心畫面載入、心智圖／樹狀切換、子樹摺疊與無 JS 錯�
   await page.locator('#nbCancel').click();
   await expect(dlg).not.toBeVisible();
 
+  // 已移除「接續最新」與「接續目前對話」按鈕
+  await expect(page.locator('#termResumeBtn')).toHaveCount(0);
+  await expect(page.locator('#termEmptyResume')).toHaveCount(0);
+
   // 收合與展開終端機面板
   const termToggle = page.locator('#termToggleBtn');
   await termToggle.click();
   await expect(termToggle).toHaveAttribute('aria-expanded', 'false');
   await termToggle.click();
   await expect(termToggle).toHaveAttribute('aria-expanded', 'true');
+
+  // 匯出 JSON：應下載完整樹狀結構，且每個分支節點只含自身對話不重複前導內容
+  const exportBtn = page.locator('#exportJsonBtn');
+  await expect(exportBtn).toBeEnabled();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    exportBtn.click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/\.json$/);
+  const dlPath = await download.path();
+  const exported = JSON.parse(fs.readFileSync(dlPath, 'utf8'));
+  expect(exported.schema).toBe('session-mind/tree-export/v1');
+  expect(exported.group.nodeCount).toBe(6);
+  expect(exported.nodes).toHaveLength(7);
+  const pyNode = exported.nodes.find(n => n.prompt && n.prompt.includes('改用 CLI，Python'));
+  expect(pyNode).toBeTruthy();
+  expect(pyNode.reply).toContain('import typer');
+  expect(pyNode.reply).not.toContain('React');
 
   expect(errors).toEqual([]);
 });

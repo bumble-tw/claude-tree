@@ -655,6 +655,54 @@ body.resizing-v { cursor: row-resize; user-select: none; }
 .ann-note { resize: none; font-size: 12.5px; line-height: 1.5; min-height: 28px; }
 .ann-state { font-size: 11px; min-height: 14px; padding-left: 7px; }
 
+/* ---- 新對話等待霧面遮罩 ---- */
+.new-session-overlay {
+  position: absolute; inset: 0; z-index: 15;
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+  background: color-mix(in srgb, var(--bg) 68%, transparent);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  animation: nso-fade .18s ease-out;
+}
+@keyframes nso-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.nso-card {
+  width: min(410px, 100%);
+  padding: 22px 24px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.nso-head { display: inline-flex; align-items: center; gap: 8px; }
+.nso-badge {
+  font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent);
+}
+.nso-badge.agy { background: var(--cmd-soft); color: var(--cmd); }
+.nso-pulse {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+  animation: nso-pulse 1.8s ease-out infinite;
+}
+@keyframes nso-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); }
+  70% { box-shadow: 0 0 0 8px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.nso-title { font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+.nso-cwd {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--text);
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 7px;
+  padding: 4px 10px;
+}
+.nso-desc { margin: 2px 0 4px; font-size: 12.5px; line-height: 1.55; }
+
 /* ---- 新對話 Modal (<dialog>) ---- */
 dialog.new-dialog {
   width: min(490px, calc(100vw - 32px));
@@ -671,7 +719,7 @@ dialog.new-dialog[open] {
 }
 dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop {
-  background: rgb(15 14 12 / .48); backdrop-filter: blur(2px);
+  background: rgb(15 14 12 / .48); backdrop-filter: blur(4px);
   overflow: hidden; overscroll-behavior: contain;
 }
 dialog.new-dialog form { display: flex; flex-direction: column; gap: 9px; }
@@ -722,7 +770,7 @@ dialog.new-dialog form { display: flex; flex-direction: column; gap: 9px; }
 @media (max-width: 760px) {
   .bar { gap: 6px; padding: 0 8px; }
   .bar-tools { gap: 5px; }
-  .seg-group .btn-txt, #newBtn .btn-txt, .chk-txt { display: none; }
+  .seg-group .btn-txt, #exportJsonBtn .btn-txt, #newBtn .btn-txt, .chk-txt { display: none; }
   .chk { gap: 0; }
   #tagFilter { display: none; }
   .term-actions .btn-txt { display: none; }

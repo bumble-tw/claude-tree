@@ -38,6 +38,7 @@ window.TermPanel = (() => {
   let activeId = null;
   let collapsed = store.get('ct.termCollapsed', '0') === '1';
   let onSelectTabCb = null;
+  let onCloseTabCb = null;
   let onNotifyCb = null;
   let postFn = null;
   let lastTabsSig = '';
@@ -332,6 +333,7 @@ window.TermPanel = (() => {
   async function closeTab(id) {
     const entry = tabs.get(id);
     if (!entry) return;
+    const closedMeta = { ...entry.meta };
     if (postFn) await postFn(`/api/terminals/${encodeURIComponent(id)}/close`, {}).catch(() => {});
     disposeEntry(entry);
     tabs.delete(id);
@@ -343,6 +345,7 @@ window.TermPanel = (() => {
     } else {
       renderTabs(true);
     }
+    if (onCloseTabCb) onCloseTabCb(closedMeta);
   }
 
   async function restartActive() {
@@ -456,9 +459,10 @@ window.TermPanel = (() => {
     h.addEventListener('dblclick', () => { store.set('ct.termH', String(set(DEF))); fitActive(); });
   }
 
-  function init({ post, onSelectTab, onNotify } = {}) {
+  function init({ post, onSelectTab, onCloseTab, onNotify } = {}) {
     postFn = post;
     onSelectTabCb = onSelectTab;
+    onCloseTabCb = onCloseTab;
     onNotifyCb = onNotify;
     initHeightResizer();
 

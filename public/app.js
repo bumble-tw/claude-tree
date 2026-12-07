@@ -23,6 +23,8 @@ const state = {
   collapsed: new Set(), // 摺疊子樹的節點 id
   lastNodes: [],
   renamingKey: null, // 正在左側行內改名的對話群組 key
+  pendingNew: null, // 剛開新對話、尚未送出第一則提問前的霧面等待狀態 { termId, engine, cwd }
+  pendingTabs: new Map(), // termId -> { termId, engine, cwd }
   lastGroupListSig: '',
   lastTreeVisualSig: '',
 };
@@ -83,9 +85,14 @@ function toast(msg, ms = 3500) {
 }
 
 async function post(url, body) {
-  const r = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Session-Mind': '1' }, body: JSON.stringify(body),
-  });
+  let r;
+  try {
+    r = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Session-Mind': '1' }, body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('無法連線至本機伺服器（背景程序可能已停止，請重新執行 session-mind 或 npm start）');
+  }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
@@ -206,7 +213,7 @@ function renderGroupList(force = false) {
   // 正在行內改名時不重繪列表，避免中斷輸入游標
   if (state.renamingKey) return;
   const list = filteredGroups();
-  const curKey = state.current ? state.current.key : '';
+  const curKey = state.pendingNew ? '' : (state.current ? state.current.key : '');
   const sig = curKey + '|' + state.srcFilter + '|' + $('filter').value + '|' +
     list.map(g => `${g.key}:${g.source}:${g.title}:${g.sessions.length}:${Math.floor(g.mtime / 60000)}`).join('\n');
   if (!force && sig === state.lastGroupListSig) return;
@@ -309,9 +316,55 @@ $('sessList').addEventListener('dblclick', (e) => {
 });
 $('filter').addEventListener('input', renderGroupList);
 
+function syncHeaderFromCurrent() {
+  if (state.tree) {
+    $('sessTitle').textContent = state.tree.title;
+    const srcName = state.tree.source === 'agy' ? 'Antigravity (agy)' : 'Claude Code';
+    const n = state.tree.sessions.length;
+    const sub = [srcName, shortCwd(state.tree.cwd || (state.current && state.current.cwd)), n > 1 ? `${n} 個 session` : ''].filter(Boolean).join(' · ');
+    $('sessSub').textContent = sub;
+  } else if (state.current) {
+    $('sessTitle').textContent = state.current.title;
+    const initSrc = state.current.source === 'agy' ? 'Antigravity (agy)' : 'Claude Code';
+    $('sessSub').textContent = [initSrc, shortCwd(state.current.cwd)].filter(Boolean).join(' · ');
+  } else {
+    $('sessTitle').textContent = 'Session Mind';
+    $('sessSub').textContent = '';
+  }
+}
+
+function enterPendingNew({ termId, engine, cwd }) {
+  const info = { termId, engine: engine === 'agy' ? 'agy' : 'claude', cwd: cwd || '' };
+  if (termId) state.pendingTabs.set(termId, info);
+  state.pendingNew = info;
+  closeDetail();
+  const engName = info.engine === 'agy' ? 'Antigravity (agy)' : 'Claude Code';
+  $('sessTitle').textContent = '新對話';
+  $('sessSub').textContent = [engName, shortCwd(info.cwd)].filter(Boolean).join(' · ');
+  $('exportJsonBtn').disabled = true;
+  const badge = $('nsoBadge');
+  badge.textContent = engName;
+  badge.classList.toggle('agy', info.engine === 'agy');
+  $('nsoCwd').textContent = shortCwd(info.cwd) || '~';
+  $('nsoBackBtn').classList.toggle('hidden', !state.current);
+  $('newSessionOverlay').classList.remove('hidden');
+  renderGroupList(true);
+}
+
+function clearPendingNew({ restoreHeader = false } = {}) {
+  if (!state.pendingNew) return;
+  state.pendingNew = null;
+  $('newSessionOverlay').classList.add('hidden');
+  $('exportJsonBtn').disabled = !state.current;
+  if (restoreHeader) syncHeaderFromCurrent();
+  renderGroupList(true);
+}
+
 function openGroup(g, { autoTerm = true } = {}) {
   if (state.es) state.es.close();
+  clearPendingNew({ restoreHeader: false });
   state.current = g;
+  $('exportJsonBtn').disabled = false;
   state.tree = null;
   state.selected = null;
   state.lastCurrentId = null;
@@ -331,13 +384,9 @@ function openGroup(g, { autoTerm = true } = {}) {
   state.es = es;
   es.addEventListener('tree', (ev) => {
     state.tree = JSON.parse(ev.data);
-    $('sessTitle').textContent = state.tree.title;
-    const srcName = state.tree.source === 'agy' ? 'Antigravity (agy)' : 'Claude Code';
-    const n = state.tree.sessions.length;
-    const sub = [srcName, shortCwd(state.tree.cwd || g.cwd), n > 1 ? `${n} 個 session` : ''].filter(Boolean).join(' · ');
-    $('sessSub').textContent = sub;
+    if (!state.pendingNew) syncHeaderFromCurrent();
     renderTree();
-    if (state.selected) refreshDetailIfLive();
+    if (state.selected && !state.pendingNew) refreshDetailIfLive();
   });
   es.onopen = () => $('live').classList.add('on');
   es.onerror = () => $('live').classList.remove('on');
@@ -774,8 +823,6 @@ $('nodes').addEventListener('click', (e) => {
   }
 });
 
-$('termResumeBtn').addEventListener('click', () => openTerminalAt({ branch: false }));
-$('termEmptyResume').addEventListener('click', () => openTerminalAt({ branch: false }));
 $('detailBranchBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') openTerminalAt({ from: state.selected, branch: true });
 });
@@ -815,7 +862,7 @@ function applyView() {
 
 let drag = null, dragMoved = false;
 $('canvas').addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || e.target.closest('.canvas-hud, button')) return;
+  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .new-session-overlay, button')) return;
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
 });
@@ -836,6 +883,7 @@ window.addEventListener('pointerup', () => {
   setTimeout(() => { dragMoved = false; }, 0);
 });
 $('canvas').addEventListener('wheel', (e) => {
+  if (state.pendingNew) return;
   e.preventDefault();
   state.followLive = false;
   if (e.ctrlKey || e.metaKey) {
@@ -1160,9 +1208,41 @@ function openNewDialog() {
   $('nbCwd').select();
 }
 
+$('exportJsonBtn').addEventListener('click', async () => {
+  if (!state.current) return;
+  const btn = $('exportJsonBtn');
+  btn.disabled = true;
+  try {
+    const r = await fetch(groupUrl('export'));
+    const text = await r.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* ignore */ }
+    if (!r.ok || !data) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    const rawTitle = (data.group && data.group.title) || (state.tree && state.tree.title) || state.current.key;
+    const base = String(rawTitle).replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'session-mind';
+    const filename = `${base}.json`;
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const cnt = (data.group && data.group.nodeCount) || 0;
+    toast(`已匯出 JSON：${filename}（${cnt} 個節點）`);
+  } catch (err) {
+    toast('匯出 JSON 失敗：' + err.message, 6000);
+  } finally {
+    btn.disabled = !state.current;
+  }
+});
+
 $('newBtn').addEventListener('click', openNewDialog);
 $('termEmptyNew').addEventListener('click', openNewDialog);
 $('nbCancel').addEventListener('click', () => newDialog.close('cancel'));
+$('nsoBackBtn').addEventListener('click', () => clearPendingNew({ restoreHeader: true }));
 
 newDialog.addEventListener('close', async () => {
   const action = newDialog.returnValue;
@@ -1173,8 +1253,9 @@ newDialog.addEventListener('close', async () => {
   try {
     const d = await post('/api/terminals/new', { engine: newEngine, cwd, cols, rows });
     window.TermPanel.openOrFocus(d.term);
+    enterPendingNew({ termId: d.term.id, engine: d.engine, cwd: (d.term && d.term.cwd) || cwd });
     if (d.engine === 'agy') watchNewSession({ agySince: d.startedAt, termId: d.term.id });
-    else watchNewSession({ sessionId: d.sessionId });
+    else watchNewSession({ sessionId: d.sessionId, termId: d.term.id });
   } catch (err) {
     toast('啟動新對話失敗：' + err.message, 6000);
   }
@@ -1197,9 +1278,11 @@ async function watchNewSession({ sessionId, agySince, termId }) {
     ? `session=${encodeURIComponent(sessionId)}`
     : `agySince=${encodeURIComponent(agySince)}&termId=${encodeURIComponent(termId || '')}`;
   for (let i = 0; i < 180; i++) {
+    if (termId && !state.pendingTabs.has(termId)) return;
     const r = await fetch(`/api/find?${query}`);
     if (r.ok) {
       const { group } = await r.json();
+      if (termId) state.pendingTabs.delete(termId);
       await loadGroups();
       const g = state.groups.find(x => x.key === group) || { key: group, source: sessionId ? 'claude' : 'agy', title: '新對話', cwd: '', sessions: sessionId ? [sessionId] : [] };
       openGroup(g);
@@ -1221,9 +1304,20 @@ async function watchNewSession({ sessionId, agySince, termId }) {
     post,
     onNotify: toast,
     onSelectTab: (meta) => {
-      if (meta.groupKey && (!state.current || state.current.key !== meta.groupKey)) {
-        const g = state.groups.find(x => x.key === meta.groupKey);
-        if (g) openGroup(g, { autoTerm: false });
+      if (meta.groupKey) {
+        if (state.pendingNew) clearPendingNew({ restoreHeader: true });
+        if (!state.current || state.current.key !== meta.groupKey) {
+          const g = state.groups.find(x => x.key === meta.groupKey);
+          if (g) openGroup(g, { autoTerm: false });
+        }
+      } else if (state.pendingTabs.has(meta.id)) {
+        enterPendingNew(state.pendingTabs.get(meta.id));
+      }
+    },
+    onCloseTab: (meta) => {
+      if (meta && meta.id) state.pendingTabs.delete(meta.id);
+      if (state.pendingNew && meta && state.pendingNew.termId === meta.id) {
+        clearPendingNew({ restoreHeader: true });
       }
     },
   });

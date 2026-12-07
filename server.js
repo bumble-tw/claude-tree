@@ -10,6 +10,7 @@ const { WebSocketServer } = require('ws');
 const { SessionState, SubagentState, assemble, turnDetail } = require('./lib/parse');
 const { AgySessionState, assembleAgy, extractUserText } = require('./lib/parse-agy');
 const { forkSession } = require('./lib/fork');
+const { buildExportJson, sanitizeFilename } = require('./lib/export');
 const terminal = require('./lib/terminal');
 const annotations = require('./lib/annotations');
 
@@ -50,7 +51,7 @@ const ID_RE = /^[A-Za-z0-9._-]+$/;
 // 計算目前後端程式碼的修改時間戳，供 launch.js 偵測背景程序是否已過期並自動重啟
 function codeStamp() {
   let max = 0;
-  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js']) {
+  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js', 'lib/export.js']) {
     try { max = Math.max(max, Math.floor(fs.statSync(path.join(__dirname, f)).mtimeMs)); } catch { /* ignore */ }
   }
   return max;
@@ -431,7 +432,7 @@ function getSubagentState(file, sessionId) {
   return s;
 }
 
-function discoverSubagentsForSessions(sts) {
+function discoverSubagentFilesForSessions(sts) {
   const out = [];
   const seen = new Set();
   for (const s of sts) {
@@ -444,18 +445,22 @@ function discoverSubagentsForSessions(sts) {
       const full = path.join(subDir, f);
       if (seen.has(full)) continue;
       seen.add(full);
-      out.push(getSubagentState(full, s.id));
+      out.push({ file: full, sessionId: s.id });
     }
     const legacy = legacySubagentsBySession.get(s.id);
     if (legacy) {
       for (const full of legacy) {
         if (seen.has(full)) continue;
         seen.add(full);
-        out.push(getSubagentState(full, s.id));
+        out.push({ file: full, sessionId: s.id });
       }
     }
   }
   return out;
+}
+
+function discoverSubagentsForSessions(sts) {
+  return discoverSubagentFilesForSessions(sts).map(({ file, sessionId }) => getSubagentState(file, sessionId));
 }
 
 const agyStates = new Map();
@@ -532,6 +537,45 @@ function buildGroup(key) {
       turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     },
   };
+}
+
+// 匯出完整未截斷的樹狀 JSON（使用獨立 full 模式解析，不汙染常駐快取的記憶體上限）
+function exportGroup(key) {
+  if (key.startsWith('agy-')) {
+    const convId = key.slice(4);
+    const file = agyTranscriptPath(convId);
+    if (!file) return null;
+    const s = new AgySessionState(convId, file, { full: true });
+    s.update();
+    const cachedTitle = agyTitleCache.get(convId);
+    if (cachedTitle) s.title = cachedTitle;
+    const a = assembleAgy(s);
+    return buildExportJson({
+      key, source: 'agy', title: a.title, cwd: s.launchCwd,
+      sessions: [{ id: s.id, leafId: s.leaf || 'root' }], turns: a.turns, getAnnotation: annotations.get,
+    });
+  }
+
+  const files = claudeGroupFiles(key);
+  if (!files.length) return null;
+  const sts = files.map((f) => {
+    const s = new SessionState(f, { full: true });
+    s.update();
+    return s;
+  });
+  const subagents = discoverSubagentFilesForSessions(sts).map(({ file, sessionId }) => {
+    const s = new SubagentState(file, { sessionId, full: true });
+    s.update();
+    return s;
+  });
+  const a = assemble(sts, { subagents });
+  const sessions = [...sts]
+    .sort((x, y) => (x.mtimeMs || 0) - (y.mtimeMs || 0))
+    .map(s => ({ id: s.id, leafId: s.leaf || 'root' }));
+  return buildExportJson({
+    key, source: 'claude', title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
+    sessions, turns: a.turns, getAnnotation: annotations.get,
+  });
 }
 
 // ---- HTTP ------------------------------------------------------------------
@@ -828,6 +872,12 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   try {
     if (p === '/api/health') return json(res, 200, { ok: true, pid: process.pid, build: BUILD_STAMP });
+    if (p === '/api/shutdown') {
+      if (!allowAction(req)) return json(res, 403, { error: 'forbidden' });
+      json(res, 200, { ok: true, pid: process.pid });
+      setImmediate(shutdown);
+      return;
+    }
     if (p === '/api/groups') {
       const src = url.searchParams.get('source') || '';
       const valid = (src === 'claude' || src === 'agy') ? src : '';
@@ -873,13 +923,25 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
       if (m[2] === 'open') return await handleAction(req, res, 'open', key);
       if (m[2] === 'rename') return await handleAction(req, res, 'rename', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
+      if (m[2] === 'export') {
+        const data = exportGroup(key);
+        if (!data) return json(res, 404, { error: '找不到這個對話群組' });
+        const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+        if (url.searchParams.get('download') === '1') {
+          const base = sanitizeFilename(data.group.title, key);
+          const ascii = base.replace(/[^\x20-\x7e]+/g, '_').replace(/["\\]/g, '_') || 'session-mind';
+          headers['Content-Disposition'] = `attachment; filename="${ascii}.json"; filename*=UTF-8''${encodeURIComponent(base + '.json')}`;
+        }
+        res.writeHead(200, headers);
+        return res.end(JSON.stringify(data, null, 2));
+      }
       const { a } = buildGroup(key);
       const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');
       return d ? json(res, 200, d) : json(res, 404, { error: 'turn not found' });
@@ -911,14 +973,61 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-const shutdown = () => {
+// 防止 Windows ConPTY 管道結束或延遲 resize 拋出的非致命例外直接弄垮背景伺服器
+const RECOVERABLE_ERR_CODES = new Set(['EPIPE', 'ECONNRESET', 'EOF', 'EBADF', 'EIO', 'ESRCH']);
+process.on('uncaughtException', (err) => {
+  const code = err && err.code;
+  const msg = String((err && err.message) || err || '');
+  console.error(`[${new Date().toISOString()}] uncaughtException:`, err && err.stack ? err.stack : err);
+  if (RECOVERABLE_ERR_CODES.has(code) || /Cannot resize a pty that has already exited|write EOF|This socket has been ended/i.test(msg)) {
+    return;
+  }
   terminal.disposeAll();
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error(`[${new Date().toISOString()}] unhandledRejection:`, reason);
+});
+
+const PID_DIR = path.join(os.homedir(), '.session-mind');
+const PID_FILE = path.join(PID_DIR, `server-${PORT}.pid`);
+
+function writePidFile() {
+  try {
+    fs.mkdirSync(PID_DIR, { recursive: true });
+    fs.writeFileSync(PID_FILE, JSON.stringify({ pid: process.pid, port: PORT, build: BUILD_STAMP, startedAt: Date.now() }), 'utf8');
+  } catch { /* ignore */ }
+}
+
+function removePidFile() {
+  try {
+    const cur = JSON.parse(fs.readFileSync(PID_FILE, 'utf8'));
+    if (cur && cur.pid === process.pid) fs.unlinkSync(PID_FILE);
+  } catch { /* ignore */ }
+}
+
+let shuttingDown = false;
+const shutdown = () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => process.exit(0), 600).unref();
+  removePidFile();
+  try { server.close(); } catch { /* ignore */ }
+  try { wss.close(); } catch { /* ignore */ }
+  try { terminal.disposeAll(); } catch { /* ignore */ }
   process.exit(0);
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+process.on('exit', removePidFile);
+
+server.on('error', (err) => {
+  console.error(`[${new Date().toISOString()}] 伺服器啟動失敗（port ${PORT}）：`, err.message || err);
+  process.exit(1);
+});
 
 server.listen(PORT, '127.0.0.1', () => {
+  writePidFile();
   console.log(`Session Mind 已啟動：http://localhost:${PORT}`);
   console.log(`讀取 Claude：${CLAUDE_ROOT}`);
   console.log(`讀取 agy：${AGY_BRAIN_DIR}`);

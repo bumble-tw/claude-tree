@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Session Mind</title>
+<link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -33,6 +34,10 @@
       <input type="checkbox" id="onlyActive">
       <span class="chk-txt">只看目前分支</span>
     </label>
+    <button id="exportJsonBtn" type="button" class="btn-ico" aria-label="匯出 JSON" title="匯出目前對話樹的完整 JSON（各分支節點獨立記錄，不重複前導內容）" disabled>
+      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+      <span class="btn-txt">匯出 JSON</span>
+    </button>
     <button id="newBtn" type="button" class="primary-soft btn-ico" title="在指定資料夾開一個全新的終端機對話">
       <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
       <span class="btn-txt">新對話</span>
@@ -71,6 +76,18 @@
         <div id="nodes"></div>
       </div>
       <div id="empty" class="empty">選擇左側的對話，或按「新對話」啟動終端機。</div>
+      <div id="newSessionOverlay" class="new-session-overlay hidden" role="status" aria-live="polite">
+        <div class="nso-card">
+          <div class="nso-head">
+            <span id="nsoBadge" class="nso-badge">Claude Code</span>
+            <span class="nso-pulse" aria-hidden="true"></span>
+          </div>
+          <div class="nso-title">新對話已就緒</div>
+          <div id="nsoCwd" class="nso-cwd"></div>
+          <p class="nso-desc muted">請在下方終端機輸入第一則提問，送出後畫布會自動更新並繪製心智圖。</p>
+          <button type="button" id="nsoBackBtn" class="mini hidden">返回上一個對話</button>
+        </div>
+      </div>
       <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點分支鈕摺疊</div>
       <div class="canvas-hud" role="group" aria-label="畫布檢視控制">
         <button id="zoomOutBtn" type="button" class="hud-btn" title="縮小畫布" aria-label="縮小畫布">
@@ -95,10 +112,6 @@
       <div class="term-bar">
         <div id="termTabs" class="term-tabs" role="group" aria-label="終端機分頁"></div>
         <div class="term-actions">
-          <button type="button" id="termResumeBtn" class="primary-soft btn-ico" title="在內嵌終端機接續目前對話的最新回合">
-            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
-            <span class="btn-txt">接續最新</span>
-          </button>
           <button type="button" id="termRestartBtn" class="hidden btn-ico" title="重新啟動這個已結束的終端機分頁">
             <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
             <span class="btn-txt">重啟</span>
@@ -112,10 +125,6 @@
         <div id="termStage" class="term-stage"></div>
         <div id="termEmpty" class="term-empty">
           <span>在圖上點節點的 <b>接續</b> 或 <b>新分支</b>，或按</span>
-          <button type="button" id="termEmptyResume" class="btn-ico">
-            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
-            <span>接續目前對話</span>
-          </button>
           <button type="button" id="termEmptyNew" class="btn-ico">
             <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
             <span>新對話</span>
