@@ -34,11 +34,12 @@ session-mind --uninstall-shortcut # 移除已建立的 Windows 捷徑
 |---|---|
 | 雙來源清單與原生改名 | 同時讀取 Claude Code（`~/.claude/projects/`）與 Antigravity CLI（`~/.gemini/antigravity-cli/brain/`），左側極簡顯示標題、支援篩選 **全部 / Claude / agy**，並可雙擊或點編輯鈕原生修改 session 標題。 |
 | 心智圖與樹狀雙模式 | 即時監看 `.jsonl` / `transcript.jsonl`，預設以橫向心智圖（多分支語意色帶＋子樹摺疊）呈現，並可一鍵切換直向樹狀圖。Claude 同根分岔出的多個 session 自動合併成一張圖。 |
+| Archify 說明圖支線 | 自動偵測 Claude Code 與 `agy` 對話中以 Archify 產出或更新的獨立 `.html` 說明圖，在對應回合旁長出含 SVG 縮圖與類型標籤的心智圖支線節點；點擊可於右側面板或全螢幕彈窗直接操作完整互動圖表，亦支援標註與新分頁開啟。 |
 | 點節點看內容 | 右側面板以 Markdown（marked + DOMPurify）渲染完整回覆、可展開每個工具呼叫的輸入與結果，並支援顯示附加圖片。 |
 | 節點標註 | 在右側面板替節點命名、加 tags、寫備註，自動儲存在 `~/.session-mind/annotations.json`（相容舊 `~/.claude-tree/annotations.json`）；上方 Tag 選單可篩選突顯（Claude 與 agy 皆適用）。 |
 | 內嵌終端機（接續） | 懸停葉節點按 **接續**，直接在下方開分頁執行 `claude --resume <id>` 或 `agy --resume <id>`。若該分頁已開著會直接切過去，不會重複開啟。 |
 | 新分支（Claude） | 在 Claude 任一歷史或最新節點按 **新分支**，後端把「根 → 該節點」複製成新的 `.jsonl`（原檔不動），立即在下方終端機開啟新分頁接續對話。 |
-| 新對話 | 可選擇啟動 **Claude Code** 或 **Antigravity (agy)**，選好工作目錄後直接在下方終端機啟動；送出第一則提問後，心智圖會自動切換過去並即時繪製。 |
+| 新對話 | 可選擇啟動 **Claude Code**、**Antigravity (agy)** 或 **單純 CLI**（一般系統終端機），選好工作目錄後直接在下方終端機啟動；無論直接啟動或於 CLI 內手動執行 `claude` / `agy`，送出第一則提問後心智圖都會自動切換並即時繪製。 |
 | 外部終端機防衝突 | 若某個 Claude session 正在外部終端機（WezTerm、VS Code 等）開著，從 Session Mind 接續時會自動先分岔，避免兩個程序同時寫入同一檔案。 |
 
 ## 環境變數
@@ -50,6 +51,8 @@ session-mind --uninstall-shortcut # 移除已建立的 Windows 捷徑
 | `AGY_DATA_DIR` | `~/.gemini/antigravity-cli` |
 | `CLAUDE_BIN` | 自動搜尋 PATH 與常見安裝路徑的 `claude` |
 | `AGY_BIN` | 自動搜尋 PATH 與常見安裝路徑的 `agy` |
+| `SHELL_BIN` | 單純 CLI 使用的系統 Shell（Windows 預設 PowerShell / `COMSPEC`，macOS/Linux 預設 `$SHELL`） |
+| `CLAUDE_WSL` | Windows 預設自動掃描 WSL 發行版內的 Claude / agy 對話紀錄；設為 `0` 可關閉 |
 
 ## 測試資料
 

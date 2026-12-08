@@ -20,7 +20,10 @@ module.exports = defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { browserName: 'chromium' },
+      use: {
+        browserName: 'chromium',
+        ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}),
+      },
     },
   ],
   webServer: {
@@ -34,6 +37,8 @@ module.exports = defineConfig({
       CLAUDE_PROJECTS_DIR: path.resolve(__dirname, 'test/fixture'),
       AGY_DATA_DIR: path.resolve(__dirname, 'test/.empty-agy'),
       CLAUDE_CONFIG_DIR: path.resolve(__dirname, 'test/.empty-claude'),
+      SESSION_MIND_DATA_DIR: path.resolve(__dirname, 'test/.empty-data'),
+      SESSION_MIND_SUMMARY_MOCK: '1',
       CLAUDE_BIN: '/usr/bin/true',
       AGY_BIN: '/usr/bin/true',
     },

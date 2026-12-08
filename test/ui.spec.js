@@ -90,13 +90,17 @@ test('核心畫面載入、心智圖／樹狀切換、子樹摺疊與無 JS 錯�
   await page.locator('#onlyActive').uncheck();
   await expect(page.locator('#nodes .node:visible')).toHaveCount(7);
 
-  // 新對話 Dialog 開關與引擎切換
+  // 新對話 Dialog 開關與引擎切換（含單純 CLI）
   const dlg = page.locator('#newDialog');
   await page.locator('#newBtn').click();
   await expect(dlg).toBeVisible();
   const agyBtn = page.locator('#nbEngine button[data-engine="agy"]');
   await agyBtn.click();
   await expect(agyBtn).toHaveAttribute('aria-pressed', 'true');
+  const shellBtn = page.locator('#nbEngine button[data-engine="shell"]');
+  await shellBtn.click();
+  await expect(shellBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#nbHint')).toContainText('一般系統終端機');
   await page.locator('#nbCancel').click();
   await expect(dlg).not.toBeVisible();
 
@@ -130,6 +134,34 @@ test('核心畫面載入、心智圖／樹狀切換、子樹摺疊與無 JS 錯�
   expect(pyNode.reply).not.toContain('React');
 
   expect(errors).toEqual([]);
+});
+
+test('新對話可選擇「單純 CLI」啟動系統終端機，返回對話後不再遮罩並可正常關閉', async ({ page }) => {
+  await waitForDemoTree(page);
+
+  await page.locator('#newBtn').click();
+  await expect(page.locator('#newDialog')).toBeVisible();
+  await page.locator('#nbEngine button[data-engine="shell"]').click();
+  await page.locator('#nbCwd').fill(process.cwd());
+  await page.locator('#newDialog button[type="submit"]').click();
+
+  // 應開啟 CLI 終端機分頁與對應的霧面等待畫面
+  const cliTab = page.locator('#termTabs .term-tab-wrap').filter({ hasText: 'CLI' });
+  await expect(cliTab).toHaveCount(1);
+  await expect(cliTab.locator('.src-badge.shell')).toHaveText('CLI');
+  await expect(page.locator('#newSessionOverlay')).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#nsoBadge')).toHaveText('單純 CLI');
+  await expect(page.locator('#nsoTitle')).toHaveText('終端機已就緒');
+
+  // 點擊「返回上一個對話」解除遮罩，再點 CLI 分頁不會重新遮住心智圖
+  await page.locator('#nsoBackBtn').click();
+  await expect(page.locator('#newSessionOverlay')).toHaveClass(/\bhidden\b/);
+  await cliTab.locator('.term-tab').click();
+  await expect(page.locator('#newSessionOverlay')).toHaveClass(/\bhidden\b/);
+
+  // 關閉 CLI 分頁
+  await cliTab.locator('.term-tab-x').click();
+  await expect(cliTab).toHaveCount(0);
 });
 
 test('內嵌終端機按 Ctrl+Enter 與 Shift+Enter 應送出換行（LF），按 Enter 才送出（CR）', async ({ page }) => {
@@ -374,6 +406,357 @@ test('窄螢幕響應式抽屜不擠壓畫布並支援互斥與遮罩收合', as
   await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
 });
 
+test('右拉欄可拖拉成浮動視窗覆蓋終端機右側並拖回停靠，且終端機可獨自置底全寬展開與右拉欄並排', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+
+  const detail = page.locator('#detail');
+  const canvas = page.locator('#canvas');
+  const term = page.locator('#termPanel');
+  const wideBtn = page.locator('#termWideBtn');
+  const floatBtn = page.locator('#detailFloatBtn');
+
+  await expect(detail).not.toHaveClass(/\bhidden\b/);
+  await expect(detail).not.toHaveClass(/\bfloating\b/);
+
+  // 1. 預設模式：右拉欄延伸到底部，終端機夾在左右兩欄之間
+  const initDetailBox = await detail.boundingBox();
+  const initCanvasBox = await canvas.boundingBox();
+  const initTermBox = await term.boundingBox();
+  expect(initDetailBox.height).toBeGreaterThan(initCanvasBox.height + 100);
+  expect(initTermBox.width).toBeLessThan(1360 - 400);
+
+  // 2. 切換終端機「獨自置底全寬展開」→ CLI 橫跨整個底部，右拉欄改與畫布並排
+  await wideBtn.click();
+  await expect(wideBtn).toHaveAttribute('aria-pressed', 'true');
+  const wideTermBox = await term.boundingBox();
+  const wideCanvasBox = await canvas.boundingBox();
+  const wideDetailBox = await detail.boundingBox();
+  expect(wideTermBox.x).toBeLessThanOrEqual(2);
+  expect(wideTermBox.width).toBeGreaterThanOrEqual(1356);
+  expect(Math.abs(wideDetailBox.height - wideCanvasBox.height)).toBeLessThanOrEqual(2);
+  expect(wideDetailBox.y + wideDetailBox.height).toBeLessThanOrEqual(wideTermBox.y + 2);
+
+  // 切回預設並列模式
+  await wideBtn.click();
+  await expect(wideBtn).toHaveAttribute('aria-pressed', 'false');
+
+  // 3. 拖拉右拉欄標題列拉出成為浮動視窗 → 終端機自動展開吃滿右側，詳情視窗浮動覆蓋在上方
+  const head = page.locator('#detailHead');
+  const headBox = await head.boundingBox();
+  await page.mouse.move(headBox.x + 80, headBox.y + headBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(headBox.x - 160, headBox.y + 180, { steps: 10 });
+  await page.mouse.up();
+
+  await expect(detail).toHaveClass(/\bfloating\b/);
+  await expect(floatBtn).toHaveAttribute('aria-pressed', 'true');
+  const floatTermBox = await term.boundingBox();
+  expect(floatTermBox.width).toBeGreaterThan(initTermBox.width + 300);
+  const floatedDetailBox = await detail.boundingBox();
+  expect(floatedDetailBox.y).toBeGreaterThan(150);
+
+  // 4. 拖回視窗右緣自動停靠回右側欄
+  const fHeadBox = await head.boundingBox();
+  await page.mouse.move(fHeadBox.x + 80, fHeadBox.y + fHeadBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(1350, fHeadBox.y + fHeadBox.height / 2, { steps: 10 });
+  await expect(page.locator('#detailDockHint')).not.toHaveClass(/\bhidden\b/);
+  await page.mouse.up();
+
+  await expect(detail).not.toHaveClass(/\bfloating\b/);
+  await expect(floatBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#detailDockHint')).toHaveClass(/\bhidden\b/);
+
+  // 5. 按鈕一鍵切換浮動並重新整理驗證狀態持久化
+  await floatBtn.click();
+  await expect(detail).toHaveClass(/\bfloating\b/);
+  await page.reload();
+  await expect(page.locator('#detail')).toHaveClass(/\bfloating\b/);
+});
+
+test('左側清單支援時間／專案分組、精簡雙行與緊湊模式、釘選、封存與批次整理', async ({ page }) => {
+  const extraDir = path.join(__dirname, 'fixture', 'C--alpha-repo');
+  const extraFile = path.join(extraDir, 'extra-sess.jsonl');
+  const dataDir = path.join(__dirname, '.empty-data');
+
+  try {
+    fs.mkdirSync(extraDir, { recursive: true });
+    fs.writeFileSync(extraFile, [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        parentUuid: null,
+        timestamp: new Date().toISOString(),
+        sessionId: 'extra-sess',
+        cwd: 'C:\\projects\\alpha-repo',
+        message: { role: 'user', content: [{ type: 'text', text: '# 測試專案 Alpha 對話標題' }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        parentUuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        timestamp: new Date().toISOString(),
+        sessionId: 'extra-sess',
+        cwd: 'C:\\projects\\alpha-repo',
+        message: { id: 'msg-alpha-1', content: [{ type: 'text', text: '收到！' }] },
+      }),
+    ].join('\n') + '\n', 'utf8');
+
+    await page.goto('/');
+    await expect(page.locator('#sessList li')).toHaveCount(2, { timeout: 6000 });
+
+    // 1. 驗證陣列型 content 標題清理與雙行 metadata（含專案名與時間）
+    const alphaItem = page.locator('#sessList li', { hasText: '測試專案 Alpha 對話標題' });
+    await expect(alphaItem).toHaveCount(1);
+    await expect(alphaItem.locator('.meta-proj')).toHaveText('alpha-repo');
+    await expect(alphaItem.locator('.meta-time')).not.toBeEmpty();
+
+    // 2. 切換緊湊單行模式 → 隱藏 .row-meta，再切回標準雙行
+    await page.locator('#densityBtn').click();
+    await expect(page.locator('#side')).toHaveClass(/\bcompact\b/);
+    await expect(alphaItem.locator('.row-meta')).toHaveCount(0);
+    await page.locator('#densityBtn').click();
+    await expect(page.locator('#side')).not.toHaveClass(/\bcompact\b/);
+    await expect(alphaItem.locator('.row-meta')).toHaveCount(1);
+
+    // 3. 切換依專案分組 → 出現 alpha-repo 與 demo 兩個分組標題，且分組內不再重複顯示專案名
+    await page.locator('#groupMode button[data-group="project"]').click();
+    await expect(page.locator('#sessList .sess-group-head', { hasText: 'alpha-repo' })).toHaveCount(1);
+    await expect(page.locator('#sessList .sess-group-head', { hasText: 'demo' })).toHaveCount(1);
+    await expect(alphaItem.locator('.meta-proj')).toHaveCount(0);
+
+    // 摺疊 alpha-repo 分組 → 項目隱藏，再展開
+    const alphaHead = page.locator('#sessList .sess-group-head', { hasText: 'alpha-repo' });
+    await alphaHead.click();
+    await expect(alphaHead).toHaveAttribute('aria-expanded', 'false');
+    await expect(alphaItem).toHaveCount(0);
+    await alphaHead.click();
+    await expect(alphaHead).toHaveAttribute('aria-expanded', 'true');
+    await expect(alphaItem).toHaveCount(1);
+
+    // 切回時間分組並測試專案下拉篩選
+    await page.locator('#groupMode button[data-group="time"]').click();
+    await page.locator('#projFilter').selectOption('c:/projects/alpha-repo');
+    await expect(page.locator('#sessList li')).toHaveCount(1);
+    await expect(alphaItem).toHaveCount(1);
+    await page.locator('#projFilter').selectOption('');
+    await expect(page.locator('#sessList li')).toHaveCount(2);
+
+    // 4. 釘選對話 → 移入「已釘選」分組，重新整理後仍保持釘選
+    await alphaItem.hover();
+    await alphaItem.locator('[data-pin]').click();
+    await expect(page.locator('#sessList .sess-group[data-sec="sec:pinned"] li')).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator('#sessList .sess-group[data-sec="sec:pinned"] li', { hasText: '測試專案 Alpha 對話標題' })).toHaveCount(1);
+
+    // 5. 狀態篩選「已釘選」只顯示釘選項目
+    await page.locator('#statusFilter').selectOption('pinned');
+    await expect(page.locator('#sessList li')).toHaveCount(1);
+    await page.locator('#statusFilter').selectOption('');
+    await expect(page.locator('#sessList li')).toHaveCount(2);
+
+    // 6. 封存對話 → 移出一般清單、左下角計數為 1，切到已封存視圖可還原
+    const pinnedAlpha = page.locator('#sessList li', { hasText: '測試專案 Alpha 對話標題' });
+    await pinnedAlpha.hover();
+    await pinnedAlpha.locator('[data-archive]').click();
+    await expect(page.locator('#sessList li')).toHaveCount(1);
+    await expect(page.locator('#archivedCount')).toHaveText('1');
+
+    await page.locator('#toggleArchiveBtn').click();
+    await expect(page.locator('#archiveBanner')).not.toHaveClass(/\bhidden\b/);
+    await expect(page.locator('#sessList li', { hasText: '測試專案 Alpha 對話標題' })).toHaveCount(1);
+    const archivedAlpha = page.locator('#sessList li', { hasText: '測試專案 Alpha 對話標題' });
+    await archivedAlpha.hover();
+    await archivedAlpha.locator('[data-archive]').click();
+    await expect(page.locator('#archivedCount')).toHaveText('0');
+    await page.locator('#archiveBackBtn').click();
+    await expect(page.locator('#sessList li')).toHaveCount(2);
+
+    // 7. 批次整理模式：全選 → 批次封存 → 切換已封存 → 批次還原
+    await page.locator('#batchModeBtn').click();
+    await expect(page.locator('#batchBar')).not.toHaveClass(/\bhidden\b/);
+    await page.locator('#batchSelectAll').check();
+    await expect(page.locator('#batchCount')).toHaveText('已選 2');
+    await page.locator('#batchArchiveBtn').click();
+    await expect(page.locator('#archivedCount')).toHaveText('2');
+    await expect(page.locator('#sessList li')).toHaveCount(0);
+
+    await page.locator('#toggleArchiveBtn').click();
+    await expect(page.locator('#sessList li')).toHaveCount(2);
+    await page.locator('#batchSelectAll').check();
+    await page.locator('#batchArchiveBtn').click();
+    await expect(page.locator('#archivedCount')).toHaveText('0');
+    await page.locator('#batchDoneBtn').click();
+    await page.locator('#archiveBackBtn').click();
+    await expect(page.locator('#sessList li')).toHaveCount(2);
+  } finally {
+    fs.rmSync(extraDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Archify 說明圖支線：畫布縮圖卡片、右側互動檢視、全螢幕彈窗與無障礙檢查', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+  });
+
+  const extraDir = path.join(__dirname, 'fixture', 'C--archify-demo');
+  const projDir = path.join(extraDir, 'workspace');
+  const diagFile = path.join(projDir, 'docs', 'system-arch.html');
+  const sessFile = path.join(extraDir, 'archify-sess.jsonl');
+
+  const archifyHtml = `<!doctype html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="archify:type" content="architecture">
+  <title>訂單快取架構圖 — Archify</title>
+  <style>
+    :root { --bg: #faf9f6; --ink: #1f1e1b; --card: #ffffff; --brand: #7a42b3; }
+    html[data-theme="dark"] { --bg: #161513; --ink: #f0eee8; --card: #262521; --brand: #be95f4; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+    .node-box { fill: var(--card); stroke: var(--brand); stroke-width: 2; }
+    .node-txt { fill: var(--ink); font-size: 16px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <svg id="archify-svg" class="diagram-svg" viewBox="0 0 600 300">
+    <rect class="node-box" x="30" y="90" width="150" height="80" rx="12"/>
+    <text class="node-txt" x="105" y="135" text-anchor="middle">API Gateway</text>
+    <line x1="180" y1="130" x2="250" y2="130" stroke="var(--brand)" stroke-width="2.5"/>
+    <rect class="node-box" x="250" y="90" width="140" height="80" rx="12"/>
+    <text class="node-txt" x="320" y="135" text-anchor="middle">Redis Cache</text>
+    <line x1="390" y1="130" x2="450" y2="130" stroke="var(--brand)" stroke-width="2.5"/>
+    <rect class="node-box" x="450" y="90" width="120" height="80" rx="12"/>
+    <text class="node-txt" x="510" y="135" text-anchor="middle">PostgreSQL</text>
+  </svg>
+  <script>
+    const theme = localStorage.getItem('archify-theme') || 'light';
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('archify-theme', theme);
+  </script>
+</body>
+</html>`;
+
+  try {
+    fs.mkdirSync(path.dirname(diagFile), { recursive: true });
+    fs.writeFileSync(diagFile, archifyHtml, 'utf8');
+    fs.writeFileSync(sessFile, [
+      JSON.stringify({
+        type: 'user',
+        uuid: '11111111-1111-4111-8111-111111111111',
+        parentUuid: null,
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        sessionId: 'archify-sess',
+        cwd: projDir,
+        message: { role: 'user', content: '請用 Archify 畫一張訂單快取架構圖' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: '22222222-2222-4222-8222-222222222222',
+        parentUuid: '11111111-1111-4111-8111-111111111111',
+        timestamp: new Date(Date.now() + 3000).toISOString(),
+        sessionId: 'archify-sess',
+        cwd: projDir,
+        message: {
+          id: 'msg-archify-1',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu-archify-1',
+              name: 'Bash',
+              input: { command: 'node ~/.claude/skills/archify/bin/archify.mjs finalize architecture /tmp/order.json docs/system-arch.html --json' },
+            },
+            { type: 'text', text: '已使用 Archify 產出架構圖：`docs/system-arch.html`' },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: '33333333-3333-4333-8333-333333333333',
+        parentUuid: '22222222-2222-4222-8222-222222222222',
+        timestamp: new Date(Date.now() + 4000).toISOString(),
+        sessionId: 'archify-sess',
+        cwd: projDir,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu-archify-1', content: '{"ok":true,"outputPath":"docs/system-arch.html"}' }],
+        },
+      }),
+    ].join('\n') + '\n', 'utf8');
+
+    await page.goto('/');
+    const sessItem = page.locator('#sessList li', { hasText: '請用 Archify 畫一張訂單快取架構圖' });
+    await expect(sessItem).toHaveCount(1, { timeout: 6000 });
+    await sessItem.click();
+
+    // 1. 畫布應出現 Archify 支線節點、連線與成功載入的 SVG 縮圖
+    const diagNode = page.locator('#nodes .node.diagram');
+    await expect(diagNode).toHaveCount(1, { timeout: 6000 });
+    await expect(diagNode).toContainText('訂單快取架構圖');
+    await expect(diagNode.locator('.diag-badge')).toHaveText('架構圖');
+    await expect(page.locator('#edges path.diagram-edge')).toHaveCount(1);
+
+    const thumbImg = diagNode.locator('img.diag-thumb');
+    await expect(thumbImg).toBeVisible();
+    await expect.poll(async () => thumbImg.evaluate(el => el.complete && el.naturalWidth > 0)).toBe(true);
+
+    // 2. 父回合詳情應顯示「本回合產出的 Archify 說明圖」快速跳轉列
+    const parentNode = page.locator('#nodes .node.prompt', { hasText: '請用 Archify 畫一張訂單快取架構圖' });
+    await parentNode.click();
+    await expect(page.locator('#detailBody .detail-diagrams-bar')).toBeVisible();
+    await page.locator('#detailBody .detail-diag-chip').click();
+
+    // 3. 切到圖表節點後，右側詳情應顯示 Archify 互動 iframe 並隱藏開新分支鈕
+    await expect(page.locator('#detailKind')).toContainText('Archify · 架構圖');
+    await expect(page.locator('#detailBranchBtn')).toHaveClass(/\bhidden\b/);
+    const detailIframe = page.locator('#detailBody iframe.diag-iframe');
+    await expect(detailIframe).toBeVisible();
+    await expect(detailIframe).toHaveAttribute('src', /\/diagram\?.*mode=embed/);
+
+    // 4. 點擊全螢幕鈕開啟互動 Modal，驗證 iframe 載入並可正常關閉
+    await page.locator('#detailBody [data-diag-expand]').click();
+    const modal = page.locator('#diagramDialog');
+    await expect(modal).toBeVisible();
+    await expect(page.locator('#diagModalTitle')).toHaveText('訂單快取架構圖');
+    await expect(page.locator('#diagModalFrame')).toHaveAttribute('src', /\/diagram\?.*mode=embed/);
+
+    // 5. 無障礙檢查（淺色＋深色主題，包含畫布圖表支線卡片、詳情面板與全螢幕彈窗皆零 serious/critical 違規）
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(220);
+      const results = await new AxeBuilder({ page })
+        .exclude('iframe')
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題 Archify 全螢幕彈窗存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+
+    await page.locator('#diagModalClose').click();
+    await expect(modal).not.toBeVisible();
+    await expect(page.locator('#diagModalFrame')).toHaveAttribute('src', 'about:blank');
+
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(220);
+      const results = await new AxeBuilder({ page })
+        .exclude('iframe')
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題 Archify 畫布支線與詳情面板存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+
+    expect(errors).toEqual([]);
+  } finally {
+    fs.rmSync(extraDir, { recursive: true, force: true });
+  }
+});
+
 test('擷取淺色／深色／心智圖／樹狀／窄螢幕視覺快照', async ({ page }) => {
   const shot = (name) => page.screenshot({ path: path.join(SHOT_DIR, name), animations: 'disabled' });
 
@@ -451,5 +834,218 @@ test('無障礙（A11y）稽核：淺色與深色主題零 serious／critical �
   for (const scheme of ['light', 'dark']) {
     const severe = report[scheme].filter((v) => v.impact === 'critical' || v.impact === 'serious');
     expect(severe, `${scheme} 主題存在 serious/critical 無障礙違規`).toEqual([]);
+  }
+});
+
+test('節點觸發 AI 摘要圖卡支線、自動偵測 MD/HTML 產出卡片與個別／全域縮小開關', async ({ page }) => {
+  const demoDir = path.join(__dirname, 'fixture', 'C--demo');
+  const demoFile = path.join(demoDir, 'demo.jsonl');
+  const origContent = fs.readFileSync(demoFile, 'utf8');
+  const tmpFilesDir = path.join(demoDir, '_e2e-artifacts');
+  const mailMd = path.join(tmpFilesDir, 'client-followup.md');
+  const mailHtml = path.join(tmpFilesDir, 'client-followup.html');
+
+  try {
+    await waitForDemoTree(page);
+
+    fs.mkdirSync(tmpFilesDir, { recursive: true });
+    fs.writeFileSync(mailMd, '# 客戶週報寄信草稿\n\n各位夥伴好：\n本週已完成三項功能上線，詳情請見下方清單。', 'utf8');
+    fs.writeFileSync(mailHtml, '<!doctype html><html><head><title>客戶週報寄信 HTML</title></head><body><h2>週報摘要</h2><p>您好，附件為最新進度。</p></body></html>', 'utf8');
+
+    // 追加一輪產出 .md 與 .html 信件草稿的對話回合
+    const turnUser = JSON.stringify({
+      type: 'user',
+      uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      parentUuid: '3865b28c-7b80-48e1-8fa9-8befa3b3615f',
+      timestamp: '2026-12-04T05:30:00Z',
+      sessionId: 'demo',
+      cwd: demoDir,
+      message: { role: 'user', content: '把今天討論的三個寄信重點整理成 md 與 html' },
+    });
+    const turnAsst = JSON.stringify({
+      type: 'assistant',
+      uuid: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      parentUuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      timestamp: '2026-12-04T05:30:04Z',
+      sessionId: 'demo',
+      cwd: demoDir,
+      message: {
+        id: 'msg-art-1',
+        content: [
+          { type: 'tool_use', id: 'tu-art-md', name: 'Write', input: { file_path: mailMd, content: '...' } },
+          { type: 'tool_use', id: 'tu-art-html', name: 'Write', input: { file_path: mailHtml, content: '...' } },
+          { type: 'text', text: '已整理完成並寫入 MD 與 HTML 草稿。' },
+        ],
+      },
+    });
+    const turnRes = JSON.stringify({
+      type: 'user',
+      uuid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      parentUuid: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      timestamp: '2026-12-04T05:30:05Z',
+      sessionId: 'demo',
+      cwd: demoDir,
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu-art-md', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'tu-art-html', content: 'ok' },
+        ],
+      },
+    });
+    fs.appendFileSync(demoFile, '\n' + turnUser + '\n' + turnAsst + '\n' + turnRes + '\n', 'utf8');
+
+    // 1. 畫布應自動出現 MD 與 HTML 兩張支線卡片
+    const mdCard = page.locator('#nodes .node.artifact.art-md');
+    const htmlCard = page.locator('#nodes .node.artifact.art-html');
+    await expect(mdCard).toHaveCount(1, { timeout: 6000 });
+    await expect(htmlCard).toHaveCount(1, { timeout: 6000 });
+    await expect(mdCard).toContainText('客戶週報寄信草稿');
+    await expect(htmlCard).toContainText('客戶週報寄信 HTML');
+    await expect(htmlCard.locator('iframe.art-html-frame')).toHaveCount(1);
+
+    // 點開 MD 卡片右側應渲染 Markdown 並提供複製寄信用按鈕
+    await mdCard.click();
+    await expect(page.locator('#detailBody .detail-art-md')).toContainText('本週已完成三項功能上線', { timeout: 5000 });
+    await expect(page.locator('#detailBody [data-art-copy-rich]')).toBeVisible();
+
+    // 2. 從畫布節點上的「摘要」按鈕觸發 AI 摘要，開出獨立摘要圖卡支線
+    const targetNode = page.locator('#nodes .node', { hasText: '把今天討論的三個寄信重點整理成 md 與 html' });
+    await targetNode.hover();
+    await targetNode.locator('[data-act="summarize"]').click();
+
+    const sumCard = page.locator('#nodes .node.summary');
+    await expect(sumCard).toHaveCount(1, { timeout: 6000 });
+    await expect(sumCard.locator('.sum-item')).toHaveCount(3, { timeout: 6000 });
+    await expect(sumCard).toContainText('核心結論三重點');
+
+    // 3. 單張卡片的「縮小／展開」開關應切換 .is-minimized 並持久化
+    await sumCard.locator('[data-act="toggle-min"]').click();
+    await expect(sumCard).toHaveClass(/\bis-minimized\b/);
+    await expect(sumCard.locator('.sum-item')).toHaveCount(0);
+
+    // 重新整理後縮小狀態仍應保留
+    await page.reload();
+    await expect(page.locator('#nodes .node.summary')).toHaveClass(/\bis-minimized\b/, { timeout: 6000 });
+
+    // 4. 工具列「縮小卡片／展開卡片」按鈕可一鍵全部縮小與全部展開
+    const minAllBtn = page.locator('#toggleMinCardsBtn');
+    await expect(minAllBtn).toBeEnabled();
+    await minAllBtn.click(); // 目前有未縮小的 MD/HTML，點一次全部縮小
+    await expect(page.locator('#nodes .node.artifact.art-md')).toHaveClass(/\bis-minimized\b/);
+    await expect(page.locator('#nodes .node.artifact.art-html')).toHaveClass(/\bis-minimized\b/);
+    await expect(minAllBtn).toContainText('展開卡片');
+
+    await minAllBtn.click(); // 再點一次全部展開
+    await expect(page.locator('#nodes .node.summary')).not.toHaveClass(/\bis-minimized\b/);
+    await expect(page.locator('#nodes .node.artifact.art-md')).not.toHaveClass(/\bis-minimized\b/);
+    await expect(minAllBtn).toContainText('縮小卡片');
+
+    // 5. 測試移除摘要圖卡，恢復乾淨狀態
+    await page.locator('#nodes .node.summary').hover();
+    await page.locator('#nodes .node.summary [data-act="summary-delete"]').click();
+    await expect(page.locator('#nodes .node.summary')).toHaveCount(0, { timeout: 5000 });
+  } finally {
+    fs.writeFileSync(demoFile, origContent, 'utf8');
+    fs.rmSync(tmpFilesDir, { recursive: true, force: true });
+    await page.evaluate(() => localStorage.removeItem('smind.minCards.v1')).catch(() => {});
+  }
+});
+
+test('跨節點暫存記憶區：AI 暫存擷取、詳情反白收錄、脈絡線與最終定案總結卡完整流程', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+
+  const memHud = page.locator('#memHud');
+  const memCard = page.locator('#memHudCard');
+  await expect(memHud).toBeVisible();
+
+  try {
+    // 1. 畫布節點 hover 點擊「AI 暫存」→ 自動展開暫存記憶區、新增 M1、節點亮出 M1 徽章
+    const firstNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+    await firstNode.hover();
+    const aiStageBtn = firstNode.locator('[data-act="mem-extract"]');
+    await expect(aiStageBtn).toContainText('AI 暫存');
+    await aiStageBtn.click();
+
+    await expect(memCard).not.toHaveClass(/\bhidden\b/, { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(1, { timeout: 6000 });
+    await expect(page.locator('#memHudCount')).toHaveText('1');
+    await expect(firstNode.locator('.node-mem-badge')).toContainText('M1');
+
+    // 2. 先收合暫存卡，點開第二個節點，從右側詳情頁按「AI 擷取暫存」→ 自動重新展開並新增 M2
+    await page.locator('#memHudClose').click();
+    await expect(memCard).toHaveClass(/\bhidden\b/);
+    const secondNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
+    await secondNode.click();
+    await expect(page.locator('#detailMemExtractBtn')).toBeVisible();
+    await expect(page.locator('#detailMemExtractBtn')).toContainText('AI 擷取暫存');
+    await page.locator('#detailMemExtractBtn').click();
+    await expect(memCard).not.toHaveClass(/\bhidden\b/, { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(2, { timeout: 6000 });
+    await expect(secondNode.locator('.node-mem-badge')).toContainText('M2');
+
+    // 3. 在右側詳情頁反白一段文字 → 浮出「＋ 收入暫存」按鈕並收錄為 M3（反白來源）
+    await expect(page.locator('#detailBody .md')).toBeVisible({ timeout: 5000 });
+    await page.evaluate(() => {
+      const target = document.querySelector('#detailBody .md');
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node && node.textContent.trim().length < 6) node = walker.nextNode();
+      if (!node) return;
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, Math.min(node.textContent.length, 16));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.getElementById('detailBody').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    const selPopup = page.locator('#selMemPopup');
+    await expect(selPopup).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
+    await selPopup.click();
+    await expect(page.locator('#memHudList .mem-item')).toHaveCount(3, { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item').nth(2)).toContainText('反白');
+
+    // 4. 切換條目狀態（暫定 → 定案）並開啟畫布脈絡線
+    const firstStatusBtn = page.locator('#memHudList .mem-item').first().locator('[data-mem-cycle]');
+    await expect(firstStatusBtn).toHaveText('暫定');
+    await firstStatusBtn.click();
+    await expect(firstStatusBtn).toHaveText('定案', { timeout: 4000 });
+
+    await page.locator('#memTraceBtn').click();
+    await expect(page.locator('#memTraceBtn')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#edges path.mem-trace-edge')).toHaveCount(1, { timeout: 4000 });
+
+    // 5. 按下「AI 彙整總結」→ 畫布出現定案總結卡，右側呈現完整要點與「貼入終端機」鈕
+    await page.locator('#memSynthBtn').click();
+    const synCard = page.locator('#nodes .node.synthesis');
+    await expect(synCard).toHaveCount(1, { timeout: 6000 });
+    await expect(synCard).toContainText('跨節點最終定案總結');
+    await expect(synCard.locator('.syn-src-chip')).toHaveCount(2);
+    await expect(page.locator('#detailBody [data-syn-paste]')).toBeVisible({ timeout: 5000 });
+
+    // 6. 暫存記憶區展開＋定案總結卡同時呈現在畫布時，淺色與深色主題皆無 serious/critical 無障礙違規
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(180);
+      const results = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題暫存記憶區與定案總結卡存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+  } finally {
+    // 清理測試資料，避免汙染後續測試
+    const delInDetail = page.locator('#detailBody [data-syn-delete]');
+    if (await delInDetail.isVisible().catch(() => false)) {
+      await delInDetail.click().catch(() => {});
+      await expect(page.locator('#nodes .node.synthesis')).toHaveCount(0, { timeout: 4000 }).catch(() => {});
+    }
+    const clearEnabled = await page.locator('#memClearBtn').isEnabled().catch(() => false);
+    if (clearEnabled) {
+      await page.locator('#memClearBtn').click().catch(() => {});
+      await expect(page.locator('#memHudCount')).toHaveText('0', { timeout: 4000 }).catch(() => {});
+    }
   }
 });

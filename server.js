@@ -7,43 +7,95 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { SessionState, SubagentState, assemble, turnDetail } = require('./lib/parse');
+const { SessionState, SubagentState, assemble, turnDetail, slug } = require('./lib/parse');
 const { AgySessionState, assembleAgy, extractUserText } = require('./lib/parse-agy');
 const { forkSession } = require('./lib/fork');
 const { buildExportJson, sanitizeFilename } = require('./lib/export');
 const terminal = require('./lib/terminal');
 const annotations = require('./lib/annotations');
+const wsl = require('./lib/wsl');
+const archify = require('./lib/archify');
+const artifacts = require('./lib/artifacts');
+const summaries = require('./lib/summaries');
+const memories = require('./lib/memories');
 
 const PORT = Number(process.env.PORT) || 4317;
 const CLAUDE_ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
 const AGY_DATA_DIR = process.env.AGY_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli');
 const AGY_BRAIN_DIR = path.join(AGY_DATA_DIR, 'brain');
+const ENABLE_WSL_CLAUDE = process.platform === 'win32'
+  && process.env.CLAUDE_WSL !== '0'
+  && (!process.env.CLAUDE_PROJECTS_DIR || process.env.CLAUDE_WSL === '1');
+const ENABLE_WSL_AGY = process.platform === 'win32'
+  && process.env.CLAUDE_WSL !== '0'
+  && (!process.env.AGY_DATA_DIR || process.env.CLAUDE_WSL === '1');
+
+async function getClaudeRoots({ force = false } = {}) {
+  const roots = [{ root: CLAUDE_ROOT, wslDistro: '', wslUser: '' }];
+  if (ENABLE_WSL_CLAUDE) {
+    const wslRoots = await wsl.discoverWslClaudeRoots({ force });
+    for (const r of wslRoots) roots.push(r);
+  }
+  return roots;
+}
+
+async function getAgyBrainDirs({ force = false } = {}) {
+  const dirs = [{ brainDir: AGY_BRAIN_DIR, wslDistro: '', wslUser: '' }];
+  if (ENABLE_WSL_AGY) {
+    const wslDirs = await wsl.discoverWslAgyRoots({ force });
+    for (const d of wslDirs) dirs.push(d);
+  }
+  return dirs;
+}
 const AGY_LS_ADDRESS = process.env.ANTIGRAVITY_LS_ADDRESS || '';
 const AGY_CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
 let titleRev = 0; // 原生改名後遞增，讓 SSE 立即推送新標題
+let termRev = 0;  // 終端機列表變更版本號（供 /api/terminals ETag 與 SSE 立即通知）
+terminal.onChange(() => { termRev++; });
 // Claude Code 每個執行中的程序會在這裡留一個 <pid>.json（含 sessionId），用來判斷 session 是否在外部終端機開著
 const LIVE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+
+async function mapLimit(items, limit, fn) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let next = 0;
+  const workerCount = Math.min(limit, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 let liveCache = { at: 0, map: new Map() };
+let liveInFlight = null;
 // 在別的終端機（WezTerm、VS Code…）開著的 Claude session：sessionId -> { pid, entrypoint, status }
-function liveElsewhere() {
+async function liveElsewhere() {
   if (Date.now() - liveCache.at < 2000) return liveCache.map;
-  const map = new Map();
-  const minePids = terminal.ownPids();
-  const mineSessions = terminal.ownSessionIds();
-  let files = [];
-  try { files = fs.readdirSync(LIVE_DIR).filter(f => /^\d+\.json$/.test(f)); } catch { /* 沒有這個資料夾 */ }
-  for (const f of files) {
-    let j;
-    try { j = JSON.parse(fs.readFileSync(path.join(LIVE_DIR, f), 'utf8')); } catch { continue; }
-    if (!j || !j.sessionId || !j.pid || minePids.has(j.pid) || mineSessions.has(j.sessionId) || !pidAlive(j.pid)) continue;
-    map.set(j.sessionId, { pid: j.pid, entrypoint: j.entrypoint || '', status: j.status || '' });
-  }
-  liveCache = { at: Date.now(), map };
-  return map;
+  if (liveInFlight) return liveInFlight;
+  liveInFlight = (async () => {
+    const map = new Map();
+    const minePids = terminal.ownPids();
+    const mineSessions = terminal.ownSessionIds();
+    let files = [];
+    try { files = (await fs.promises.readdir(LIVE_DIR)).filter(f => /^\d+\.json$/.test(f)); } catch { /* 沒有這個資料夾 */ }
+    await mapLimit(files, 16, async (f) => {
+      let j;
+      try { j = JSON.parse(await fs.promises.readFile(path.join(LIVE_DIR, f), 'utf8')); } catch { return; }
+      if (!j || !j.sessionId || !j.pid || minePids.has(j.pid) || mineSessions.has(j.sessionId) || !pidAlive(j.pid)) return;
+      map.set(j.sessionId, { pid: j.pid, entrypoint: j.entrypoint || '', status: j.status || '' });
+    });
+    liveCache = { at: Date.now(), map };
+    return map;
+  })();
+  try { return await liveInFlight; }
+  finally { liveInFlight = null; }
 }
 const PUBLIC = path.join(__dirname, 'public');
 const ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -51,7 +103,7 @@ const ID_RE = /^[A-Za-z0-9._-]+$/;
 // 計算目前後端程式碼的修改時間戳，供 launch.js 偵測背景程序是否已過期並自動重啟
 function codeStamp() {
   let max = 0;
-  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js', 'lib/export.js']) {
+  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/archify.js', 'lib/artifacts.js', 'lib/summaries.js', 'lib/memories.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js', 'lib/export.js', 'lib/wsl.js']) {
     try { max = Math.max(max, Math.floor(fs.statSync(path.join(__dirname, f)).mtimeMs)); } catch { /* ignore */ }
   }
   return max;
@@ -59,11 +111,11 @@ function codeStamp() {
 const BUILD_STAMP = codeStamp();
 
 // ---- session 清單 / 群組（Claude + Antigravity） ------------------------------
-const MAX_META_CACHE = 1500;
-const MAX_STATE_CACHE = 12;
-const MAX_SUBAGENT_CACHE = 40;
+const MAX_META_CACHE = 12000;
+const MAX_STATE_CACHE = 16;
+const MAX_SUBAGENT_CACHE = 80;
 const MAX_ASSEMBLE_CACHE = 16;
-const LIST_TTL_MS = 4000;
+const LIST_TTL_MS = 4500;
 const GROUP_FILES_TTL_MS = 10000;
 const INTERNAL_SUBAGENT_RE = /^agent-(?:aprompt_suggestion|acompact)-/;
 
@@ -84,35 +136,78 @@ function lruSet(map, key, val, max) {
 }
 
 const metaCache = new Map(); // file -> meta (LRU)
+const projectDirCache = new Map(); // projectDir -> { mtimeMs, files }
 let claudeListCache = { at: 0, list: null };
+let claudeListInFlight = null;
 let legacySubagentsBySession = new Map(); // sessionId -> [agent-*.jsonl]
 let agyListCache = { at: 0, list: null };
+let agyListInFlight = null;
 const groupFilesCache = new Map(); // groupKey -> { at, files }
+const subDirCache = new Map(); // subDir -> { at, parentMtimeMs, dirMtimeMs, files }
 
 function invalidateListCaches(groupKey = null) {
   claudeListCache.at = 0;
   agyListCache.at = 0;
-  if (groupKey) groupFilesCache.delete(groupKey);
-  else groupFilesCache.clear();
+  projectDirCache.clear();
+  if (groupKey) {
+    groupFilesCache.delete(groupKey);
+    groupPayloadCache.delete(groupKey);
+  } else {
+    groupFilesCache.clear();
+    groupPayloadCache.clear();
+  }
 }
 
-function readChunk(file, start, len) {
-  const fd = fs.openSync(file, 'r');
+async function readChunkAsync(file, start, len) {
+  if (len <= 0) return '';
+  const fh = await fs.promises.open(file, 'r');
   try {
     const buf = Buffer.allocUnsafe(len);
-    const n = fs.readSync(fd, buf, 0, len, start);
+    const { bytesRead: n } = await fh.read(buf, 0, len, start);
     return buf.toString('utf8', 0, n);
-  } finally { fs.closeSync(fd); }
+  } finally { await fh.close(); }
 }
 
 function detachStr(s) {
   return s ? Buffer.from(s, 'utf8').toString('utf8') : '';
 }
 
-function claudeSessionMeta(file, st) {
+function cleanPromptTitle(raw) {
+  if (!raw) return '';
+  const cleaned = String(raw)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !/^<\/?[a-zA-Z_-]+[^>]*>$/.test(l))
+    .join(' ')
+    .replace(/^#+\s+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return detachStr(cleaned.slice(0, 100));
+}
+
+function extractClaudePrompt(content) {
+  if (typeof content === 'string') {
+    const t = content.trim();
+    if (!t || t.startsWith('<')) return '';
+    return cleanPromptTitle(t);
+  }
+  if (Array.isArray(content)) {
+    for (const b of content) {
+      if (b && b.type === 'text' && typeof b.text === 'string') {
+        const t = b.text.trim();
+        if (t && !t.startsWith('<')) return cleanPromptTitle(t);
+      }
+    }
+  }
+  return '';
+}
+
+async function claudeSessionMeta(file, st) {
   const hit = lruGet(metaCache, file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
-  const needHead = !hit || !hit.root || !hit.cwd || !hit.firstPrompt;
+  const headCap = 256 * 1024;
+  const needHead = !hit || (!hit.headScanned && (!hit.root || !hit.cwd || !hit.firstPrompt));
   const meta = {
     mtimeMs: st.mtimeMs,
     customTitle: (hit && hit.customTitle) || '',
@@ -121,9 +216,10 @@ function claudeSessionMeta(file, st) {
     cwd: (hit && hit.cwd) || '',
     firstPrompt: (hit && hit.firstPrompt) || '',
     root: (hit && hit.root) || '',
+    headScanned: !!(hit && hit.headScanned),
   };
   const tailLen = Math.min(st.size, 64 * 1024);
-  const tail = readChunk(file, st.size - tailLen, tailLen);
+  const tail = await readChunkAsync(file, st.size - tailLen, tailLen);
   let customTitle = '';
   let aiTitle = '';
   for (const line of tail.split('\n').reverse()) {
@@ -131,14 +227,14 @@ function claudeSessionMeta(file, st) {
       try {
         const r = JSON.parse(line);
         if (r.type === 'custom-title' && typeof r.customTitle === 'string' && r.customTitle.trim()) {
-          customTitle = r.customTitle.trim();
+          customTitle = detachStr(r.customTitle.trim());
         }
       } catch { /* 片段行 */ }
     }
     if (!aiTitle && line.includes('"ai-title"')) {
       try {
         const r = JSON.parse(line);
-        if (r.type === 'ai-title' && r.aiTitle) aiTitle = r.aiTitle;
+        if (r.type === 'ai-title' && r.aiTitle) aiTitle = detachStr(String(r.aiTitle));
       } catch { /* 片段行 */ }
     }
     if (customTitle && aiTitle) break;
@@ -147,25 +243,31 @@ function claudeSessionMeta(file, st) {
   if (aiTitle) meta.aiTitle = aiTitle;
   meta.title = meta.customTitle || meta.aiTitle;
   if (needHead) {
-    const head = st.size <= tailLen ? tail : readChunk(file, 0, Math.min(st.size, 256 * 1024));
+    const head = st.size <= tailLen ? tail : await readChunkAsync(file, 0, Math.min(st.size, headCap));
     for (const line of head.split('\n')) {
+      if (!line) continue;
       let r; try { r = JSON.parse(line); } catch { continue; }
-      if (!meta.cwd && r.cwd) meta.cwd = r.cwd;
-      if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = r.uuid;
-      if (!meta.firstPrompt && r.type === 'user' && !r.isMeta && typeof (r.message && r.message.content) === 'string'
-        && !r.message.content.startsWith('<')) meta.firstPrompt = detachStr(r.message.content.slice(0, 80));
+      if (!meta.cwd && r.cwd) meta.cwd = detachStr(String(r.cwd));
+      if (!meta.root && r.type === 'user' && r.uuid && !r.isMeta && !r.isSidechain) meta.root = detachStr(String(r.uuid));
+      if (!meta.firstPrompt && r.type === 'user' && !r.isMeta) {
+        const prompt = extractClaudePrompt(r.message && r.message.content);
+        if (prompt) meta.firstPrompt = prompt;
+      }
       if (meta.cwd && meta.firstPrompt && meta.root) break;
+    }
+    if ((meta.cwd && meta.firstPrompt && meta.root) || st.size >= headCap) {
+      meta.headScanned = true;
     }
   }
   lruSet(metaCache, file, meta, MAX_META_CACHE);
   return meta;
 }
 
-function legacyAgentInfo(file, st) {
+async function legacyAgentInfo(file, st) {
   const hit = lruGet(metaCache, file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
   const info = { mtimeMs: st.mtimeMs, isSubagent: false, sessionId: '' };
-  const head = readChunk(file, 0, Math.min(st.size, 16 * 1024));
+  const head = await readChunkAsync(file, 0, Math.min(st.size, 16 * 1024));
   for (const line of head.split('\n')) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
@@ -177,47 +279,79 @@ function legacyAgentInfo(file, st) {
   return info;
 }
 
-function listClaudeSessions({ fresh = false } = {}) {
+async function listClaudeProjectFiles(dir) {
+  let dirSt;
+  try { dirSt = await fs.promises.stat(dir); } catch { return []; }
+  const cached = projectDirCache.get(dir);
+  if (cached && cached.mtimeMs === dirSt.mtimeMs) return cached.files;
+  let files = [];
+  try { files = (await fs.promises.readdir(dir)).filter(f => f.endsWith('.jsonl')); } catch { return []; }
+  projectDirCache.set(dir, { mtimeMs: dirSt.mtimeMs, files });
+  return files;
+}
+
+async function listClaudeSessions({ fresh = false, forceWsl = false } = {}) {
   const now = Date.now();
   if (!fresh && claudeListCache.list && (now - claudeListCache.at < LIST_TTL_MS)) {
     return claudeListCache.list;
   }
-  const out = [];
-  const legacyMap = new Map();
-  let projects = [];
-  try { projects = fs.readdirSync(CLAUDE_ROOT, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
-  for (const p of projects) {
-    let files = [];
-    try { files = fs.readdirSync(path.join(CLAUDE_ROOT, p.name)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
-    for (const f of files) {
-      const file = path.join(CLAUDE_ROOT, p.name, f);
-      let st; try { st = fs.statSync(file); } catch { continue; }
-      if (st.size === 0) continue;
+  if (!fresh && claudeListInFlight) return claudeListInFlight;
+  const task = (async () => {
+    const out = [];
+    const legacyMap = new Map();
+    const roots = await getClaudeRoots({ force: forceWsl });
+    const projectTasks = [];
+    for (const r of roots) {
+      let ents = [];
+      try { ents = await fs.promises.readdir(r.root, { withFileTypes: true }); } catch { continue; }
+      for (const d of ents) {
+        if (d.isDirectory()) projectTasks.push({ root: r.root, project: d.name, wslDistro: r.wslDistro || '' });
+      }
+    }
+
+    const fileTasks = [];
+    await mapLimit(projectTasks, 16, async ({ root, project, wslDistro }) => {
+      const dir = path.join(root, project);
+      const files = await listClaudeProjectFiles(dir);
+      for (const f of files) {
+        if (f.startsWith('agent-') && INTERNAL_SUBAGENT_RE.test(f)) continue;
+        fileTasks.push({ project, f, file: path.join(dir, f), wslDistro });
+      }
+    });
+
+    await mapLimit(fileTasks, 24, async ({ project, f, file, wslDistro }) => {
+      let st;
+      try { st = await fs.promises.stat(file); } catch { return; }
+      if (st.size === 0) return;
       // 舊版 Claude Code 會把子代理檔 agent-*.jsonl 放在專案根目錄：歸入父 session 而不單獨列在左側清單
       if (f.startsWith('agent-')) {
-        if (INTERNAL_SUBAGENT_RE.test(f)) continue;
-        const info = legacyAgentInfo(file, st);
+        const info = await legacyAgentInfo(file, st);
         if (info.isSubagent) {
           if (info.sessionId) {
             if (!legacyMap.has(info.sessionId)) legacyMap.set(info.sessionId, []);
             legacyMap.get(info.sessionId).push(file);
           }
-          continue;
+          return;
         }
       }
-      const meta = claudeSessionMeta(file, st);
+      const meta = await claudeSessionMeta(file, st);
       const id = f.slice(0, -6);
       out.push({
-        source: 'claude', project: p.name, id, file, mtime: st.mtimeMs, size: st.size,
+        source: 'claude', project, id, file, mtime: st.mtimeMs, size: st.size,
+        wslDistro: wslDistro || '',
         customTitle: meta.customTitle || '',
         title: meta.title || meta.firstPrompt || '(無標題)', cwd: meta.cwd,
         group: meta.root ? `g-${meta.root}` : `s-${id}`,
       });
-    }
-  }
-  legacySubagentsBySession = legacyMap;
-  claudeListCache = { at: now, list: out };
-  return out;
+    });
+
+    legacySubagentsBySession = legacyMap;
+    claudeListCache = { at: Date.now(), list: out };
+    return out;
+  })();
+  if (!fresh) claudeListInFlight = task;
+  try { return await task; }
+  finally { if (claudeListInFlight === task) claudeListInFlight = null; }
 }
 
 function inferDirFromAgyToolCalls(toolCalls) {
@@ -235,16 +369,17 @@ function inferDirFromAgyToolCalls(toolCalls) {
   return '';
 }
 
-function agySessionMeta(file, st) {
+async function agySessionMeta(file, st) {
   const hit = lruGet(metaCache, file);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit;
-  // 檔案頭部的使用者首則提問與工作目錄一旦取得就不會改變，不需在對話進行中每次重讀 128KB
-  if (hit && hit.hasUserInput && hit.cwd) {
+  // 檔案頭部的使用者首則提問與工作目錄一旦取得（或已掃過前 128KB），不需在對話進行中每次重讀 128KB
+  if (hit && ((hit.hasUserInput && hit.cwd) || hit.headScanned)) {
     hit.mtimeMs = st.mtimeMs;
     return hit;
   }
-  const meta = { mtimeMs: st.mtimeMs, title: '', cwd: '', hasUserInput: false };
-  const head = readChunk(file, 0, Math.min(st.size, 128 * 1024));
+  const headCap = 128 * 1024;
+  const meta = { mtimeMs: st.mtimeMs, title: (hit && hit.title) || '', cwd: (hit && hit.cwd) || '', hasUserInput: !!(hit && hit.hasUserInput), isInternal: !!(hit && hit.isInternal), headScanned: false };
+  const head = await readChunkAsync(file, 0, Math.min(st.size, headCap));
   for (const line of head.split('\n')) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
@@ -252,29 +387,46 @@ function agySessionMeta(file, st) {
       const txt = extractUserText(r.content);
       if (txt) {
         meta.hasUserInput = true;
-        meta.title = detachStr(txt.split('\n')[0].slice(0, 80));
+        meta.isInternal = summaries.isInternalAgyConversation('', txt);
+        meta.title = cleanPromptTitle(txt);
       }
     }
     if (!meta.cwd && r.type === 'PLANNER_RESPONSE' && r.tool_calls) {
-      meta.cwd = inferDirFromAgyToolCalls(r.tool_calls);
+      meta.cwd = detachStr(inferDirFromAgyToolCalls(r.tool_calls));
     }
     if (meta.hasUserInput && meta.cwd) break;
   }
+  if ((meta.hasUserInput && meta.cwd) || st.size >= headCap) meta.headScanned = true;
   lruSet(metaCache, file, meta, MAX_META_CACHE);
   return meta;
 }
 
-function agyTranscriptPath(convId) {
-  const logsDir = path.join(AGY_BRAIN_DIR, convId, '.system_generated', 'logs');
+async function statAgyTranscriptInDir(brainDir, convId) {
+  const logsDir = path.join(brainDir, convId, '.system_generated', 'logs');
   const compact = path.join(logsDir, 'transcript.jsonl');
-  if (fs.existsSync(compact)) return compact;
+  try {
+    const st = await fs.promises.stat(compact);
+    return { file: compact, st };
+  } catch { /* fallback */ }
   const full = path.join(logsDir, 'transcript_full.jsonl');
-  if (fs.existsSync(full)) return full;
+  try {
+    const st = await fs.promises.stat(full);
+    return { file: full, st };
+  } catch { return null; }
+}
+
+async function statAgyTranscript(convId) {
+  const dirs = await getAgyBrainDirs();
+  for (const { brainDir } of dirs) {
+    const found = await statAgyTranscriptInDir(brainDir, convId);
+    if (found) return found;
+  }
   return null;
 }
 
-// Antigravity 原生標題同步（當伺服器具備 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 時）
+// Antigravity 原生標題與封存狀態同步（當伺服器具備 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 時）
 const agyTitleCache = new Map(); // convId -> native title
+const agyArchivedSet = new Set(); // convId -> natively archived
 let agySyncInFlight = false;
 
 function callAgyService(method, payload) {
@@ -319,12 +471,21 @@ async function refreshAgyTitles() {
   try {
     const res = await callAgyService('ListConversations', { pageSize: 100, includeArchived: true });
     let changed = false;
+    const nextArchived = new Set();
     for (const c of (res.conversations || [])) {
       const t = (c.annotations && c.annotations.title) || (c.state && c.state.summary) || '';
       if (c.id && t && agyTitleCache.get(c.id) !== t) {
         agyTitleCache.set(c.id, t);
         changed = true;
       }
+      if (c.id && (c.archived === true || (c.state && c.state.archived === true) || (c.annotations && c.annotations.archived === true))) {
+        nextArchived.add(c.id);
+      }
+    }
+    if (nextArchived.size !== agyArchivedSet.size || [...nextArchived].some(id => !agyArchivedSet.has(id))) {
+      agyArchivedSet.clear();
+      for (const id of nextArchived) agyArchivedSet.add(id);
+      changed = true;
     }
     if (changed) titleRev++;
   } catch { /* 非 Antigravity 連線環境時靜默略過 */ }
@@ -335,112 +496,205 @@ if (AGY_LS_ADDRESS && AGY_CSRF_TOKEN) {
   setInterval(refreshAgyTitles, 5000);
 }
 
-function listAgySessions({ fresh = false } = {}) {
+async function listAgySessions({ fresh = false, forceWsl = false } = {}) {
   const now = Date.now();
   if (!fresh && agyListCache.list && (now - agyListCache.at < LIST_TTL_MS)) {
     return agyListCache.list;
   }
-  const out = [];
-  let dirs = [];
-  try { dirs = fs.readdirSync(AGY_BRAIN_DIR, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return out; }
-  for (const d of dirs) {
-    if (!ID_RE.test(d.name)) continue;
-    const file = agyTranscriptPath(d.name);
-    if (!file) continue;
-    let st; try { st = fs.statSync(file); } catch { continue; }
-    if (st.size === 0) continue;
-    const meta = agySessionMeta(file, st);
-    if (!meta.hasUserInput) continue; // 略過沒有互動提問的子代理或空白目錄
-    const nativeTitle = agyTitleCache.get(d.name);
-    out.push({
-      source: 'agy',
-      project: 'agy',
-      id: d.name,
-      file,
-      mtime: st.mtimeMs,
-      size: st.size,
-      title: nativeTitle || meta.title || '(Antigravity 對話)',
-      cwd: meta.cwd,
-      group: `agy-${d.name}`,
+  if (!fresh && agyListInFlight) return agyListInFlight;
+  const task = (async () => {
+    const out = [];
+    const brainDirs = await getAgyBrainDirs({ force: forceWsl });
+    const dirTasks = [];
+    for (const { brainDir, wslDistro } of brainDirs) {
+      let ents = [];
+      try { ents = await fs.promises.readdir(brainDir, { withFileTypes: true }); } catch { continue; }
+      for (const d of ents) {
+        if (d.isDirectory() && ID_RE.test(d.name)) dirTasks.push({ brainDir, name: d.name, wslDistro: wslDistro || '' });
+      }
+    }
+
+    await mapLimit(dirTasks, 24, async ({ brainDir, name, wslDistro }) => {
+      const found = await statAgyTranscriptInDir(brainDir, name);
+      if (!found || found.st.size === 0) return;
+      const meta = await agySessionMeta(found.file, found.st);
+      if (!meta.hasUserInput || meta.isInternal || summaries.isInternalAgyConversation(name)) return; // 略過沒有互動提問的子代理、空白目錄或內部摘要呼叫
+      const nativeTitle = agyTitleCache.get(name);
+      out.push({
+        source: 'agy',
+        project: 'agy',
+        id: name,
+        file: found.file,
+        mtime: found.st.mtimeMs,
+        size: found.st.size,
+        wslDistro,
+        title: nativeTitle || meta.title || '(Antigravity 對話)',
+        cwd: meta.cwd,
+        group: `agy-${name}`,
+      });
     });
-  }
-  agyListCache = { at: now, list: out };
-  return out;
+
+    agyListCache = { at: Date.now(), list: out };
+    return out;
+  })();
+  if (!fresh) agyListInFlight = task;
+  try { return await task; }
+  finally { if (agyListInFlight === task) agyListInFlight = null; }
 }
 
-function listGroups(sourceFilter = '') {
+async function listGroups(sourceFilter = '') {
   const groups = new Map();
-  if (!sourceFilter || sourceFilter === 'claude') {
-    for (const s of listClaudeSessions()) {
-      let g = groups.get(s.group);
-      if (!g) { g = { key: s.group, source: 'claude', sessions: [], mtime: 0, title: '', customTitle: '', customMtime: 0, cwd: s.cwd }; groups.set(s.group, g); }
-      g.sessions.push(s.id);
-      g.mtime = Math.max(g.mtime, s.mtime);
-      if (s.customTitle && s.mtime >= g.customMtime) {
-        g.customTitle = s.customTitle.trim().split('\n')[0];
-        g.customMtime = s.mtime;
-      }
-      const t = s.title.trim().split('\n')[0];
-      if (!g.title || (g.title.startsWith('⑂') && !t.startsWith('⑂'))) g.title = t;
+  const [claudeList, agyList, extLive] = await Promise.all([
+    (!sourceFilter || sourceFilter === 'claude') ? listClaudeSessions() : Promise.resolve([]),
+    (!sourceFilter || sourceFilter === 'agy') ? listAgySessions() : Promise.resolve([]),
+    liveElsewhere(),
+  ]);
+  for (const s of claudeList) {
+    let g = groups.get(s.group);
+    if (!g) { g = { key: s.group, source: 'claude', sessions: [], mtime: 0, title: '', customTitle: '', customMtime: 0, cwd: s.cwd, wslDistro: s.wslDistro || '' }; groups.set(s.group, g); }
+    if (!g.wslDistro && s.wslDistro) g.wslDistro = s.wslDistro;
+    if (!g.cwd && s.cwd) g.cwd = s.cwd;
+    g.sessions.push(s.id);
+    g.mtime = Math.max(g.mtime, s.mtime);
+    if (s.customTitle && s.mtime >= g.customMtime) {
+      g.customTitle = s.customTitle.trim().split('\n')[0];
+      g.customMtime = s.mtime;
+    }
+    const t = s.title.trim().split('\n')[0];
+    if (!g.title || (g.title.startsWith('⑂') && !t.startsWith('⑂'))) g.title = t;
+  }
+  for (const s of agyList) {
+    groups.set(s.group, {
+      key: s.group,
+      source: 'agy',
+      sessions: [s.id],
+      mtime: s.mtime,
+      title: s.title.trim().split('\n')[0] || '(Antigravity 對話)',
+      customTitle: agyTitleCache.has(s.id) ? s.title : '',
+      cwd: s.cwd,
+      wslDistro: s.wslDistro || '',
+    });
+  }
+
+  const liveTermByGroup = new Map();
+  const liveTermBySession = new Map();
+  for (const t of terminal.list()) {
+    if (!t.alive) continue;
+    const info = { busy: !!t.busy };
+    if (t.groupKey) {
+      const prev = liveTermByGroup.get(t.groupKey);
+      liveTermByGroup.set(t.groupKey, { busy: !!(prev && prev.busy) || info.busy });
+    }
+    if (t.sessionId) {
+      const prev = liveTermBySession.get(t.sessionId);
+      liveTermBySession.set(t.sessionId, { busy: !!(prev && prev.busy) || info.busy });
     }
   }
-  if (!sourceFilter || sourceFilter === 'agy') {
-    for (const s of listAgySessions()) {
-      groups.set(s.group, {
-        key: s.group,
-        source: 'agy',
-        sessions: [s.id],
-        mtime: s.mtime,
-        title: s.title.trim().split('\n')[0] || '(Antigravity 對話)',
-        cwd: s.cwd,
-      });
-    }
-  }
+  const annGroupKeys = annotations.annotatedGroupKeys();
+  const annNodeIds = annotations.annotatedNodeIds();
+
   const out = [];
   for (const g of groups.values()) {
     const title = (g.customTitle || g.title).replace(/^(⑂\s*)+/, '') || '(無標題)';
-    out.push({ key: g.key, source: g.source, sessions: g.sessions, mtime: g.mtime, title, cwd: g.cwd });
+    const gMeta = annotations.getGroup(g.key);
+    const nativeArchived = g.source === 'agy' && agyArchivedSet.has(g.sessions[0]);
+    const archived = gMeta
+      ? (gMeta.archived === true)
+      : nativeArchived;
+    const pinned = !archived && !!(gMeta && gMeta.pinned === true);
+    let termInfo = liveTermByGroup.get(g.key) || null;
+    if (!termInfo) {
+      for (const sid of g.sessions) {
+        if (liveTermBySession.has(sid)) { termInfo = liveTermBySession.get(sid); break; }
+      }
+    }
+    const live = !!(termInfo || g.sessions.some(sid => extLive.has(sid)));
+    const busy = !!(termInfo && termInfo.busy);
+    const rootUuid = g.key.startsWith('g-') ? g.key.slice(2) : '';
+    const hasAnnotations = annGroupKeys.has(g.key) || (rootUuid ? annNodeIds.has(rootUuid) : false);
+    out.push({
+      key: g.key,
+      source: g.source,
+      sessions: g.sessions,
+      mtime: g.mtime,
+      title,
+      cwd: g.cwd,
+      wslDistro: g.wslDistro || '',
+      pinned,
+      archived,
+      live,
+      busy,
+      hasAnnotations,
+      hasCustomTitle: !!g.customTitle,
+    });
   }
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-function claudeGroupFiles(key, { fresh = false } = {}) {
+async function claudeGroupFiles(key, { fresh = false } = {}) {
   const now = Date.now();
   const hit = groupFilesCache.get(key);
   if (!fresh && hit && (now - hit.at < GROUP_FILES_TTL_MS)) {
     return hit.files;
   }
-  const files = listClaudeSessions({ fresh }).filter(s => s.group === key).map(s => s.file);
-  lruSet(groupFilesCache, key, { at: now, files }, 64);
+  const files = (await listClaudeSessions({ fresh })).filter(s => s.group === key).map(s => s.file);
+  lruSet(groupFilesCache, key, { at: Date.now(), files }, 64);
   return files;
 }
 
-// ---- 解析狀態快取（LRU，避免常駐後端記憶體無限膨脹） ----------------------------
+// ---- 解析狀態快取（動態防抖動 LRU，避免大群組自我驅逐與常駐記憶體膨脹） ------------
 const claudeStates = new Map();
-function getClaudeState(file) {
+async function getClaudeState(file, minCap = MAX_STATE_CACHE) {
+  const cap = Math.max(MAX_STATE_CACHE, minCap);
   let s = lruGet(claudeStates, file);
-  if (!s) { s = new SessionState(file); lruSet(claudeStates, file, s, MAX_STATE_CACHE); }
-  s.update();
+  if (!s) { s = new SessionState(file); lruSet(claudeStates, file, s, cap); }
+  await s.updateAsync();
   return s;
 }
 
 const subagentStates = new Map();
-function getSubagentState(file, sessionId) {
+async function getSubagentState(file, sessionId, minCap = MAX_SUBAGENT_CACHE) {
+  const cap = Math.max(MAX_SUBAGENT_CACHE, minCap);
   let s = lruGet(subagentStates, file);
-  if (!s) { s = new SubagentState(file, { sessionId }); lruSet(subagentStates, file, s, MAX_SUBAGENT_CACHE); }
-  s.update();
+  if (!s) { s = new SubagentState(file, { sessionId }); lruSet(subagentStates, file, s, cap); }
+  await s.updateAsync();
   return s;
 }
 
-function discoverSubagentFilesForSessions(sts) {
+async function listSubagentDirCached(subDir, parentMtimeMs) {
+  const now = Date.now();
+  const cached = subDirCache.get(subDir);
+  if (cached) {
+    if (cached.dirMtimeMs === -1 && cached.parentMtimeMs === parentMtimeMs && (now - cached.at < 2000)) {
+      return cached.files;
+    }
+  }
+  let dirSt;
+  try {
+    dirSt = await fs.promises.stat(subDir);
+  } catch {
+    lruSet(subDirCache, subDir, { at: now, parentMtimeMs, dirMtimeMs: -1, files: [] }, 256);
+    return [];
+  }
+  if (cached && cached.dirMtimeMs === dirSt.mtimeMs) {
+    cached.at = now;
+    cached.parentMtimeMs = parentMtimeMs;
+    return cached.files;
+  }
+  let files = [];
+  try {
+    files = (await fs.promises.readdir(subDir)).filter(f => f.endsWith('.jsonl') && !INTERNAL_SUBAGENT_RE.test(f));
+  } catch { files = []; }
+  lruSet(subDirCache, subDir, { at: now, parentMtimeMs, dirMtimeMs: dirSt.mtimeMs, files }, 256);
+  return files;
+}
+
+async function discoverSubagentFilesForSessions(sts) {
   const out = [];
   const seen = new Set();
   for (const s of sts) {
     const subDir = path.join(path.dirname(s.file), s.id, 'subagents');
-    let files = [];
-    try {
-      files = fs.readdirSync(subDir).filter(f => f.endsWith('.jsonl') && !INTERNAL_SUBAGENT_RE.test(f));
-    } catch { /* 此 session 沒有 subagents 資料夾 */ }
+    const files = await listSubagentDirCached(subDir, s.mtimeMs);
     for (const f of files) {
       const full = path.join(subDir, f);
       if (seen.has(full)) continue;
@@ -459,60 +713,229 @@ function discoverSubagentFilesForSessions(sts) {
   return out;
 }
 
-function discoverSubagentsForSessions(sts) {
-  return discoverSubagentFilesForSessions(sts).map(({ file, sessionId }) => getSubagentState(file, sessionId));
+async function discoverSubagentsForSessions(sts) {
+  const discovered = await discoverSubagentFilesForSessions(sts);
+  const minCap = discovered.length + 16;
+  return mapLimit(discovered, 16, ({ file, sessionId }) => getSubagentState(file, sessionId, minCap));
 }
 
 const agyStates = new Map();
-function getAgyState(convId, file) {
+async function getAgyState(convId, file) {
   let s = lruGet(agyStates, file);
   if (!s) { s = new AgySessionState(convId, file); lruSet(agyStates, file, s, MAX_STATE_CACHE); }
-  s.update();
+  await s.updateAsync();
   return s;
 }
 
 const groupAssembleCache = new Map(); // groupKey -> { sig, a }
+const groupPayloadCache = new Map();  // groupKey -> { sig, payload, json, isActive }
 
-function withExternal(st, ids) {
-  const live = liveElsewhere();
+async function withExternal(st, ids) {
+  const live = await liveElsewhere();
   for (const id of ids) if (live.has(id)) st[id] = { ...(st[id] || { running: false }), external: live.get(id) };
   return st;
 }
 
-function buildGroup(key) {
+function statusSignature(status, ids) {
+  let out = '';
+  for (const id of ids) {
+    const s = status[id];
+    if (!s) continue;
+    out += `${id}:${s.termId || ''}:${s.alive ? 1 : 0}:${s.running ? 1 : 0}:${s.external ? s.external.pid : 0}|`;
+  }
+  return out;
+}
+
+// 將已儲存或生成中的 AI 摘要節點非破壞性地附加至組裝好的樹狀結構（避免汙染底層組裝快取）
+function withSummaries(assembled, source) {
+  if (!assembled || !assembled.turns) return assembled;
+  const list = summaries.listForTurns(assembled.turns);
+  if (!list.length) return assembled;
+  const turns = new Map(assembled.turns);
+  const out = assembled.out.slice();
+  const activeById = new Map();
+  for (const n of out) activeById.set(n.id, !!n.active);
+  for (const s of list) {
+    const parentTurn = turns.get(s.parent);
+    if (!parentTurn) continue;
+    const nodeId = s.id;
+    const parentActive = activeById.has(s.parent) ? activeById.get(s.parent) : true;
+    const turnObj = {
+      id: nodeId,
+      parent: s.parent,
+      kind: 'summary',
+      text: s.title,
+      summarySource: s.source || source || 'claude',
+      summaryStatus: s.status || 'ready',
+      summaryError: s.error || '',
+      summaryLayout: s.layout || 'list',
+      summaryItems: Array.isArray(s.items) ? s.items : [],
+      customPrompt: s.customPrompt || '',
+      updatedAt: s.updatedAt || null,
+      ts: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
+      lastTs: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
+      images: [],
+      items: [],
+    };
+    turns.set(nodeId, turnObj);
+    out.push({
+      id: nodeId,
+      parent: s.parent,
+      kind: 'summary',
+      text: s.title,
+      summarySource: turnObj.summarySource,
+      summaryStatus: turnObj.summaryStatus,
+      summaryError: turnObj.summaryError,
+      summaryLayout: turnObj.summaryLayout,
+      summaryItems: turnObj.summaryItems,
+      customPrompt: turnObj.customPrompt,
+      updatedAt: turnObj.updatedAt,
+      ts: turnObj.ts,
+      lastTs: turnObj.lastTs,
+      reply: '',
+      tools: 0,
+      errors: turnObj.summaryStatus === 'error' ? 1 : 0,
+      interrupted: false,
+      images: 0,
+      toolNames: [],
+      active: parentActive,
+      current: false,
+      leaves: [],
+    });
+  }
+  return { ...assembled, turns, out };
+}
+
+// 將群組內的跨節點「定案總結（synthesis）」非破壞性地附加至組裝好的樹狀結構
+function withMemories(assembled, groupKey, source) {
+  if (!assembled || !assembled.turns || !groupKey) return assembled;
+  const list = memories.listSynthesesForTurns(groupKey, assembled.turns);
+  if (!list.length) return assembled;
+  const turns = new Map(assembled.turns);
+  const out = assembled.out.slice();
+  const activeById = new Map();
+  for (const n of out) activeById.set(n.id, !!n.active);
+  for (const s of list) {
+    const parentTurn = turns.get(s.parent);
+    if (!parentTurn) continue;
+    const nodeId = s.id;
+    const parentActive = activeById.has(s.parent) ? activeById.get(s.parent) : true;
+    const turnObj = {
+      id: nodeId,
+      parent: s.parent,
+      kind: 'synthesis',
+      text: s.title,
+      synthesisSource: s.source || source || 'claude',
+      synthesisStatus: s.status || 'ready',
+      synthesisError: s.error || '',
+      synthesisOverview: s.overview || '',
+      synthesisPoints: Array.isArray(s.points) ? s.points : [],
+      synthesisQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
+      sourceTurnIds: Array.isArray(s.sourceTurnIds) ? s.sourceTurnIds : [],
+      sourceEntries: Array.isArray(s.sourceEntries) ? s.sourceEntries : [],
+      customPrompt: s.customPrompt || '',
+      createdAt: s.createdAt || s.updatedAt || null,
+      updatedAt: s.updatedAt || null,
+      ts: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
+      lastTs: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
+      images: [],
+      items: [],
+    };
+    turns.set(nodeId, turnObj);
+    out.push({
+      id: nodeId,
+      parent: s.parent,
+      kind: 'synthesis',
+      text: s.title,
+      synthesisSource: turnObj.synthesisSource,
+      synthesisStatus: turnObj.synthesisStatus,
+      synthesisError: turnObj.synthesisError,
+      synthesisOverview: turnObj.synthesisOverview,
+      synthesisPoints: turnObj.synthesisPoints,
+      synthesisQuestions: turnObj.synthesisQuestions,
+      sourceTurnIds: turnObj.sourceTurnIds,
+      customPrompt: turnObj.customPrompt,
+      createdAt: turnObj.createdAt,
+      updatedAt: turnObj.updatedAt,
+      ts: turnObj.ts,
+      lastTs: turnObj.lastTs,
+      reply: '',
+      tools: 0,
+      errors: turnObj.synthesisStatus === 'error' ? 1 : 0,
+      interrupted: false,
+      images: 0,
+      toolNames: [],
+      active: parentActive,
+      current: false,
+      leaves: [],
+    });
+  }
+  return { ...assembled, turns, out };
+}
+
+function withOverlays(assembled, groupKey, source) {
+  return withMemories(withSummaries(assembled, source), groupKey, source);
+}
+
+async function buildGroup(key, { includePayload = true, refreshFiles = includePayload } = {}) {
   if (key.startsWith('agy-')) {
     const convId = key.slice(4);
-    const file = agyTranscriptPath(convId);
-    if (!file) {
+    const found = await statAgyTranscript(convId);
+    if (!found) {
+      const emptyPayload = { key, source: 'agy', canBranch: false, title: '找不到對話', cwd: '', sessions: [], latestSession: null, status: {}, turns: [] };
       return {
         source: 'agy', a: { title: '找不到對話', turns: new Map(), out: [], latest: null }, sts: [],
-        payload: { key, source: 'agy', canBranch: false, title: '找不到對話', cwd: '', sessions: [], latestSession: null, status: {}, turns: [] },
+        sig: `missing:${key}`, isActive: false,
+        payload: emptyPayload, json: includePayload ? JSON.stringify(emptyPayload) : '',
       };
     }
-    const s = getAgyState(convId, file);
+    const s = await getAgyState(convId, found.file);
     const cachedTitle = agyTitleCache.get(convId);
     if (cachedTitle) s.title = cachedTitle;
-    const a = assembleAgy(s);
+    const rawA = assembleAgy(s);
+    let diagSig = '';
+    let artSig = '';
+    if (refreshFiles) {
+      [diagSig, artSig] = await Promise.all([
+        archify.refreshDiagramsSignatureAsync(rawA),
+        artifacts.refreshArtifactsSignatureAsync(rawA),
+      ]);
+    }
     const ids = [s.id];
-    return {
-      source: 'agy', a, sts: [s],
-      payload: {
-        key, source: 'agy', canBranch: false, title: a.title, cwd: s.launchCwd,
-        sessions: [{ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: a.title }],
-        latestSession: s.id,
-        status: terminal.status(ids),
-        turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
-      },
+    const status = terminal.status(ids);
+    const isActive = !!(status[s.id] && status[s.id].alive) || (Date.now() - s.mtimeMs < 15000);
+    if (!includePayload) {
+      const a = withOverlays(rawA, key, 'agy');
+      return { source: 'agy', a, sts: [s], isActive };
+    }
+    const sig = `agy|${s.version}|${s.mtimeMs}|${s.title}|${diagSig}|${artSig}|${summaries.rev()}|${memories.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
+    const cached = lruGet(groupPayloadCache, key);
+    if (cached && cached.sig === sig) {
+      return { source: 'agy', a: cached.a, sts: [s], sig, isActive, payload: cached.payload, json: cached.json };
+    }
+    const a = withOverlays(rawA, key, 'agy');
+    const payload = {
+      key, source: 'agy', canBranch: false, title: a.title, cwd: s.launchCwd,
+      wslDistro: wsl.detectWslDistroFromPath(s.file),
+      sessions: [{ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: a.title }],
+      latestSession: s.id,
+      status,
+      memory: memories.getGroupState(key),
+      turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     };
+    const jsonStr = JSON.stringify(payload);
+    lruSet(groupPayloadCache, key, { sig, a, payload, json: jsonStr }, MAX_ASSEMBLE_CACHE);
+    return { source: 'agy', a, sts: [s], sig, isActive, payload, json: jsonStr };
   }
 
-  const files = claudeGroupFiles(key);
-  const sts = files.map(getClaudeState);
+  const files = await claudeGroupFiles(key);
+  const minCap = files.length + 4;
+  const sts = await mapLimit(files, 12, (f) => getClaudeState(f, minCap));
   const ids = sts.map(s => s.id);
-  const status = withExternal(terminal.status(ids), ids);
+  const status = await withExternal(terminal.status(ids), ids);
   const sessionLive = {};
   for (const id of ids) sessionLive[id] = !!(status[id] && (status[id].alive || status[id].external));
-  const subagents = discoverSubagentsForSessions(sts);
+  const subagents = await discoverSubagentsForSessions(sts);
   const now = Date.now();
   const asmSig = [
     sts.map(s => `${s.file}:${s.version}:${s.mtimeMs}`).join('|'),
@@ -520,55 +943,79 @@ function buildGroup(key) {
     ids.map(id => (sessionLive[id] ? '1' : '0')).join(''),
   ].join('#');
   const hit = lruGet(groupAssembleCache, key);
-  let a;
+  let rawA;
   if (hit && hit.sig === asmSig) {
-    a = hit.a;
+    rawA = hit.a;
   } else {
-    a = assemble(sts, { subagents, sessionLive, now });
-    lruSet(groupAssembleCache, key, { sig: asmSig, a }, MAX_ASSEMBLE_CACHE);
+    rawA = assemble(sts, { subagents, sessionLive, now });
+    lruSet(groupAssembleCache, key, { sig: asmSig, a: rawA }, MAX_ASSEMBLE_CACHE);
   }
-  return {
-    source: 'claude', a, sts,
-    payload: {
-      key, source: 'claude', canBranch: true, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
-      sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
-      latestSession: a.latest ? a.latest.id : null,
-      status,
-      turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
-    },
+  let diagSig = '';
+  let artSig = '';
+  if (refreshFiles) {
+    [diagSig, artSig] = await Promise.all([
+      archify.refreshDiagramsSignatureAsync(rawA),
+      artifacts.refreshArtifactsSignatureAsync(rawA),
+    ]);
+  }
+  const isActive = ids.some(id => sessionLive[id])
+    || sts.some(s => now - s.mtimeMs < 15000)
+    || subagents.some(s => now - s.mtimeMs < 15000);
+  if (!includePayload) {
+    const a = withOverlays(rawA, key, 'claude');
+    return { source: 'claude', a, sts, isActive };
+  }
+  const sig = `claude|${asmSig}|${diagSig}|${artSig}|${summaries.rev()}|${memories.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
+  const cached = lruGet(groupPayloadCache, key);
+  if (cached && cached.sig === sig) {
+    return { source: 'claude', a: cached.a, sts, sig, isActive, payload: cached.payload, json: cached.json };
+  }
+  const a = withOverlays(rawA, key, 'claude');
+  const payload = {
+    key, source: 'claude', canBranch: true, title: a.title, cwd: a.latest ? a.latest.launchCwd : '',
+    wslDistro: a.latest ? wsl.detectWslDistroFromPath(a.latest.file) : '',
+    sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
+    latestSession: a.latest ? a.latest.id : null,
+    status,
+    memory: memories.getGroupState(key),
+    turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
   };
+  const jsonStr = JSON.stringify(payload);
+  lruSet(groupPayloadCache, key, { sig, a, payload, json: jsonStr }, MAX_ASSEMBLE_CACHE);
+  return { source: 'claude', a, sts, sig, isActive, payload, json: jsonStr };
 }
 
-// 匯出完整未截斷的樹狀 JSON（使用獨立 full 模式解析，不汙染常駐快取的記憶體上限）
-function exportGroup(key) {
+// 匯出完整未截斷的樹狀 JSON（使用獨立 full 模式非同步解析，不汙染常駐快取的記憶體上限）
+async function exportGroup(key) {
   if (key.startsWith('agy-')) {
     const convId = key.slice(4);
-    const file = agyTranscriptPath(convId);
-    if (!file) return null;
-    const s = new AgySessionState(convId, file, { full: true });
-    s.update();
+    const found = await statAgyTranscript(convId);
+    if (!found) return null;
+    const s = new AgySessionState(convId, found.file, { full: true });
+    await s.updateAsync();
     const cachedTitle = agyTitleCache.get(convId);
     if (cachedTitle) s.title = cachedTitle;
-    const a = assembleAgy(s);
+    const a = withOverlays(assembleAgy(s), key, 'agy');
     return buildExportJson({
       key, source: 'agy', title: a.title, cwd: s.launchCwd,
       sessions: [{ id: s.id, leafId: s.leaf || 'root' }], turns: a.turns, getAnnotation: annotations.get,
     });
   }
 
-  const files = claudeGroupFiles(key);
+  const files = await claudeGroupFiles(key);
   if (!files.length) return null;
-  const sts = files.map((f) => {
+  const sts = await mapLimit(files, 8, async (f) => {
     const s = new SessionState(f, { full: true });
-    s.update();
+    await s.updateAsync();
     return s;
   });
-  const subagents = discoverSubagentFilesForSessions(sts).map(({ file, sessionId }) => {
+  const subFiles = await discoverSubagentFilesForSessions(sts);
+  const subagents = await mapLimit(subFiles, 12, async ({ file, sessionId }) => {
     const s = new SubagentState(file, { sessionId, full: true });
-    s.update();
+    await s.updateAsync();
     return s;
   });
-  const a = assemble(sts, { subagents });
+  const a = withOverlays(assemble(sts, { subagents }), key, 'claude');
   const sessions = [...sts]
     .sort((x, y) => (x.mtimeMs || 0) - (y.mtimeMs || 0))
     .map(s => ({ id: s.id, leafId: s.leaf || 'root' }));
@@ -614,30 +1061,91 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-// 即時推送：輪詢群組內所有檔案與終端機狀態。
+// 共享 SSE 群組輪詢中心：多個分頁開啟同一群組時共用一次非同步掃描與 JSON 序列化，並依活躍度自適應調整頻率
+const groupStreams = new Map(); // key -> { clients: Set<client>, timer, running, lastSig, lastJson, isActive }
+
+function scheduleGroupHub(key, hub, delayMs) {
+  if (hub.timer) clearTimeout(hub.timer);
+  hub.timer = setTimeout(() => runGroupHub(key, hub), delayMs);
+}
+
+async function runGroupHub(key, hub) {
+  if (hub.running || !hub.clients.size) return;
+  hub.running = true;
+  if (hub.timer) { clearTimeout(hub.timer); hub.timer = null; }
+  try {
+    const res = await buildGroup(key, { includePayload: true });
+    hub.isActive = res.isActive;
+    hub.lastSig = res.sig;
+    hub.lastJson = res.json;
+    const frame = `event: tree\ndata: ${res.json}\n\n`;
+    for (const c of [...hub.clients]) {
+      if (c.closed || c.res.writableEnded || c.res.destroyed) {
+        c.stop();
+        continue;
+      }
+      if (c.lastSig !== res.sig) {
+        c.lastSig = res.sig;
+        c.res.write(frame);
+      } else {
+        c.res.write(': ping\n\n');
+      }
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    hub.running = false;
+    if (hub.clients.size) {
+      // 執行中或最近 15 秒內有變動的對話每 1 秒更新，靜態歷史對話退避至 2 秒
+      scheduleGroupHub(key, hub, hub.isActive ? 1000 : 2000);
+    } else {
+      groupStreams.delete(key);
+    }
+  }
+}
+
+function notifyGroupStreams(key = null) {
+  if (key) {
+    const hub = groupStreams.get(key);
+    if (hub && hub.clients.size && !hub.running) scheduleGroupHub(key, hub, 20);
+    return;
+  }
+  for (const [k, hub] of groupStreams) {
+    if (hub.clients.size && !hub.running) scheduleGroupHub(k, hub, 50);
+  }
+}
+
+terminal.onChange(() => { notifyGroupStreams(); });
+
 function streamGroup(req, res, key) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-  let last = '';
-  let closed = false;
-  const stop = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(timer);
+  let hub = groupStreams.get(key);
+  if (!hub) {
+    hub = { clients: new Set(), timer: null, running: false, lastSig: '', lastJson: '', isActive: true };
+    groupStreams.set(key, hub);
+  }
+  const client = {
+    res,
+    lastSig: '',
+    closed: false,
+    stop() {
+      if (client.closed) return;
+      client.closed = true;
+      hub.clients.delete(client);
+      if (!hub.clients.size) {
+        if (hub.timer) { clearTimeout(hub.timer); hub.timer = null; }
+        groupStreams.delete(key);
+      }
+    },
   };
-  const tick = () => {
-    if (closed || res.writableEnded || res.destroyed) return stop();
-    try {
-      const { payload } = buildGroup(key);
-      const sig = JSON.stringify([annotations.rev(), titleRev, payload.title, payload.sessions, payload.status, payload.turns.length,
-        payload.turns.map(t => `${t.lastTs || ''}:${t.tools || 0}:${t.running ? 1 : 0}:${t.subagentStatus || ''}`).join()]);
-      if (sig !== last) { last = sig; res.write(`event: tree\ndata: ${JSON.stringify(payload)}\n\n`); }
-      else res.write(': ping\n\n');
-    } catch (e) { console.error(e); }
-  };
-  const timer = setInterval(tick, 1000);
-  req.on('close', stop);
-  res.on('close', stop);
-  tick();
+  hub.clients.add(client);
+  req.on('close', client.stop);
+  res.on('close', client.stop);
+  if (hub.lastSig && hub.lastJson) {
+    client.lastSig = hub.lastSig;
+    res.write(`event: tree\ndata: ${hub.lastJson}\n\n`);
+  }
+  if (!hub.running) runGroupHub(key, hub);
 }
 
 function readBody(req) {
@@ -666,8 +1174,8 @@ function allowAction(req) {
 }
 
 // 從群組中的某個節點開啟內嵌終端機（支援 Claude 與 Antigravity）
-function openInGroup(key, body) {
-  const { source, a, sts } = buildGroup(key);
+async function openInGroup(key, body) {
+  const { source, a, sts } = await buildGroup(key, { includePayload: false });
 
   if (source === 'agy') {
     if (body.branch) throw Object.assign(new Error('Antigravity 對話暫不支援從歷史節點分岔，請直接接續對話'), { code: 400 });
@@ -680,6 +1188,7 @@ function openInGroup(key, body) {
       sessionId: s.id,
       resume: true,
       cwd: s.launchCwd,
+      wslDistro: wsl.detectWslDistroFromPath(s.file),
       groupKey: key,
       label: `agy · ${(a.title || '').slice(0, 18)}`,
       cols: body.cols,
@@ -691,6 +1200,10 @@ function openInGroup(key, body) {
   const from = body.from || (a.latest && a.latest.leaf);
   if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
   if (from === 'root') throw Object.assign(new Error('要從頭開始請用「＋ 新對話」'), { code: 400 });
+  const fromTurn = a.turns.get(from);
+  if (fromTurn && (fromTurn.kind === 'subagent' || fromTurn.kind === 'diagram' || fromTurn.kind === 'artifact' || fromTurn.kind === 'summary')) {
+    throw Object.assign(new Error('此支線節點無法直接分岔或接續，請從上層對話節點操作'), { code: 400 });
+  }
 
   const byRecent = [...sts].sort((x, y) => y.mtimeMs - x.mtimeMs);
   const atLeaf = byRecent.filter(s => s.leaf === from);
@@ -704,7 +1217,7 @@ function openInGroup(key, body) {
     }
   }
 
-  const live = liveElsewhere();
+  const live = await liveElsewhere();
   let target = !wantBranch ? atLeaf.find(s => !live.has(s.id)) : null;
   const reason = !target && !wantBranch && atLeaf.some(s => live.has(s.id)) ? 'external' : (!target ? 'branch' : null);
 
@@ -716,16 +1229,18 @@ function openInGroup(key, body) {
   let forked = false;
   let cwd = target ? target.launchCwd : '';
   let sessionId = target ? target.id : '';
+  let wslDistro = target ? wsl.detectWslDistroFromPath(target.file) : '';
 
   if (!target) {
     const src = byRecent.find(s => s.records.has(from));
     if (!src) throw Object.assign(new Error('找不到包含這個節點的 session'), { code: 400 });
-    const f = forkSession(src, from);
-    getClaudeState(f.file);
+    const f = await forkSession(src, from, a.turns);
+    await getClaudeState(f.file, sts.length + 5);
     invalidateListCaches(key);
     groupAssembleCache.delete(key);
     sessionId = f.id;
     cwd = src.launchCwd;
+    wslDistro = wsl.detectWslDistroFromPath(src.file);
     forked = true;
   }
 
@@ -736,11 +1251,13 @@ function openInGroup(key, body) {
     sessionId,
     resume: true,
     cwd,
+    wslDistro,
     groupKey: key,
     label: `${label} · ${(a.title || '').slice(0, 18)}`,
     cols: body.cols,
     rows: body.rows,
   });
+  notifyGroupStreams(key);
   return { term, reused: false, forked, reason: forked ? reason : null };
 }
 
@@ -792,27 +1309,28 @@ async function renameGroup(key, body) {
 
   if (key.startsWith('agy-')) {
     const convId = key.slice(4);
-    const file = agyTranscriptPath(convId);
-    if (!file) throw Object.assign(new Error('找不到這個 Antigravity 對話'), { code: 404 });
+    const found = await statAgyTranscript(convId);
+    if (!found) throw Object.assign(new Error('找不到這個 Antigravity 對話'), { code: 404 });
     if (!AGY_LS_ADDRESS || !AGY_CSRF_TOKEN) {
       throw Object.assign(new Error('Antigravity 原生改名需要連線環境變數（ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN）'), { code: 503 });
     }
     await callAgyService('UpdateConversation', { conversationId: convId, annotations: { title } });
     agyTitleCache.set(convId, title);
-    const st = agyStates.get(file);
+    const st = agyStates.get(found.file);
     if (st) st.title = title;
     invalidateListCaches(key);
     titleRev++;
+    notifyGroupStreams(key);
     return { key, source: 'agy', title, synced: true };
   }
 
-  const sessions = listClaudeSessions({ fresh: true }).filter(s => s.group === key);
+  const sessions = (await listClaudeSessions({ fresh: true })).filter(s => s.group === key);
   if (!sessions.length) throw Object.assign(new Error('找不到這個 Claude 對話群組'), { code: 404 });
   const byDir = new Map();
   for (const s of sessions) {
     appendClaudeCustomTitle(s.file, s.id, title);
     metaCache.delete(s.file);
-    getClaudeState(s.file);
+    await getClaudeState(s.file, sessions.length + 4);
     const dir = path.dirname(s.file);
     if (!byDir.has(dir)) byDir.set(dir, new Map());
     byDir.get(dir).set(s.id, title);
@@ -821,6 +1339,7 @@ async function renameGroup(key, body) {
   invalidateListCaches(key);
   groupAssembleCache.delete(key);
   titleRev++;
+  notifyGroupStreams(key);
   return { key, source: 'claude', title, synced: true, filesUpdated: sessions.length };
 }
 
@@ -829,25 +1348,185 @@ async function handleAction(req, res, action, key) {
   let body;
   try { body = await readBody(req); } catch (e) { return json(res, e.code || 400, { error: String(e.message || e) }); }
   try {
-    if (action === 'open') return json(res, 200, { ok: true, ...openInGroup(key, body) });
+    if (action === 'open') return json(res, 200, { ok: true, ...(await openInGroup(key, body)) });
     if (action === 'rename') return json(res, 200, { ok: true, ...(await renameGroup(key, body)) });
-    if (action === 'annotate') return json(res, 200, { ok: true, ann: annotations.set(String(body.id || ''), body) });
+    if (action === 'summarize') {
+      const turnId = String((body && body.turnId) || '').trim();
+      const customPrompt = String((body && body.customPrompt) || '').trim();
+      const { source, a, sts } = await buildGroup(key, { includePayload: false });
+      const target = a.turns.get(turnId);
+      if (!target) throw Object.assign(new Error('找不到要摘要的對話節點'), { code: 404 });
+      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
+        throw Object.assign(new Error('只能對對話回合節點生成 AI 摘要'), { code: 400 });
+      }
+      const detail = turnDetail(a.turns, turnId);
+      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
+      const cwd = (latestSt && latestSt.launchCwd) || '';
+      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
+      const summary = await summaries.generate({
+        parentTurnId: turnId,
+        groupKey: key,
+        source,
+        detail,
+        customPrompt,
+        cwd,
+        wslDistro,
+        onStateChange: () => {
+          groupPayloadCache.delete(key);
+          notifyGroupStreams(key);
+        },
+      });
+      return json(res, 200, { ok: true, summary });
+    }
+    if (action === 'summary') {
+      const turnId = String((body && body.turnId) || '').trim();
+      if (!turnId) throw Object.assign(new Error('未指定目標節點'), { code: 400 });
+      if (body && body.delete) {
+        const removed = summaries.remove(turnId);
+        groupPayloadCache.delete(key);
+        notifyGroupStreams(key);
+        return json(res, 200, { ok: true, removed });
+      }
+      const source = key.startsWith('agy-') ? 'agy' : 'claude';
+      const summary = summaries.setManual(turnId, body || {}, { groupKey: key, source });
+      groupPayloadCache.delete(key);
+      notifyGroupStreams(key);
+      return json(res, 200, { ok: true, summary });
+    }
+    if (action === 'memory') {
+      const op = String((body && body.op) || '').trim();
+      let result = null;
+      if (op === 'add') {
+        result = memories.addEntry(key, body || {});
+      } else if (op === 'update') {
+        result = memories.updateEntry(key, body && body.id, body || {});
+      } else if (op === 'delete') {
+        result = memories.removeEntry(key, body && body.id);
+      } else if (op === 'clear') {
+        result = memories.clearWorking(key);
+      } else if (op === 'update-synthesis') {
+        result = memories.updateSynthesis(key, body && body.id, body || {});
+      } else if (op === 'delete-synthesis') {
+        result = memories.removeSynthesis(key, body && body.id);
+      } else {
+        throw Object.assign(new Error('不支援的暫存記憶操作'), { code: 400 });
+      }
+      groupPayloadCache.delete(key);
+      notifyGroupStreams(key);
+      return json(res, 200, { ok: true, result, memory: memories.getGroupState(key) });
+    }
+    if (action === 'memory-extract') {
+      const turnId = String((body && body.turnId) || '').trim();
+      const customPrompt = String((body && body.customPrompt) || '').trim();
+      const { source, a, sts } = await buildGroup(key, { includePayload: false });
+      const target = a.turns.get(turnId);
+      if (!target) throw Object.assign(new Error('找不到要擷取暫存重點的對話節點'), { code: 404 });
+      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
+        throw Object.assign(new Error('只能從對話回合節點擷取重點至暫存記憶區'), { code: 400 });
+      }
+      const detail = turnDetail(a.turns, turnId);
+      const ann = annotations.get(turnId);
+      const turnLabel = (ann && ann.title) || target.text || '';
+      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
+      const cwd = (latestSt && latestSt.launchCwd) || '';
+      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
+      const entries = await memories.extractFromTurn({
+        groupKey: key,
+        turnId,
+        turnLabel,
+        source,
+        detail,
+        customPrompt,
+        cwd,
+        wslDistro,
+        onStateChange: () => {
+          groupPayloadCache.delete(key);
+          notifyGroupStreams(key);
+        },
+      });
+      return json(res, 200, { ok: true, entries, memory: memories.getGroupState(key) });
+    }
+    if (action === 'memory-synthesize') {
+      const anchorTurnId = String((body && body.anchorTurnId) || '').trim();
+      const synthesisId = String((body && body.synthesisId) || '').trim();
+      const customPrompt = String((body && body.customPrompt) || '').trim();
+      const { source, a, sts } = await buildGroup(key, { includePayload: false });
+      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
+      const cwd = (latestSt && latestSt.launchCwd) || '';
+      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
+      const synthesis = await memories.synthesize({
+        groupKey: key,
+        source,
+        anchorTurnId,
+        synthesisId,
+        customPrompt,
+        cwd,
+        wslDistro,
+        onStateChange: () => {
+          groupPayloadCache.delete(key);
+          notifyGroupStreams(key);
+        },
+      });
+      return json(res, 200, { ok: true, synthesis, memory: memories.getGroupState(key) });
+    }
+    if (action === 'group-meta') {
+      const overrideNative = body && body.archived === false && key.startsWith('agy-') && agyArchivedSet.has(key.slice(4));
+      const meta = annotations.setGroup(key, { ...(body || {}), overrideNative });
+      return json(res, 200, { ok: true, key, meta });
+    }
+    if (action === 'groups-batch') {
+      const patch = {};
+      if (typeof body.pinned === 'boolean') patch.pinned = body.pinned;
+      if (typeof body.archived === 'boolean') {
+        patch.archived = body.archived;
+        if (body.archived === false) patch.overrideNative = true;
+      }
+      const result = annotations.setGroupsBatch(body.keys, patch);
+      return json(res, 200, { ok: true, ...result });
+    }
+    if (action === 'annotate') {
+      const ann = annotations.set(String(body.id || ''), body);
+      notifyGroupStreams();
+      return json(res, 200, { ok: true, ann });
+    }
     if (action === 'term-new') {
-      const engine = body.engine === 'agy' ? 'agy' : 'claude';
-      const cwd = String(body.cwd || '').trim() || os.homedir();
-      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: '工作目錄不存在' });
+      const engine = terminal.normalizeEngine(body.engine);
+      let cwd = String(body.cwd || '').trim() || os.homedir();
+      if (process.platform === 'win32' && cwd.startsWith('/mnt/')) {
+        const converted = wsl.wslToWinPath(cwd);
+        if (converted) cwd = converted;
+      }
+      try {
+        if (!(await fs.promises.stat(cwd)).isDirectory()) return json(res, 400, { error: '工作目錄不存在' });
+      } catch {
+        return json(res, 400, { error: '工作目錄不存在' });
+      }
       const sessionId = engine === 'claude' ? crypto.randomUUID() : null;
       const base = path.basename(cwd) || cwd;
+      const label = engine === 'agy'
+        ? `＋ agy · ${base}`
+        : (engine === 'shell' ? base : `＋ ${base}`);
       const term = terminal.create({
         engine,
         sessionId,
         resume: false,
         cwd,
         groupKey: null,
-        label: engine === 'agy' ? `＋ agy · ${base}` : `＋ ${base}`,
+        label,
         cols: body.cols,
         rows: body.rows,
       });
+      if (engine === 'shell' || engine === 'agy') {
+        const liveTerm = terminal.get(term.id);
+        if (liveTerm) {
+          const [claudeExisting, agyExisting] = await Promise.all([
+            engine === 'shell' ? listClaudeSessions() : Promise.resolve([]),
+            listAgySessions(),
+          ]);
+          if (engine === 'shell') liveTerm._knownClaude = new Set(claudeExisting.map(s => s.id));
+          liveTerm._knownAgy = new Set(agyExisting.map(s => s.id));
+        }
+      }
       return json(res, 200, { ok: true, term, engine, sessionId, startedAt: Date.now() });
     }
     if (action === 'term-close') {
@@ -856,9 +1535,11 @@ async function handleAction(req, res, action, key) {
     if (action === 'term-restart') {
       const t = terminal.get(key);
       if (!t) return json(res, 404, { error: '找不到這個終端機分頁' });
-      const hasFile = t.engine === 'agy'
-        ? !!(t.sessionId && agyTranscriptPath(t.sessionId))
-        : !!listClaudeSessions().find(s => s.id === t.sessionId);
+      const hasFile = t.engine === 'shell'
+        ? false
+        : (t.engine === 'agy'
+          ? !!(t.sessionId && (await statAgyTranscript(t.sessionId)))
+          : !!(await listClaudeSessions()).find(s => s.id === t.sessionId));
       return json(res, 200, { ok: true, term: terminal.restart(key, { resume: hasFile }) });
     }
   } catch (e) {
@@ -866,6 +1547,151 @@ async function handleAction(req, res, action, key) {
   }
   return json(res, 404, { error: 'unknown action' });
 }
+
+function sendJsonWithEtag(req, res, etag, obj) {
+  const tag = `"${etag}"`;
+  if (req.headers['if-none-match'] === tag) {
+    res.writeHead(304, { ETag: tag, 'Cache-Control': 'no-cache' });
+    return res.end();
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', ETag: tag });
+  res.end(JSON.stringify(obj));
+}
+
+async function findClaudeSessionDirect(id) {
+  const t = terminal.findBySession(id, false);
+  if (!t || !t.cwd) return null;
+  const roots = await getClaudeRoots();
+  const winSlug = slug(t.cwd);
+  const wslCwd = wsl.winToWslPath(t.cwd);
+  const wslSlug = wslCwd ? slug(wslCwd) : '';
+  for (const r of roots) {
+    const project = r.wslDistro ? (wslSlug || winSlug) : winSlug;
+    if (!project) continue;
+    const file = path.join(r.root, project, `${id}.jsonl`);
+    let st;
+    try { st = await fs.promises.stat(file); } catch { continue; }
+    if (!st || st.size === 0) continue;
+    const meta = await claudeSessionMeta(file, st);
+    return {
+      source: 'claude', project, id, file, mtime: st.mtimeMs, size: st.size,
+      wslDistro: r.wslDistro || '',
+      customTitle: meta.customTitle || '',
+      title: meta.title || meta.firstPrompt || '(無標題)', cwd: meta.cwd,
+      group: meta.root ? `g-${meta.root}` : `s-${id}`,
+    };
+  }
+  return null;
+}
+
+// 僅檢查不在 knownIds / ownedIds 中的新建 agy 對話目錄，避免每 1.5 秒輪詢時重掃全部歷史對話與呼叫 wsl.exe
+async function findNewAgySession({ minMtime = 0, knownIds = null, ownedIds = null } = {}) {
+  const brainDirs = await getAgyBrainDirs();
+  const candidates = [];
+  for (const { brainDir, wslDistro } of brainDirs) {
+    let ents = [];
+    try { ents = await fs.promises.readdir(brainDir, { withFileTypes: true }); } catch { continue; }
+    for (const d of ents) {
+      if (!d.isDirectory() || !ID_RE.test(d.name)) continue;
+      if (knownIds && knownIds.has(d.name)) continue;
+      if (ownedIds && ownedIds.has(d.name)) continue;
+      if (summaries.isInternalAgyConversation(d.name)) continue;
+      candidates.push({ brainDir, name: d.name, wslDistro: wslDistro || '' });
+    }
+  }
+  let best = null;
+  await mapLimit(candidates, 16, async ({ brainDir, name, wslDistro }) => {
+    const found = await statAgyTranscriptInDir(brainDir, name);
+    if (!found || found.st.size === 0 || found.st.mtimeMs < minMtime) return;
+    const meta = await agySessionMeta(found.file, found.st);
+    if (!meta.hasUserInput || meta.isInternal || summaries.isInternalAgyConversation(name)) return;
+    if (!best || found.st.mtimeMs > best.mtime) {
+      best = {
+        source: 'agy',
+        id: name,
+        group: `agy-${name}`,
+        title: agyTitleCache.get(name) || meta.title || '(Antigravity 對話)',
+        mtime: found.st.mtimeMs,
+        wslDistro,
+      };
+    }
+  });
+  return best;
+}
+
+async function findNewSessionForShell(termId, since) {
+  const t = termId ? terminal.get(termId) : null;
+  if (!t) return null;
+  const owned = terminal.ownSessionIds();
+  const knownClaude = t._knownClaude || new Set();
+  const knownAgy = t._knownAgy || new Set();
+  // 預留 60 秒時鐘誤差容忍，避免 WSL2 VM 與 Windows 主機時鐘微幅偏移造成新建紀錄檔被過濾
+  const minMtime = since - 60_000;
+  let best = null;
+
+  // 優先 O(1) 直查 shell 初始工作目錄對應的本機與 WSL Claude 專案目錄
+  if (t.cwd) {
+    const roots = await getClaudeRoots();
+    const winSlug = slug(t.cwd);
+    const wslCwd = wsl.winToWslPath(t.cwd);
+    const wslSlug = wslCwd ? slug(wslCwd) : '';
+    for (const r of roots) {
+      const project = r.wslDistro ? (wslSlug || winSlug) : winSlug;
+      if (!project) continue;
+      const dir = path.join(r.root, project);
+      const files = await listClaudeProjectFiles(dir);
+      for (const f of files) {
+        if (f.startsWith('agent-')) continue;
+        const id = f.slice(0, -6);
+        if (knownClaude.has(id) || owned.has(id)) continue;
+        const file = path.join(dir, f);
+        let st;
+        try { st = await fs.promises.stat(file); } catch { continue; }
+        if (!st || st.size === 0 || st.mtimeMs < minMtime) continue;
+        const meta = await claudeSessionMeta(file, st);
+        if (!meta.root) continue;
+        if (!best || st.mtimeMs > best.mtime) {
+          best = {
+            source: 'claude',
+            id,
+            group: `g-${meta.root}`,
+            title: meta.title || meta.firstPrompt || '(無標題)',
+            mtime: st.mtimeMs,
+          };
+        }
+      }
+    }
+  }
+
+  // 若使用者在 shell / WSL 內 cd 到其他目錄（或剛喚醒未啟動的 WSL 發行版）才啟動 claude，透過節流全盤掃描補捉
+  if (!best && (Date.now() - lastFindFallbackScanAt > 3000)) {
+    lastFindFallbackScanAt = Date.now();
+    const recentClaude = (await listClaudeSessions({ fresh: true }))
+      .filter(s => s.mtime >= minMtime && s.group.startsWith('g-') && !knownClaude.has(s.id) && !owned.has(s.id))
+      .sort((a, b) => b.mtime - a.mtime)[0];
+    if (recentClaude) best = recentClaude;
+  }
+
+  // 僅針對不在 knownAgy 清單中的新目錄檢查是否在 shell / WSL 內手動啟動 agy
+  const recentAgy = await findNewAgySession({ minMtime, knownIds: knownAgy, ownedIds: owned });
+  if (recentAgy && (!best || recentAgy.mtime > best.mtime)) {
+    best = recentAgy;
+  }
+
+  if (best) {
+    invalidateListCaches(best.group);
+    if (!t.groupKey) {
+      t.sessionId = best.id;
+      terminal.updateMeta(termId, {
+        groupKey: best.group,
+        label: (best.title || '').slice(0, 20) || t.label,
+      });
+    }
+  }
+  return best;
+}
+
+let lastFindFallbackScanAt = 0;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -881,19 +1707,40 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/groups') {
       const src = url.searchParams.get('source') || '';
       const valid = (src === 'claude' || src === 'agy') ? src : '';
-      return json(res, 200, listGroups(valid).slice(0, 300));
+      const all = await listGroups(valid);
+      const active = all.filter(g => !g.archived);
+      const archived = all.filter(g => g.archived);
+      const list = active.concat(archived).slice(0, 500);
+      const sig = crypto.createHash('sha1').update(
+        `${valid}|${titleRev}|${termRev}|${annotations.rev()}|` + list.map(g =>
+          `${g.key}:${g.mtime}:${g.sessions.length}:${g.title}:${g.pinned ? 1 : 0}${g.archived ? 1 : 0}${g.live ? 1 : 0}${g.busy ? 1 : 0}${g.hasAnnotations ? 1 : 0}`
+        ).join('\n')
+      ).digest('base64url');
+      return sendJsonWithEtag(req, res, sig, list);
     }
-    if (p === '/api/terminals') return json(res, 200, terminal.list());
+    if (p === '/api/groups/batch') return await handleAction(req, res, 'groups-batch');
+    if (p === '/api/terminals') {
+      const list = terminal.list();
+      const rawSig = `${termRev}|` + list.map(t => `${t.id}:${t.alive ? 1 : 0}:${t.busy ? 1 : 0}:${t.groupKey || ''}:${t.label}`).join('|');
+      const sig = crypto.createHash('sha1').update(rawSig).digest('base64url');
+      return sendJsonWithEtag(req, res, sig, list);
+    }
     if (VENDOR[p]) return serveFile(res, VENDOR[p].file, VENDOR[p].type);
     if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
     if (p === '/api/terminals/new') return await handleAction(req, res, 'term-new');
     if (p === '/api/tags') return json(res, 200, annotations.allTags());
-    if (p === '/api/find') { // 由 session id（Claude）或啟動時間（agy）找新建立的群組
+    if (p === '/api/find') { // 由 session id（Claude）或啟動時間（agy / shell）找新建立的群組
       const id = url.searchParams.get('session');
       if (id) {
-        const s = listClaudeSessions({ fresh: true }).find(x => x.id === id);
+        // 優先 O(1) 直查已知終端機 cwd 對應的目標檔案，避免每 1.5 秒全盤掃描所有專案
+        let s = await findClaudeSessionDirect(id);
+        if (!s && (Date.now() - lastFindFallbackScanAt > 3000)) {
+          lastFindFallbackScanAt = Date.now();
+          s = (await listClaudeSessions({ fresh: true })).find(x => x.id === id) || null;
+        }
         const ready = s && (s.group.startsWith('g-') || url.searchParams.get('any') === '1');
         if (ready) {
+          invalidateListCaches(s.group);
           const t = terminal.findBySession(id, false);
           if (t && !t.groupKey) terminal.updateMeta(t.id, { groupKey: s.group, label: `S1 · ${(s.title || '').slice(0, 18)}` });
           return json(res, 200, { group: s.group });
@@ -903,17 +1750,25 @@ const server = http.createServer(async (req, res) => {
       const since = Number(url.searchParams.get('agySince') || 0);
       const termId = url.searchParams.get('termId') || '';
       if (since > 0) {
-        const recent = listAgySessions({ fresh: true }).filter(x => x.mtime >= since).sort((a, b) => b.mtime - a.mtime)[0];
+        const t = termId ? terminal.get(termId) : null;
+        const recent = await findNewAgySession({
+          minMtime: since,
+          knownIds: (t && t._knownAgy) || null,
+          ownedIds: terminal.ownSessionIds(),
+        });
         if (recent) {
-          if (termId) {
-            const t = terminal.get(termId);
-            if (t && !t.groupKey) {
-              t.sessionId = recent.id;
-              terminal.updateMeta(termId, { groupKey: recent.group, label: `agy · ${(recent.title || '').slice(0, 18)}` });
-            }
+          invalidateListCaches(recent.group);
+          if (t && !t.groupKey) {
+            t.sessionId = recent.id;
+            terminal.updateMeta(termId, { groupKey: recent.group, label: `agy · ${(recent.title || '').slice(0, 18)}` });
           }
           return json(res, 200, { group: recent.group });
         }
+      }
+      const shellSince = Number(url.searchParams.get('shellSince') || 0);
+      if (shellSince > 0 && termId) {
+        const found = await findNewSessionForShell(termId, shellSince);
+        if (found) return json(res, 200, { group: found.group, source: found.source });
       }
       return json(res, 404, { error: 'not yet' });
     }
@@ -923,26 +1778,147 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|memory|memory-extract|memory-synthesize)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
       if (m[2] === 'open') return await handleAction(req, res, 'open', key);
       if (m[2] === 'rename') return await handleAction(req, res, 'rename', key);
+      if (m[2] === 'meta') return await handleAction(req, res, 'group-meta', key);
+      if (m[2] === 'summarize') return await handleAction(req, res, 'summarize', key);
+      if (m[2] === 'summary') return await handleAction(req, res, 'summary', key);
+      if (m[2] === 'memory') return await handleAction(req, res, 'memory', key);
+      if (m[2] === 'memory-extract') return await handleAction(req, res, 'memory-extract', key);
+      if (m[2] === 'memory-synthesize') return await handleAction(req, res, 'memory-synthesize', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
+      if (m[2] === 'artifact') {
+        if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
+        const artId = url.searchParams.get('id') || '';
+        const mode = url.searchParams.get('mode') || 'embed';
+        if (!artId || !ID_RE.test(artId)) return json(res, 400, { error: 'bad artifact id' });
+        const { a } = await buildGroup(key, { includePayload: false });
+        const node = a.turns.get(artId);
+        if (!node || node.kind !== 'artifact' || !node.filePath) {
+          return json(res, 404, { error: 'artifact not found' });
+        }
+        let st;
+        try { st = await fs.promises.stat(node.filePath); } catch {
+          return json(res, 404, { error: 'artifact file missing' });
+        }
+        if (!st.isFile() || !/\.(?:html?|md|markdown)$/i.test(node.filePath) || st.size > artifacts.MAX_ARTIFACT_BYTES) {
+          return json(res, 404, { error: 'invalid artifact file' });
+        }
+        const rawText = await fs.promises.readFile(node.filePath, 'utf8');
+        if (mode === 'raw' || mode === 'text') {
+          res.writeHead(200, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(rawText);
+        }
+        if (node.artifactType === 'md') {
+          return json(res, 200, {
+            id: node.id,
+            title: node.text,
+            artifactType: 'md',
+            displayPath: node.displayPath || '',
+            filePath: node.filePath,
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            content: rawText,
+          });
+        }
+        if (mode === 'open') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(rawText);
+        }
+        const embedHtml = artifacts.prepareArtifactEmbedHtml(rawText);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': 'sandbox allow-popups',
+        });
+        return res.end(embedHtml);
+      }
+      if (m[2] === 'diagram') {
+        if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
+        const diagId = url.searchParams.get('id') || '';
+        const mode = url.searchParams.get('mode') || 'embed';
+        const theme = url.searchParams.get('theme') || '';
+        if (!diagId || !ID_RE.test(diagId)) return json(res, 400, { error: 'bad diagram id' });
+        const { a } = await buildGroup(key, { includePayload: false });
+        const node = a.turns.get(diagId);
+        if (!node || node.kind !== 'diagram' || !node.filePath) {
+          return json(res, 404, { error: 'diagram not found' });
+        }
+        let st;
+        try { st = await fs.promises.stat(node.filePath); } catch {
+          return json(res, 404, { error: 'diagram file missing' });
+        }
+        if (!st.isFile() || !/\.html?$/i.test(node.filePath) || st.size > 8 * 1024 * 1024) {
+          return json(res, 404, { error: 'invalid diagram file' });
+        }
+        if (mode === 'thumb') {
+          const safeTheme = (theme === 'dark' || theme === 'light') ? theme : '';
+          const etag = `"diag-${Math.floor(st.mtimeMs)}-${st.size}-${safeTheme}"`;
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+            return res.end();
+          }
+          const svg = await archify.getSvgThumbnailCached(node.filePath, st, { theme: safeTheme });
+          if (!svg) return json(res, 404, { error: 'no svg thumbnail' });
+          res.writeHead(200, {
+            'Content-Type': 'image/svg+xml; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            ETag: etag,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+          });
+          return res.end(svg);
+        }
+        const rawHtml = await fs.promises.readFile(node.filePath, 'utf8');
+        if (mode === 'open') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(rawHtml);
+        }
+        const embedHtml = archify.prepareEmbedHtml(rawHtml);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': 'sandbox allow-scripts allow-downloads allow-popups allow-forms allow-modals',
+        });
+        return res.end(embedHtml);
+      }
       if (m[2] === 'export') {
-        const data = exportGroup(key);
+        const data = await exportGroup(key);
         if (!data) return json(res, 404, { error: '找不到這個對話群組' });
-        const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+        const base = sanitizeFilename(data.group.title, key);
+        const filename = `${base}.json`;
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Export-Node-Count': String((data.group && data.group.nodeCount) || 0),
+          'X-Export-Filename': encodeURIComponent(filename),
+        };
         if (url.searchParams.get('download') === '1') {
-          const base = sanitizeFilename(data.group.title, key);
           const ascii = base.replace(/[^\x20-\x7e]+/g, '_').replace(/["\\]/g, '_') || 'session-mind';
-          headers['Content-Disposition'] = `attachment; filename="${ascii}.json"; filename*=UTF-8''${encodeURIComponent(base + '.json')}`;
+          headers['Content-Disposition'] = `attachment; filename="${ascii}.json"; filename*=UTF-8''${encodeURIComponent(filename)}`;
         }
         res.writeHead(200, headers);
         return res.end(JSON.stringify(data, null, 2));
       }
-      const { a } = buildGroup(key);
+      const { a } = await buildGroup(key, { includePayload: false });
       const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');
       return d ? json(res, 200, d) : json(res, 404, { error: 'turn not found' });
     }
@@ -1012,6 +1988,11 @@ const shutdown = () => {
   shuttingDown = true;
   setTimeout(() => process.exit(0), 600).unref();
   removePidFile();
+  for (const hub of groupStreams.values()) {
+    if (hub.timer) clearTimeout(hub.timer);
+    for (const c of hub.clients) { try { c.res.end(); } catch { /* ignore */ } }
+  }
+  groupStreams.clear();
   try { server.close(); } catch { /* ignore */ }
   try { wss.close(); } catch { /* ignore */ }
   try { terminal.disposeAll(); } catch { /* ignore */ }
@@ -1033,4 +2014,10 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log(`讀取 agy：${AGY_BRAIN_DIR}`);
   console.log(`claude：${terminal.CLAUDE_BIN}`);
   console.log(`agy：${terminal.AGY_BIN}`);
+  console.log(`shell：${terminal.SHELL_BIN}`);
+  if (ENABLE_WSL_CLAUDE) {
+    wsl.discoverWslClaudeRoots().then((roots) => {
+      for (const r of roots) console.log(`讀取 WSL Claude (${r.wslDistro})：${r.root}`);
+    }).catch(() => { /* ignore */ });
+  }
 });
