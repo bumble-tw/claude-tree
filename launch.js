@@ -85,7 +85,7 @@ const PID_FILE = path.join(LOG_DIR, `server-${PORT}.pid`);
 
 function codeStamp() {
   let max = 0;
-  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/archify.js', 'lib/artifacts.js', 'lib/summaries.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js', 'lib/export.js', 'lib/wsl.js']) {
+  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/archify.js', 'lib/artifacts.js', 'lib/summaries.js', 'lib/memories.js', 'lib/terminal.js', 'lib/fork.js', 'lib/annotations.js', 'lib/export.js', 'lib/wsl.js']) {
     try { max = Math.max(max, Math.floor(fs.statSync(path.join(__dirname, f)).mtimeMs)); } catch { /* ignore */ }
   }
   return max;
