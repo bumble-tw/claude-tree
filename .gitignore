@@ -3,3 +3,4 @@ test-results/
 playwright-report/
 test/screenshots/
 test/.empty-*/
+.archify/
