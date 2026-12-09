@@ -5,10 +5,11 @@ const ico = (name, cls = '') => (window.Icons ? window.Icons.svg(name, cls) : ''
 const NODE_W = 228;
 const ROOT_W = 204;
 const TREE_COL_GAP = 256;
-const TREE_ROW_GAP = 22;
-const MM_H_GAP = 52;
+const TREE_ROW_GAP = 28;
+const MM_H_GAP = 56;
 const MM_V_GAP = 14;
 const MM_BRANCH_GAP = 10;
+const MM_FORK_DROP = 32;
 const BRANCH_PALETTE_LEN = 6;
 const NARROW_MQ = window.matchMedia('(max-width: 1100px)');
 const DARK_MQ = window.matchMedia('(prefers-color-scheme: dark)');
@@ -30,6 +31,9 @@ const state = {
   batchSelected: new Set(),
   collapsedSections: new Set(['time:older']),
   termLiveGroups: new Map(), // groupKey -> { busy }
+  activeTerm: null, // 目前作用中的內嵌終端機分頁 meta { id, sessionId, groupKey, alive, busy }
+  resumedTarget: null, // 點擊「接續／新分支」的目標 { groupKey, turnId, sessionId, termId, pending }
+  termPreviews: new Map(), // key (termId | pending:from) -> { id, groupKey, parentTurnId, mode, sessionId, termId, baseChildren }
   lastProjOptSig: '',
   layout: 'mindmap', // 'mindmap'（橫向心智圖） | 'tree'（直向樹狀）
   collapsed: new Set(), // 摺疊子樹的節點 id
@@ -48,7 +52,22 @@ const state = {
   memShowTrace: false,
   memEditingId: null,
   memHoverSynId: null,
+  memSlotEditorMode: null, // 'create' | 'rename' | null
+  memory: null, // 跨 session 共用暫存記憶狀態 { activeSlotId, slots, working, extracting, syntheses, synthesizing }
+  pendingMemJump: null, // { groupKey, turnId } 跨對話跳轉來源節點
   lastMemHudSig: '',
+  knowledge: null, // 知識卡狀態 { items, pinnedByGroup, pinnedIds }
+  knowOpen: false,
+  knowScope: 'canvas', // 'canvas' | 'global'
+  selectedKnowledgeId: null,
+  selectedKnowledgeRelFile: '',
+  knowledgeBoxes: [], // 畫布上獨立知識卡座標 [{ id, x, y, w, h }]
+  knowledgeFocus: { active: false, cardId: null, lastCardId: null, returnAnchor: null },
+  knowHoverLink: null, // { cardId, turnId }
+  knowNodeMenuTurnId: null,
+  knowCycleByCard: new Map(), // cardId -> next index when cycling multiple referencing nodes
+  lastKnowHudSig: '',
+  lastKnowCanvasSig: '',
 };
 
 function setTreeData(tree) {
@@ -57,6 +76,12 @@ function setTreeData(tree) {
   if (tree && Array.isArray(tree.turns)) {
     for (const t of tree.turns) state.turnById.set(t.id, t);
   }
+  if (tree && tree.memory) {
+    state.memory = tree.memory;
+  }
+  if (tree && tree.knowledge) {
+    state.knowledge = tree.knowledge;
+  }
 }
 const findTurn = (id) => (id ? state.turnById.get(id) || null : null);
 
@@ -64,6 +89,8 @@ const elCanvas = $('canvas');
 const elWorld = $('world');
 const elNodes = $('nodes');
 const elEdges = $('edges');
+const elKnowEdges = $('knowEdges');
+const elKnowledgeCards = $('knowledgeCards');
 const elZoomReset = $('zoomResetBtn');
 const nodeDomCache = new Map(); // id -> { el, innerSig, cls, title, style, w, h, x, y, layout }
 let lastEdgeSig = '';
@@ -1019,6 +1046,17 @@ function connectGroupStream() {
     if (!state.pendingNew) syncHeaderFromCurrent();
     renderTree();
     renderMemoryHud();
+    renderKnowledgeHud();
+    renderTermContextBar();
+    if (state.pendingMemJump && state.current && state.pendingMemJump.groupKey === state.current.key) {
+      const targetTid = state.pendingMemJump.turnId;
+      state.pendingMemJump = null;
+      if (targetTid) {
+        const node = state.lastNodes.find(n => n.id === targetTid);
+        if (node) focusNode(node);
+        if (findTurn(targetTid)) selectTurn(targetTid);
+      }
+    }
     if (state.selected && !state.pendingNew) refreshDetailIfLive();
   });
   es.onopen = () => $('live').classList.add('on');
@@ -1037,8 +1075,23 @@ function openGroup(g, { autoTerm = true } = {}) {
   state.memEditingId = null;
   state.memHoverSynId = null;
   state.lastMemHudSig = '';
+  state.selectedKnowledgeId = null;
+  state.selectedKnowledgeRelFile = '';
+  state.knowledgeFocus = { active: false, cardId: null, lastCardId: null, returnAnchor: null };
+  state.knowledgeBoxes = [];
+  state.knowHoverLink = null;
+  state.knowNodeMenuTurnId = null;
+  state.knowCycleByCard.clear();
+  state.lastKnowHudSig = '';
+  state.lastKnowCanvasSig = '';
+  if (elKnowledgeCards) elKnowledgeCards.innerHTML = '';
+  if (elKnowEdges) elKnowEdges.innerHTML = '';
+  closeKnowNodeMenu();
   hideSelMemPopup();
+  closeMemTargetMenu();
   renderMemoryHud();
+  renderKnowledgeHud();
+  renderTermContextBar();
   lastEdgeSig = '';
   nodeDomCache.clear();
   elNodes.innerHTML = '';
@@ -1076,10 +1129,10 @@ function buildHierarchy(turns) {
     return 0;
   };
   for (const n of byId.values()) {
-    // 主線對話排在最前面（保持筆直主幹），摘要圖卡、子代理、MD/HTML 文件與 Archify 說明圖則作為支線並列展開
+    // 依時間與原始主線優先排序：原始對話維持筆直主幹，明確分岔（forkedBranch）與後續分支排在下方，支線卡片並列展開
     n.children.sort((a, b) =>
       (branchRank(a) - branchRank(b)) ||
-      (b.active - a.active) ||
+      ((a.forkedBranch ? 1 : 0) - (b.forkedBranch ? 1 : 0)) ||
       String(a.ts || '').localeCompare(String(b.ts || ''))
     );
   }
@@ -1093,17 +1146,43 @@ function buildHierarchy(turns) {
     return total;
   }
 
-  // 分支語意色帶分配：主線 (index 0) 繼承父色；每次分岔出的其他兄弟分支依序獲得不同色帶 (1..5)
+  // 分支語意色帶與分支起點標記：
+  // 1) 明確從節點開出的「新分支」（forkedBranch）即使是目前唯一子節點，也視為獨立分支並配發新色帶
+  // 2) 同父節點有多條對話路線時，原主線（第 1 條非 forkedBranch）繼承父色，其餘各分支依序配發不同色帶 (1..5)
+  // 3) 產出任何分支的父節點標記為 isBranchRoot，並記錄對應子分支色帶以視覺呼應
   let nextColor = 1;
-  function assignMeta(n, depth, colorIdx) {
+  function assignMeta(n, depth, colorIdx, isBranchStart = false, branchIndex = 0) {
     n.depth = depth;
     n.branchColor = colorIdx;
+    n.isBranchStart = isBranchStart;
+    n.branchIndex = branchIndex;
     n.isCollapsed = n.children.length > 0 && state.collapsed.has(n.id);
     n.visChildren = n.isCollapsed ? [] : n.children;
+    const convChildren = n.children.filter(c => branchRank(c) === 0);
+    let branchSeq = 0;
+    const childBranchColors = [];
     for (let i = 0; i < n.children.length; i++) {
-      const childColor = i === 0 ? colorIdx : ((nextColor++) % (BRANCH_PALETTE_LEN - 1)) + 1;
-      assignMeta(n.children[i], depth + 1, childColor);
+      const c = n.children[i];
+      const isConv = branchRank(c) === 0;
+      const convPos = isConv ? convChildren.indexOf(c) : -1;
+      const startsBranch = isConv && (Boolean(c.forkedBranch) || convPos > 0);
+      let childColor = colorIdx;
+      let bIdx = 0;
+      if (startsBranch) {
+        childColor = ((nextColor - 1) % (BRANCH_PALETTE_LEN - 1)) + 1;
+        nextColor++;
+        if (childColor === colorIdx) {
+          childColor = ((nextColor - 1) % (BRANCH_PALETTE_LEN - 1)) + 1;
+          nextColor++;
+        }
+        branchSeq++;
+        bIdx = branchSeq;
+        childBranchColors.push(childColor);
+      }
+      assignMeta(c, depth + 1, childColor, startsBranch, bIdx);
     }
+    n.isBranchRoot = childBranchColors.length > 0;
+    n.branchChildColors = childBranchColors;
   }
 
   const visible = [];
@@ -1148,7 +1227,8 @@ function layoutMindmap(root, nodes) {
       sum += ch;
       if (i > 0) sum += MM_V_GAP + (n.visChildren.length > 1 ? MM_BRANCH_GAP : 0);
     }
-    n.subH = Math.max(n.h, sum);
+    const singleBranchDrop = (n.visChildren.length === 1 && n.visChildren[0].isBranchStart) ? MM_FORK_DROP : 0;
+    n.subH = Math.max(n.h, sum + singleBranchDrop);
     return n.subH;
   }
 
@@ -1156,6 +1236,13 @@ function layoutMindmap(root, nodes) {
     n.x = depthX.get(n.depth) || 0;
     if (!n.visChildren.length) {
       n.y = topY + (n.subH - n.h) / 2;
+      return;
+    }
+    // 單一子節點但屬於「開立新分支」時，刻意下移一段距離繪出分支弧線，不與主線齊平
+    if (n.visChildren.length === 1 && n.visChildren[0].isBranchStart) {
+      const c = n.visChildren[0];
+      n.y = Math.round(topY);
+      place(c, topY + MM_FORK_DROP);
       return;
     }
     const childrenSpan = n.visChildren.reduce((s, c, i) => s + c.subH + (i > 0 ? MM_V_GAP + (n.visChildren.length > 1 ? MM_BRANCH_GAP : 0) : 0), 0);
@@ -1185,7 +1272,8 @@ function layoutTree(root, nodes) {
     n.col = col === null ? nextCol++ : col;
     n.row = row;
     for (let i = n.visChildren.length - 1; i >= 0; i--) {
-      stack.push([n.visChildren[i], i === 0 ? n.col : null, row + 1]);
+      const child = n.visChildren[i];
+      stack.push([child, (i === 0 && !child.isBranchStart) ? n.col : null, row + 1]);
     }
   }
   const cols = [...new Set(nodes.map(n => n.col))].sort((a, b) => a - b);
@@ -1242,25 +1330,257 @@ function renderSummaryCardItems(items, layout = 'list') {
 function computeMemoryIndexMaps(tree) {
   const badgesByTurn = new Map();
   const extractingTurns = new Set();
-  const mem = (tree && tree.memory) || null;
-  const working = (mem && Array.isArray(mem.working)) ? mem.working : [];
-  const extracting = (mem && Array.isArray(mem.extracting)) ? mem.extracting : [];
+  const mem = state.memory || (tree && tree.memory) || null;
+  const slots = (mem && Array.isArray(mem.slots) && mem.slots.length) ? mem.slots : [];
+  const activeSlot = slots.find(s => s.id === mem.activeSlotId) || slots[0] || null;
+  const working = activeSlot ? (Array.isArray(activeSlot.working) ? activeSlot.working : [])
+    : ((mem && Array.isArray(mem.working)) ? mem.working : []);
+  const extracting = activeSlot ? (Array.isArray(activeSlot.extracting) ? activeSlot.extracting : [])
+    : ((mem && Array.isArray(mem.extracting)) ? mem.extracting : []);
+  const curKey = (tree && tree.key) || (state.current && state.current.key) || '';
   working.forEach((e, idx) => {
     if (!e || !e.turnId || e.status === 'discarded') return;
+    if (e.groupKey && curKey && e.groupKey !== curKey) return;
     if (!badgesByTurn.has(e.turnId)) badgesByTurn.set(e.turnId, []);
     badgesByTurn.get(e.turnId).push(`M${idx + 1}`);
   });
   for (const job of extracting) {
-    if (job && job.turnId && job.status === 'generating') extractingTurns.add(job.turnId);
+    if (!job || !job.turnId || job.status !== 'generating') continue;
+    if (job.groupKey && curKey && job.groupKey !== curKey) continue;
+    extractingTurns.add(job.turnId);
   }
-  return { badgesByTurn, extractingTurns, working, extracting };
+  return { badgesByTurn, extractingTurns, working, extracting, activeSlot };
+}
+
+function resolveTermActiveNodeId(tree) {
+  if (!tree || !Array.isArray(tree.turns)) return null;
+  const gKey = tree.key || (state.current && state.current.key) || '';
+  const act = state.activeTerm;
+  if (act && act.alive && (!act.groupKey || act.groupKey === gKey)) {
+    const pv = act.id ? state.termPreviews.get(act.id) : null;
+    if (pv && pv.groupKey === gKey && tree.turns.some(t => t.id === pv.parentTurnId)) {
+      return pv.parentTurnId;
+    }
+    if (act.sessionId) {
+      const byLeaf = tree.turns.find(t => Array.isArray(t.leaves) && t.leaves.includes(act.sessionId));
+      if (byLeaf) return byLeaf.id;
+    }
+    if (act.anchorTurnId && tree.turns.some(t => t.id === act.anchorTurnId)) {
+      return act.anchorTurnId;
+    }
+    if (state.resumedTarget && state.resumedTarget.groupKey === gKey
+      && (!state.resumedTarget.termId || state.resumedTarget.termId === act.id)) {
+      if (tree.turns.some(t => t.id === state.resumedTarget.turnId)) return state.resumedTarget.turnId;
+    }
+    if (act.sessionId && tree.latestSession === act.sessionId) {
+      const cur = tree.turns.find(t => t.current);
+      if (cur) return cur.id;
+    }
+  }
+  if (state.resumedTarget && state.resumedTarget.groupKey === gKey && state.resumedTarget.pending) {
+    if (tree.turns.some(t => t.id === state.resumedTarget.turnId)) return state.resumedTarget.turnId;
+  }
+  return null;
+}
+
+function turnDisplayTitle(turnId, fallback = '') {
+  const t = turnId ? findTurn(turnId) : null;
+  const raw = (t && ((t.ann && t.ann.title) || t.text)) || fallback || '';
+  return String(raw).replace(/\s+/g, ' ').trim();
+}
+
+function getActiveTermContext() {
+  const act = state.activeTerm;
+  if (!act) return null;
+  const curGroupKey = (state.current && state.current.key) || '';
+  if (act.engine === 'shell' && !act.groupKey) {
+    return {
+      kind: 'shell',
+      badge: '單純 CLI',
+      badgeCls: 'is-shell',
+      text: shortCwd(act.cwd) || act.label || '終端機',
+      canLocate: false,
+      targetNodeId: '',
+      parentTurnId: '',
+      targetGroupKey: '',
+    };
+  }
+  if (act.groupKey && curGroupKey && act.groupKey !== curGroupKey) {
+    const otherGroup = state.groups.find(g => g.key === act.groupKey);
+    const title = (otherGroup && otherGroup.title) || act.label || '其他對話';
+    return {
+      kind: 'other-group',
+      badge: '其他對話',
+      badgeCls: 'is-other',
+      text: `終端機對應對話「${title.slice(0, 28)}」`,
+      canLocate: true,
+      targetNodeId: '',
+      parentTurnId: '',
+      targetGroupKey: act.groupKey,
+    };
+  }
+  const pv = act.id ? state.termPreviews.get(act.id) : null;
+  if (pv && pv.groupKey === curGroupKey) {
+    const pTitle = turnDisplayTitle(pv.parentTurnId, act.anchorLabel || '此節點');
+    const isBranch = pv.mode === 'branch';
+    return {
+      kind: isBranch ? 'branch-preview' : 'resume-preview',
+      badge: isBranch ? '⑂ 新分支預覽' : '接續預覽',
+      badgeCls: isBranch ? 'is-branch' : 'is-resume',
+      text: isBranch ? `源自「${pTitle.slice(0, 28)}」` : `接續「${pTitle.slice(0, 28)}」`,
+      canLocate: true,
+      targetNodeId: pv.id,
+      parentTurnId: pv.parentTurnId,
+      targetGroupKey: curGroupKey,
+    };
+  }
+  const activeNodeId = state.tree ? resolveTermActiveNodeId(state.tree) : null;
+  if (activeNodeId) {
+    const nTitle = turnDisplayTitle(activeNodeId, act.anchorLabel || act.label);
+    return {
+      kind: 'live-node',
+      badge: act.busy ? '輸出中' : (act.alive ? '接續中' : '已結束'),
+      badgeCls: act.busy ? 'is-busy' : (act.alive ? 'is-resume' : 'is-dead'),
+      text: `對應節點「${nTitle.slice(0, 28)}」`,
+      canLocate: true,
+      targetNodeId: activeNodeId,
+      parentTurnId: activeNodeId,
+      targetGroupKey: curGroupKey,
+    };
+  }
+  return {
+    kind: 'generic',
+    badge: act.alive ? '終端機' : '已結束',
+    badgeCls: act.alive ? 'is-resume' : 'is-dead',
+    text: act.label || shortCwd(act.cwd) || '',
+    canLocate: false,
+    targetNodeId: '',
+    parentTurnId: '',
+    targetGroupKey: curGroupKey,
+  };
+}
+
+function renderTermContextBar() {
+  const bar = $('termContextBar');
+  if (!bar) return;
+  const ctx = getActiveTermContext();
+  if (!ctx) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const badge = $('termCtxBadge');
+  badge.textContent = ctx.badge;
+  badge.className = `term-ctx-badge ${ctx.badgeCls || ''}`;
+  $('termCtxText').textContent = ctx.text;
+
+  const diffEl = $('termCtxDiff');
+  let diffText = '';
+  if (ctx.kind === 'other-group') {
+    diffText = '與目前畫布對話不同';
+  } else if (state.selected && state.selected !== 'root' && ctx.targetNodeId
+    && state.selected !== ctx.targetNodeId && state.selected !== ctx.parentTurnId) {
+    const selTitle = turnDisplayTitle(state.selected);
+    diffText = selTitle ? `畫布正檢視他處：「${selTitle.slice(0, 18)}」` : '畫布正檢視其他節點';
+  }
+  diffEl.textContent = diffText;
+  diffEl.classList.toggle('hidden', !diffText);
+
+  const locBtn = $('termCtxLocateBtn');
+  locBtn.classList.toggle('hidden', !ctx.canLocate);
+  locBtn.querySelector('span').textContent = ctx.kind === 'other-group' ? '切回該對話' : '定位節點';
+}
+
+function locateActiveTermOnCanvas() {
+  const ctx = getActiveTermContext();
+  if (!ctx || !ctx.canLocate) return;
+  if (ctx.kind === 'other-group' && ctx.targetGroupKey) {
+    const g = state.groups.find(x => x.key === ctx.targetGroupKey);
+    if (g) openGroup(g, { autoTerm: false });
+    return;
+  }
+  const focusId = ctx.targetNodeId || ctx.parentTurnId;
+  const node = focusId ? state.lastNodes.find(n => n.id === focusId) : null;
+  if (node) focusNode(node);
+  if (ctx.parentTurnId) pulseTermActiveNode(ctx.parentTurnId);
+  if (ctx.targetNodeId && ctx.targetNodeId !== ctx.parentTurnId) pulseTermActiveNode(ctx.targetNodeId);
+}
+
+function getGhostTurnsForTree(tree) {
+  if (!tree || !Array.isArray(tree.turns) || !state.termPreviews.size) return [];
+  const gKey = tree.key || (state.current && state.current.key) || '';
+  const turnMap = new Map(tree.turns.map(t => [t.id, t]));
+  const convChildrenByParent = new Map();
+  for (const t of tree.turns) {
+    if (!t.parent || t.kind === 'subagent' || isSideCardKind(t.kind)) continue;
+    if (!convChildrenByParent.has(t.parent)) convChildrenByParent.set(t.parent, []);
+    convChildrenByParent.get(t.parent).push(t.id);
+  }
+
+  const ghosts = [];
+  for (const [pvKey, pv] of [...state.termPreviews.entries()]) {
+    if (pv.termId && window.TermPanel && typeof window.TermPanel.hasLiveTerm === 'function') {
+      if (!window.TermPanel.hasLiveTerm(pv.termId)) {
+        state.termPreviews.delete(pvKey);
+        continue;
+      }
+    }
+    if (pv.groupKey !== gKey) continue;
+    if (!turnMap.has(pv.parentTurnId)) {
+      state.termPreviews.delete(pvKey);
+      continue;
+    }
+    // 一旦目標 session 長出新的真實對話節點（葉節點已不在原父節點，或原父節點多出新子對話），預覽節點功成身退
+    let materialized = false;
+    if (pv.sessionId) {
+      const leafTurn = tree.turns.find(t => Array.isArray(t.leaves) && t.leaves.includes(pv.sessionId));
+      if (leafTurn && leafTurn.id !== pv.parentTurnId) materialized = true;
+    }
+    if (!materialized && pv.baseChildren) {
+      const curChildren = convChildrenByParent.get(pv.parentTurnId) || [];
+      if (curChildren.some(cid => !pv.baseChildren.has(cid))) materialized = true;
+    }
+    if (materialized) {
+      state.termPreviews.delete(pvKey);
+      continue;
+    }
+    const isAct = !pv.termId || !!(state.activeTerm && state.activeTerm.id === pv.termId);
+    const isBusy = !!(pv.termId && state.activeTerm && state.activeTerm.id === pv.termId && state.activeTerm.busy);
+    ghosts.push({
+      id: pv.id,
+      parent: pv.parentTurnId,
+      kind: 'ghost',
+      ghostKey: pvKey,
+      ghostMode: pv.mode,
+      ghostTermId: pv.termId || '',
+      ghostActive: isAct,
+      ghostBusy: isBusy,
+      forkedBranch: pv.mode === 'branch',
+      text: pv.mode === 'branch' ? '新分支（等待輸入…）' : '接續對話（等待輸入…）',
+      ts: '9999-12-31T23:59:59Z',
+      active: true,
+      current: false,
+      leaves: [],
+      tools: 0,
+      errors: 0,
+      interrupted: false,
+      images: 0,
+      toolNames: [],
+    });
+  }
+  return ghosts;
 }
 
 function computeTreeVisualSig(tree, onlyActive, isMM) {
   const collapsedStr = state.collapsed.size ? [...state.collapsed].sort().join(',') : '';
   const theme = currentTheme();
-  const { badgesByTurn, extractingTurns } = computeMemoryIndexMaps(tree);
-  const head = `${state.layout}|${onlyActive ? 1 : 0}|${state.tagFilter}|${tree.canBranch !== false ? 1 : 0}|${collapsedStr}|${isMM ? 1 : 0}|${theme}|${state.memShowTrace ? 1 : 0}|${state.memHoverSynId || ''}`;
+  const { badgesByTurn, extractingTurns, activeSlot } = computeMemoryIndexMaps(tree);
+  const { cardsByTurn: knowCardsByTurn } = computeKnowledgeNodeMap();
+  const termActiveId = resolveTermActiveNodeId(tree) || '';
+  const termActiveBusy = (termActiveId && state.activeTerm && state.activeTerm.busy) ? 1 : 0;
+  const ghosts = getGhostTurnsForTree(tree);
+  const ghostSig = ghosts.map(g => `${g.id}:${g.parent}:${g.ghostMode}:${g.ghostActive ? 1 : 0}:${g.ghostBusy ? 1 : 0}`).join(';');
+  const head = `${state.layout}|${onlyActive ? 1 : 0}|${state.tagFilter}|${tree.canBranch !== false ? 1 : 0}|${collapsedStr}|${isMM ? 1 : 0}|${theme}|${state.memShowTrace ? 1 : 0}|${state.memHoverSynId || ''}|${activeSlot ? activeSlot.id : ''}|${termActiveId}:${termActiveBusy}|${ghostSig}`;
   const parts = [head];
   for (const t of tree.turns) {
     if (onlyActive && !t.active) continue;
@@ -1282,7 +1602,8 @@ function computeTreeVisualSig(tree, onlyActive, isMM) {
       : '';
     const memBadges = badgesByTurn.get(t.id) ? badgesByTurn.get(t.id).join(',') : '';
     const memBusy = extractingTurns.has(t.id) ? 1 : 0;
-    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${synPart}\x1f${memBadges}\x1f${memBusy}\x1f${annTitle}\x1f${annTags}\x1f${t.text}`);
+    const knowBadges = knowCardsByTurn.get(t.id) ? knowCardsByTurn.get(t.id).map(k => `${k.badge}:${k.cardId}`).join(',') : '';
+    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.forkedBranch ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${synPart}\x1f${memBadges}\x1f${memBusy}\x1f${knowBadges}\x1f${annTitle}\x1f${annTags}\x1f${t.text}`);
   }
   return parts.join('\x1e');
 }
@@ -1299,9 +1620,14 @@ function renderTree() {
   }
   state.lastTreeVisualSig = visualSig;
 
-  const turns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
+  const baseTurns = onlyActive ? tree.turns.filter(t => t.active) : tree.turns;
+  const ghostTurns = getGhostTurnsForTree(tree);
+  const turns = ghostTurns.length ? baseTurns.concat(ghostTurns) : baseTurns;
   const { root, nodes, byId } = buildHierarchy(turns);
   const { badgesByTurn, extractingTurns, working } = computeMemoryIndexMaps(tree);
+  const { cardsByTurn: knowCardsByTurn } = computeKnowledgeNodeMap();
+  const termActiveId = resolveTermActiveNodeId(tree);
+  const termActiveBusy = !!(termActiveId && state.activeTerm && state.activeTerm.busy);
 
   // Pass 1：依 data-id 複用現有節點 DOM，僅對新增或內容變更的節點重寫 innerHTML 並量測尺寸
   const visibleIds = new Set();
@@ -1311,24 +1637,32 @@ function renderTree() {
   for (const n of nodes) {
     visibleIds.add(n.id);
     const isSub = n.kind === 'subagent';
+    const isGhost = n.kind === 'ghost';
     const isDiag = n.kind === 'diagram';
     const isArt = n.kind === 'artifact';
     const isSum = n.kind === 'summary';
     const isSyn = n.kind === 'synthesis';
     const isSideCard = isDiag || isArt || isSum || isSyn;
     const isMin = isSideCard && state.minCards.has(n.id);
-    const tagOff = state.tagFilter && !(n.ann && n.ann.tags.some(t => t.toLowerCase() === state.tagFilter.toLowerCase()));
-    const isRunning = isSub
-      ? !!n.running
-      : isSum
-        ? n.summaryStatus === 'generating'
-        : isSyn
-          ? n.synthesisStatus === 'generating'
-          : n.leaves.some(id => tree.status[id] && tree.status[id].running);
-    const hasErr = !!(n.errors || n.interrupted || (isSum && n.summaryStatus === 'error') || (isSyn && n.synthesisStatus === 'error'));
+    const tagOff = !isGhost && state.tagFilter && !(n.ann && n.ann.tags.some(t => t.toLowerCase() === state.tagFilter.toLowerCase()));
+    const isRunning = isGhost
+      ? !!n.ghostBusy
+      : isSub
+        ? !!n.running
+        : isSum
+          ? n.summaryStatus === 'generating'
+          : isSyn
+            ? n.synthesisStatus === 'generating'
+            : n.leaves.some(id => tree.status[id] && tree.status[id].running);
+    const isTermActive = !isGhost && !isSub && !isSideCard && n.kind !== 'root' && n.id === termActiveId;
+    const isTermLive = !isGhost && !isTermActive && !isSub && !isSideCard && n.kind !== 'root'
+      && Array.isArray(n.leaves) && n.leaves.some(id => tree.status[id] && tree.status[id].alive);
+    const hasErr = !isGhost && !!(n.errors || n.interrupted || (isSum && n.summaryStatus === 'error') || (isSyn && n.synthesisStatus === 'error'));
     const cls = [
       'node',
       n.kind,
+      isGhost ? `ghost-${n.ghostMode || 'resume'}` : '',
+      isGhost && n.ghostActive ? 'ghost-active' : '',
       isArt ? `art-${n.artifactType || 'md'}` : '',
       ((isSum && n.summaryStatus === 'generating') || (isSyn && n.synthesisStatus === 'generating')) ? 'is-generating' : '',
       isMin ? 'is-minimized' : '',
@@ -1336,6 +1670,10 @@ function renderTree() {
       n.current ? 'current' : '',
       n.ann && n.ann.title ? 'named' : '',
       n.branches > 1 ? 'hub' : '',
+      n.isBranchRoot ? 'branch-root' : '',
+      n.isBranchStart ? 'branch-start' : '',
+      isTermActive ? 'term-active' : '',
+      isTermLive ? 'term-live' : '',
       n.isCollapsed ? 'folded' : '',
       hasErr ? 'has-err' : '',
       (isDiag || isArt) && !n.exists ? 'is-missing' : '',
@@ -1348,7 +1686,8 @@ function renderTree() {
     const ann = n.ann || null;
     const isLeaf = n.leaves.length > 0;
     const canBranch = tree.canBranch !== false;
-    const hasCollapse = n.children.length > 0 && n.kind !== 'root';
+    const canDelete = canBranch && !isGhost && !isSub && !isSideCard && n.kind !== 'root' && canDeleteTurn(n.id);
+    const hasCollapse = !isGhost && n.children.some(c => c.kind !== 'ghost') && n.kind !== 'root';
     const diagSig = isDiag
       ? `${n.diagramTypeLabel || ''}:${n.exists ? 1 : 0}:${n.hasSvg ? 1 : 0}:${Math.floor(n.mtimeMs || 0)}:${n.displayPath || ''}:${currentTheme()}`
       : '';
@@ -1364,7 +1703,12 @@ function renderTree() {
     const nodeMemBadges = badgesByTurn.get(n.id) || [];
     const nodeMemBusy = extractingTurns.has(n.id);
     const memBadgeSig = `${nodeMemBadges.join(',')}:${nodeMemBusy ? 1 : 0}`;
-    const innerSig = `${n.kind}\x1f${isMin ? 1 : 0}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${synSig}\x1f${memBadgeSig}`;
+    const nodeKnowBadges = knowCardsByTurn.get(n.id) || [];
+    const knowBadgeSig = nodeKnowBadges.map(k => `${k.badge}:${k.cardId}:${k.title}`).join(',');
+    const branchMetaSig = `${n.isBranchRoot ? n.branchChildColors.join(',') : ''}:${n.isBranchStart ? n.branchIndex : 0}`;
+    const termBadgeSig = isTermActive ? (termActiveBusy || isRunning ? 'busy' : 'on') : (isTermLive ? 'live' : '');
+    const ghostInnerSig = isGhost ? `${n.ghostMode}:${n.ghostActive ? 1 : 0}:${n.ghostBusy ? 1 : 0}:${n.ghostTermId || ''}` : '';
+    const innerSig = `${n.kind}\x1f${ghostInnerSig}\x1f${isMin ? 1 : 0}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${branchMetaSig}\x1f${termBadgeSig}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${canDelete ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${synSig}\x1f${memBadgeSig}\x1f${knowBadgeSig}`;
 
     const tipParts = [ann && ann.title ? `${ann.title} — ${n.text.slice(0, 120)}` : n.text.slice(0, 160)];
     if (isSub) tipParts.push(`子代理：${n.subagentType || 'Subagent'}${isRunning ? '（執行中）' : ''}`);
@@ -1391,12 +1735,13 @@ function renderTree() {
     if (n.tools) tipParts.push(`工具×${n.tools}`);
     const tipStr = tipParts.join(' · ');
     const branchStyle = (isSub || isSideCard) ? '' : `var(--b${n.branchColor})`;
+    const branchAccent = (n.isBranchRoot && n.branchChildColors.length) ? `var(--b${n.branchChildColors[0]})` : '';
 
     let rec = nodeDomCache.get(n.id);
     if (!rec) {
       const el = document.createElement('div');
       el.dataset.id = n.id;
-      rec = { el, innerSig: '', cls: '', title: '', branchStyle: '', w: 0, h: 0, x: NaN, y: NaN, layout: '' };
+      rec = { el, innerSig: '', cls: '', title: '', branchStyle: '', branchAccent: '', w: 0, h: 0, x: NaN, y: NaN, layout: '' };
       nodeDomCache.set(n.id, rec);
       if (!frag) frag = document.createDocumentFragment();
       frag.appendChild(el);
@@ -1415,11 +1760,44 @@ function renderTree() {
       else rec.el.style.removeProperty('--branch');
       rec.branchStyle = branchStyle;
     }
+    if (rec.branchAccent !== branchAccent) {
+      if (branchAccent) rec.el.style.setProperty('--branch-accent', branchAccent);
+      else rec.el.style.removeProperty('--branch-accent');
+      rec.branchAccent = branchAccent;
+    }
 
     if (rec.innerSig !== innerSig) {
-      const branchPill = n.branches > 1
-        ? `<span class="branch-pill" title="此處分岔出 ${n.branches} 條路線">${ico('git-branch', 'ico-xs')}<span>${n.branches}</span></span>`
+      const branchStartPill = n.isBranchStart
+        ? `<span class="branch-start-pill" title="從父節點分岔出的第 ${n.branchIndex} 條分支">${ico('git-branch', 'ico-xs')}<span>分支 ${n.branchIndex}</span></span>`
         : '';
+      const branchPill = n.isBranchRoot
+        ? `<span class="branch-pill branch-root-pill" title="分支起點：此處開出 ${n.branchChildColors.length} 條分支">${ico('git-branch', 'ico-xs')}<span class="branch-dots">${n.branchChildColors.slice(0, 4).map(ci => `<i class="branch-dot" style="--dot:var(--b${ci})"></i>`).join('')}</span><span>${n.branches > 1 ? n.branches : n.branchChildColors.length}</span></span>`
+        : (n.branches > 1
+          ? `<span class="branch-pill" title="此處展開 ${n.branches} 條路線">${ico('git-branch', 'ico-xs')}<span>${n.branches}</span></span>`
+          : '');
+      if (isGhost) {
+        const isBranchGhost = n.ghostMode === 'branch';
+        const ghostTitle = n.ghostBusy
+          ? (isBranchGhost ? '新分支生成中…' : '接續回覆中…')
+          : (isBranchGhost ? '新分支預覽' : '接續節點預覽');
+        const ghostHint = n.ghostActive
+          ? (isBranchGhost ? '下方終端機已就緒，輸入即可建立此分支' : '下方終端機已就緒，輸入即可接續此節點')
+          : '背景終端機分頁 · 點此切換回來繼續作業';
+        const ghostStatusPill = n.ghostActive
+          ? `<span class="ghost-active-pill${n.ghostBusy ? ' is-busy' : ''}"><span class="term-active-dot" aria-hidden="true"></span><span>${n.ghostBusy ? 'CLI 輸出中' : 'CLI 使用中'}</span></span>`
+          : '';
+        rec.el.innerHTML = `${ghostStatusPill}<div class="ghost-head">
+            <span class="ghost-pulse" aria-hidden="true"></span>
+            <span class="ghost-ico">${ico(isBranchGhost ? 'git-branch' : 'terminal', 'ico-xs')}</span>
+            <span class="ghost-title">${esc(ghostTitle)}</span>
+            ${branchStartPill}
+            <button type="button" class="ghost-dismiss" data-act="ghost-dismiss" data-ghost-key="${esc(n.ghostKey || '')}" data-ghost-term="${esc(n.ghostTermId || '')}" title="關閉此預覽並關閉對應終端機分頁" aria-label="關閉預覽與對應終端機">${ico('x', 'ico-xs')}</button>
+          </div>
+          <div class="ghost-hint">${esc(ghostHint)}</div>`;
+        rec.innerSig = innerSig;
+        rec.w = 0;
+        rec.h = 0;
+      } else {
       const minToggleBtn = isSideCard
         ? `<button type="button" class="card-min-btn" data-act="toggle-min" aria-label="${isMin ? '展開卡片' : '縮小卡片'}" aria-pressed="${isMin ? 'true' : 'false'}" title="${isMin ? '展開卡片內容' : '縮小為精簡單行'}">${ico(isMin ? 'maximize-2' : 'minimize-2', 'ico-xs')}</button>`
         : '';
@@ -1449,10 +1827,15 @@ function renderTree() {
         </div>`;
       } else if (n.kind !== 'root' && !isSub) {
         acts = `<div class="acts">
-          ${isLeaf ? `<button type="button" class="act-resume" data-act="resume" title="在下方終端機接續這條分支">${ico('play', 'ico-xs')}<span>接續</span></button>` : ''}
+          ${isLeaf ? `<button type="button" class="act-resume" data-act="resume" title="${isTermActive ? '聚焦下方正在接續這個節點的終端機' : '在下方終端機接續這條分支'}">${ico(isTermActive ? 'terminal' : 'play', 'ico-xs')}<span>${isTermActive ? '聚焦終端' : '接續'}</span></button>` : ''}
           ${canBranch ? `<button type="button" class="${isLeaf ? '' : 'act-resume'}" data-act="branch" title="從這個節點複製出新分支，並在下方終端機接續">${ico('git-branch', 'ico-xs')}<span>新分支</span></button>` : ''}
-          <button type="button" class="act-mem-extract" data-act="mem-extract" title="讓 AI 擷取這個節點的重點與暫時定義，加入暫存記憶區">${ico('bookmark-plus', 'ico-xs')}<span>AI 暫存</span></button>
+          <span class="act-mem-split">
+            <button type="button" class="act-mem-extract" data-act="mem-extract" title="讓 AI 擷取這個節點的重點與暫時定義，加入目前暫存區">${ico('bookmark-plus', 'ico-xs')}<span>AI 暫存</span></button>
+            <button type="button" class="act-mem-pick" data-act="mem-extract-pick" title="指定要存入哪個暫存區" aria-label="指定要存入哪個暫存區" aria-haspopup="menu">${ico('chevron-down', 'ico-xs')}</button>
+          </span>
+          <button type="button" class="act-knowledge" data-act="know-link" title="為此節點新增或連結知識卡" aria-haspopup="dialog">${ico('book-open', 'ico-xs')}<span>知識卡</span></button>
           <button type="button" class="act-summarize" data-act="summarize" title="讓 AI 總結這個節點並開出精簡圖卡支線">${ico('sparkles', 'ico-xs')}<span>摘要</span></button>
+          ${canDelete ? `<button type="button" class="act-delete-turn" data-act="delete-turn" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除此節點與記憶">${ico('trash-2', 'ico-xs')}</button>` : ''}
         </div>`;
       }
       const collapseBtn = hasCollapse
@@ -1588,17 +1971,26 @@ function renderTree() {
       const memBadgesHtml = (!isSideCard && !isSub && n.kind !== 'root' && (nodeMemBadges.length || nodeMemBusy))
         ? `<span class="node-mem-badges">${nodeMemBadges.slice(0, 3).map(b => `<span class="node-mem-badge" title="已收入暫存記憶區 ${esc(b)}">${esc(b)}</span>`).join('')}${nodeMemBadges.length > 3 ? `<span class="node-mem-badge">+${nodeMemBadges.length - 3}</span>` : ''}${nodeMemBusy ? '<span class="node-mem-badge is-busy" title="AI 正在擷取重點至暫存記憶區">擷取中</span>' : ''}</span>`
         : '';
-      rec.el.innerHTML = `<div class="node-head">
+      const knowBadgesHtml = (!isSideCard && !isSub && n.kind !== 'root' && nodeKnowBadges.length)
+        ? `<span class="node-know-badges">${nodeKnowBadges.slice(0, 3).map(kb => `<button type="button" class="node-know-badge" data-know-jump-card="${esc(kb.cardId)}" data-know-from-turn="${esc(n.id)}" title="點擊跳躍至連結的知識卡「${esc(kb.title)}」">${esc(kb.badge)}</button>`).join('')}${nodeKnowBadges.length > 3 ? `<span class="node-know-badge">+${nodeKnowBadges.length - 3}</span>` : ''}</span>`
+        : '';
+      const termActiveBadge = isTermActive
+        ? `<span class="term-active-pill${(termActiveBusy || isRunning) ? ' is-busy' : ''}" title="目前下方終端機正從此節點接續對話"><span class="term-active-dot" aria-hidden="true"></span>${ico('terminal', 'ico-xs')}<span>${(termActiveBusy || isRunning) ? '輸出中' : '接續中'}</span></span>`
+        : '';
+      rec.el.innerHTML = `${termActiveBadge}<div class="node-head">
           <span class="node-ico ${n.kind}${isArt ? ` ${n.artifactType || 'md'}` : ''}">${nodeTypeIcon(n.kind, n.artifactType)}</span>
           ${titleHtml}
           ${memBadgesHtml}
+          ${knowBadgesHtml}
           ${minToggleBtn}
+          ${branchStartPill}
           ${branchPill}
         </div>
         ${subMetaHtml}${cardBodyHtml}${acts}${collapseBtn}`;
       rec.innerSig = innerSig;
       rec.w = 0;
       rec.h = 0;
+      }
     }
 
     if (!rec.w || !rec.h || rec.layout !== state.layout) {
@@ -1648,24 +2040,29 @@ function renderTree() {
     const p = n.parent && byId.get(n.parent);
     if (!p || p.x === undefined) continue;
     const activeEdge = n.active && p.active;
+    const isGhost = n.kind === 'ghost';
     const isSub = n.kind === 'subagent';
     const isDiag = n.kind === 'diagram';
     const isArt = n.kind === 'artifact';
     const isSum = n.kind === 'summary';
     const isSyn = n.kind === 'synthesis';
-    const edgeColor = isSub
-      ? 'var(--b5)'
-      : isDiag
-        ? 'var(--b4)'
-        : isSum
-          ? 'var(--b3)'
-          : isSyn
-            ? 'var(--ok)'
-            : isArt
-              ? (n.artifactType === 'html' ? 'var(--b2)' : 'var(--b1)')
-              : `var(--b${n.branchColor})`;
+    const edgeColor = isGhost
+      ? (n.ghostMode === 'branch' ? `var(--b${n.branchColor})` : 'var(--ok)')
+      : isSub
+        ? 'var(--b5)'
+        : isDiag
+          ? 'var(--b4)'
+          : isSum
+            ? 'var(--b3)'
+            : isSyn
+              ? 'var(--ok)'
+              : isArt
+                ? (n.artifactType === 'html' ? 'var(--b2)' : 'var(--b1)')
+                : `var(--b${n.branchColor})`;
     const edgeCls = [
       activeEdge ? 'edge active' : 'edge dim',
+      isGhost ? (n.ghostActive ? 'ghost-edge is-active' : 'ghost-edge is-bg') : '',
+      n.isBranchStart ? 'branch-start-edge' : '',
       isSub ? 'subagent-edge' : '',
       isDiag ? 'diagram-edge' : '',
       isArt ? 'artifact-edge' : '',
@@ -1697,7 +2094,10 @@ function renderTree() {
 
     edgeKeys.push(`${edgeCls}|${edgeColor}|${d}`);
     paths.push(`<path class="${edgeCls}" style="--branch:${edgeColor}" d="${d}"/>`);
-    ports.push(`<circle class="port ${activeEdge ? 'active' : 'dim'}${isSub ? ' subagent-port' : ''}${isDiag ? ' diagram-port' : ''}" style="--branch:${edgeColor}" cx="${px2}" cy="${py2}" r="3.5"/>`);
+    if (n.isBranchStart) {
+      ports.push(`<circle class="port branch-origin-port ${activeEdge ? 'active' : 'dim'}" style="--branch:${edgeColor}" cx="${px1}" cy="${py1}" r="4.2"/>`);
+    }
+    ports.push(`<circle class="port ${activeEdge ? 'active' : 'dim'}${n.isBranchStart ? ' branch-start-port' : ''}${isSub ? ' subagent-port' : ''}${isDiag ? ' diagram-port' : ''}" style="--branch:${edgeColor}" cx="${px2}" cy="${py2}" r="3.5"/>`);
   }
 
   // 疊加跨節點暫存脈絡線（M1 → M2 → M3）或定案總結溯源線
@@ -1706,8 +2106,10 @@ function renderTree() {
   if (state.memShowTrace && working.length) {
     const seqNodes = [];
     const seenTid = new Set();
+    const curKey = (tree && tree.key) || '';
     for (const e of working) {
       if (!e || e.status === 'discarded' || !e.turnId || seenTid.has(e.turnId)) continue;
+      if (e.groupKey && curKey && e.groupKey !== curKey) continue;
       const nd = byId.get(e.turnId);
       if (nd && nd.x !== undefined) {
         seenTid.add(e.turnId);
@@ -1756,6 +2158,7 @@ function renderTree() {
     elEdges.innerHTML = paths.join('') + ports.join('') + tracePaths.join('') + traceDots.join('');
   }
   state.lastNodes = nodes;
+  renderKnowledgeCards();
   syncMinCardsToolbarBtn();
 
   const cur = nodes.find(n => n.current) || nodes[nodes.length - 1];
@@ -1791,15 +2194,22 @@ function focusNode(n) {
 
 function fitAll() {
   const nodes = state.lastNodes;
-  if (!nodes || !nodes.length) return;
+  const kBoxes = state.knowledgeBoxes || [];
+  if ((!nodes || !nodes.length) && !kBoxes.length) return;
   const c = $('canvas').getBoundingClientRect();
   if (c.width < 60 || c.height < 60) return;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const n of nodes) {
+  for (const n of (nodes || [])) {
     minX = Math.min(minX, n.x);
     minY = Math.min(minY, n.y);
     maxX = Math.max(maxX, n.x + (n.w || NODE_W));
     maxY = Math.max(maxY, n.y + (n.h || 72));
+  }
+  for (const kb of kBoxes) {
+    minX = Math.min(minX, kb.x);
+    minY = Math.min(minY, kb.y);
+    maxX = Math.max(maxX, kb.x + kb.w);
+    maxY = Math.max(maxY, kb.y + kb.h);
   }
   const padX = 48, padY = 44;
   const bw = Math.max(1, maxX - minX);
@@ -1823,27 +2233,226 @@ function zoomBy(factor) {
   applyView();
 }
 
+function pulseTermActiveNode(turnId) {
+  if (!turnId) return;
+  const rec = nodeDomCache.get(turnId);
+  if (!rec || !rec.el) return;
+  rec.el.classList.remove('term-ping');
+  void rec.el.offsetWidth;
+  rec.el.classList.add('term-ping');
+}
+
 // ---------- 在內嵌終端機開啟／分岔 ----------
 async function openTerminalAt({ from, branch = false, auto = false } = {}) {
   if (!state.current) { if (!auto) toast('請先選擇左側對話，或按「新對話」'); return; }
   const groupKey = state.current.key;
   const { cols, rows } = window.TermPanel.estimateSize();
+  const pendingKey = (!auto && from) ? `pending:${groupKey}:${from}:${branch ? 'branch' : 'resume'}` : '';
+  const snapshotBaseChildren = () => {
+    const s = new Set();
+    if (state.tree && Array.isArray(state.tree.turns)) {
+      for (const t of state.tree.turns) {
+        if (t.parent === from && t.kind !== 'subagent' && !isSideCardKind(t.kind)) s.add(t.id);
+      }
+    }
+    return s;
+  };
+  if (pendingKey) {
+    // 立即於畫布彈出「接續／新分支」預覽節點，並確保父節點展開
+    state.collapsed.delete(from);
+    state.resumedTarget = { groupKey, turnId: from, sessionId: '', termId: '', pending: true };
+    const existingChildren = snapshotBaseChildren();
+    state.termPreviews.set(pendingKey, {
+      id: `ghost-${branch ? 'branch' : 'resume'}-${from}`,
+      groupKey,
+      parentTurnId: from,
+      mode: branch ? 'branch' : 'resume',
+      sessionId: '',
+      termId: '',
+      baseChildren: existingChildren,
+    });
+    state.lastTreeVisualSig = '';
+    renderTree();
+  }
   try {
     const d = await post(groupUrl('open'), { from, branch, auto, cols, rows });
-    if (!state.current || state.current.key !== groupKey) return;
+    if (!state.current || state.current.key !== groupKey) {
+      if (pendingKey) state.termPreviews.delete(pendingKey);
+      return;
+    }
     if (d.skipped) {
+      if (pendingKey) state.termPreviews.delete(pendingKey);
+      if (!auto) {
+        state.resumedTarget = null;
+        state.lastTreeVisualSig = '';
+        renderTree();
+      }
       if (d.reason === 'external') toast('這個 session 正在外部終端機開著，若要從這裡接續請點「接續」建立分岔', 4000);
       return;
     }
-    if (d.term) window.TermPanel.openOrFocus(d.term, { focus: !auto });
+    let previewId = '';
+    if (d.term) {
+      state.activeTerm = { ...d.term };
+      if (!auto && from) {
+        const finalMode = (branch || d.forked) ? 'branch' : 'resume';
+        const prevPv = pendingKey ? state.termPreviews.get(pendingKey) : null;
+        if (pendingKey) state.termPreviews.delete(pendingKey);
+        const termKey = d.term.id || `term:${from}`;
+        previewId = `ghost-${termKey}`;
+        state.termPreviews.set(termKey, {
+          id: previewId,
+          groupKey,
+          parentTurnId: from,
+          mode: finalMode,
+          sessionId: d.term.sessionId || '',
+          termId: d.term.id || '',
+          baseChildren: (prevPv && prevPv.baseChildren) || snapshotBaseChildren(),
+        });
+        state.resumedTarget = {
+          groupKey,
+          turnId: from,
+          sessionId: d.term.sessionId || '',
+          termId: d.term.id || '',
+          pending: false,
+        };
+      }
+      window.TermPanel.openOrFocus(d.term, { focus: !auto });
+    }
     state.followLive = true;
+    state.lastTreeVisualSig = '';
+    renderTree();
+    renderTermContextBar();
+    if (!auto) {
+      const ghostNode = previewId ? state.lastNodes.find(n => n.id === previewId) : null;
+      const activeNodeId = resolveTermActiveNodeId(state.tree) || from;
+      const focusTarget = ghostNode || (activeNodeId ? state.lastNodes.find(n => n.id === activeNodeId) : null);
+      if (focusTarget) focusNode(focusTarget);
+      pulseTermActiveNode(activeNodeId);
+    }
     if (d.forked) {
       toast(d.reason === 'external'
         ? '這個 session 正在外部終端機開著，為避免兩邊同時寫入，已自動分岔成新 session 並在下方開啟'
         : '已從這個節點複製出新分支，直接在下方終端機輸入即可', 4500);
     }
   } catch (err) {
-    if (!auto) toast('開啟終端機失敗：' + err.message, 5000);
+    if (pendingKey) state.termPreviews.delete(pendingKey);
+    if (!auto) {
+      state.resumedTarget = null;
+      state.lastTreeVisualSig = '';
+      renderTree();
+      toast('開啟終端機失敗：' + err.message, 5000);
+    }
+  }
+}
+
+let pendingDeleteTurnId = null;
+
+function isConvTurn(t) {
+  return !!(t && (t.kind === 'prompt' || t.kind === 'command' || t.kind === 'compact'));
+}
+
+function collectConvSubtreeIds(turnId) {
+  const out = new Set();
+  if (!state.tree || !Array.isArray(state.tree.turns) || !turnId) return out;
+  const childrenByParent = new Map();
+  for (const t of state.tree.turns) {
+    if (!isConvTurn(t) || !t.parent) continue;
+    if (!childrenByParent.has(t.parent)) childrenByParent.set(t.parent, []);
+    childrenByParent.get(t.parent).push(t.id);
+  }
+  const stack = [turnId];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (out.has(cur)) continue;
+    out.add(cur);
+    for (const kid of (childrenByParent.get(cur) || [])) stack.push(kid);
+  }
+  return out;
+}
+
+function canDeleteTurn(turnId) {
+  if (!state.tree || state.tree.canBranch === false || !Array.isArray(state.tree.turns)) return false;
+  const target = findTurn(turnId);
+  if (!isConvTurn(target)) return false;
+  const totalConv = state.tree.turns.filter(isConvTurn).length;
+  const sub = collectConvSubtreeIds(turnId);
+  return totalConv > sub.size;
+}
+
+function openDeleteTurnDialog(turnId) {
+  if (!state.current || !state.tree || !canDeleteTurn(turnId)) {
+    toast('無法刪除這個節點（不能刪除整個對話的最後一個根回合）', 3200);
+    return;
+  }
+  const dlg = $('deleteTurnDialog');
+  if (!dlg) return;
+  pendingDeleteTurnId = turnId;
+  const subIds = collectConvSubtreeIds(turnId);
+  const title = turnDisplayTitle(turnId, turnId);
+  const curKey = state.current.key;
+  const { slots } = getMemoryState();
+  let linkedMemCount = 0;
+  for (const s of slots) {
+    for (const e of (s.working || [])) {
+      if (e && e.turnId && subIds.has(e.turnId) && (!e.groupKey || e.groupKey === curKey)) {
+        linkedMemCount++;
+      }
+    }
+  }
+  const hasLiveTerm = state.tree.turns.some(t => subIds.has(t.id) && Array.isArray(t.leaves)
+    && t.leaves.some(sid => state.tree.status[sid] && state.tree.status[sid].alive));
+
+  $('delTurnTarget').textContent = title.slice(0, 140);
+  const bullets = [];
+  if (subIds.size === 1) {
+    bullets.push('將永久移除 <b>1 個對話回合</b>（含回覆、工具呼叫與對話記憶）。');
+  } else {
+    bullets.push(`將一併移除此節點與其後續分支共 <b>${subIds.size} 個對話回合</b>（含回覆與對話記憶）。`);
+  }
+  if (linkedMemCount > 0) {
+    bullets.push(`包含 <b>${linkedMemCount} 筆</b>關聯的暫存記憶條目（可透過下方勾選決定是否一併清除）。`);
+  }
+  if (hasLiveTerm) {
+    bullets.push('偵測到執行中的終端機，刪除後將自動重載或關閉分頁，讓 AI 記憶同步清除此段落。');
+  }
+  $('delTurnImpact').innerHTML = `<ul>${bullets.map(b => `<li>${b}</li>`).join('')}</ul>`;
+  $('delTurnCleanMeta').checked = true;
+  $('delTurnConfirm').disabled = false;
+  dlg.showModal();
+}
+
+async function confirmDeleteTurn() {
+  const turnId = pendingDeleteTurnId;
+  const dlg = $('deleteTurnDialog');
+  if (!turnId || !state.current) return;
+  const cleanMeta = $('delTurnCleanMeta').checked;
+  const confirmBtn = $('delTurnConfirm');
+  confirmBtn.disabled = true;
+  try {
+    const res = await post(groupUrl('delete-turn'), { turnId, cleanMeta });
+    if (dlg && dlg.open) dlg.close();
+    pendingDeleteTurnId = null;
+    const deletedSet = new Set((res && res.deletedTurnIds) || [turnId]);
+    for (const [k, pv] of [...state.termPreviews.entries()]) {
+      if (deletedSet.has(pv.parentTurnId)) state.termPreviews.delete(k);
+    }
+    if (state.selected && deletedSet.has(state.selected)) {
+      closeDetail();
+    }
+    if (res && res.memory) applyLocalMemory(res.memory);
+    if (window.TermPanel && typeof window.TermPanel.syncFromServer === 'function') {
+      await window.TermPanel.syncFromServer();
+    }
+    loadGroups();
+    const n = deletedSet.size;
+    const extra = [];
+    if (res && res.removedMemories) extra.push(`清 ${res.removedMemories} 筆暫存`);
+    if (res && res.restartedTerms && res.restartedTerms.length) extra.push('已重載終端機記憶');
+    if (res && res.closedTerms && res.closedTerms.length) extra.push('已關閉對應分岔終端');
+    toast(`已刪除 ${n} 個節點與對話記憶${extra.length ? `（${extra.join('、')}）` : ''}`, 3600);
+  } catch (err) {
+    confirmBtn.disabled = false;
+    toast('刪除節點失敗：' + err.message, 4500);
   }
 }
 
@@ -1968,7 +2577,40 @@ $('nodes').addEventListener('click', (e) => {
     return;
   }
   const id = el.dataset.id;
+  const knowJumpChip = e.target.closest('[data-know-jump-card]');
+  if (knowJumpChip) {
+    e.stopPropagation();
+    jumpToKnowledgeFromTurn(knowJumpChip.dataset.knowJumpCard, knowJumpChip.dataset.knowFromTurn || id);
+    return;
+  }
   const act = e.target.closest('[data-act]');
+  if (act && act.dataset.act === 'ghost-dismiss') {
+    e.stopPropagation();
+    const gKey = act.dataset.ghostKey;
+    const gTermId = act.dataset.ghostTerm;
+    if (gKey) state.termPreviews.delete(gKey);
+    if (gTermId && window.TermPanel && typeof window.TermPanel.closeById === 'function') {
+      // 同步關閉對應的 CLI 分頁；若還有上一個分頁則自動退回並亮起其節點，否則顯示空白提示
+      window.TermPanel.closeById(gTermId);
+    }
+    state.lastTreeVisualSig = '';
+    renderTree();
+    renderTermContextBar();
+    return;
+  }
+  if (el.classList.contains('ghost')) {
+    e.stopPropagation();
+    const ghostNode = state.lastNodes.find(n => n.id === id);
+    if (ghostNode && ghostNode.ghostTermId && window.TermPanel) {
+      window.TermPanel.focusById(ghostNode.ghostTermId, { focus: true, notifyParent: false });
+      const activeMeta = window.TermPanel.getActiveMeta ? window.TermPanel.getActiveMeta() : null;
+      if (activeMeta) state.activeTerm = activeMeta;
+      state.lastTreeVisualSig = '';
+      renderTree();
+      renderTermContextBar();
+    }
+    return;
+  }
   if (act && act.dataset.act === 'toggle-min') {
     e.stopPropagation();
     toggleCardMinimized(id);
@@ -1976,6 +2618,11 @@ $('nodes').addEventListener('click', (e) => {
   }
   if (act && act.dataset.act === 'resume') { openTerminalAt({ from: id, branch: false }); return; }
   if (act && act.dataset.act === 'branch') { openTerminalAt({ from: id, branch: true }); return; }
+  if (act && act.dataset.act === 'delete-turn') {
+    e.stopPropagation();
+    openDeleteTurnDialog(id);
+    return;
+  }
   if (act && act.dataset.act === 'summarize') {
     e.stopPropagation();
     triggerSummary(id);
@@ -1984,6 +2631,16 @@ $('nodes').addEventListener('click', (e) => {
   if (act && act.dataset.act === 'mem-extract') {
     e.stopPropagation();
     triggerMemoryExtract(id);
+    return;
+  }
+  if (act && act.dataset.act === 'mem-extract-pick') {
+    e.stopPropagation();
+    openMemTargetMenu(act, { kind: 'extract', turnId: id });
+    return;
+  }
+  if (act && act.dataset.act === 'know-link') {
+    e.stopPropagation();
+    openKnowNodeMenu(act, id);
     return;
   }
   if (act && act.dataset.act === 'syn-paste') {
@@ -2074,11 +2731,28 @@ $('nodes').addEventListener('error', (e) => {
 $('detailBranchBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') openTerminalAt({ from: state.selected, branch: true });
 });
+$('detailDeleteTurnBtn').addEventListener('click', () => {
+  if (state.selected && state.selected !== 'root') openDeleteTurnDialog(state.selected);
+});
+$('delTurnCancel').addEventListener('click', () => {
+  pendingDeleteTurnId = null;
+  $('deleteTurnDialog').close();
+});
+$('deleteTurnForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  confirmDeleteTurn();
+});
 $('detailSummarizeBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') triggerSummary(state.selected);
 });
 $('detailMemExtractBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') triggerMemoryExtract(state.selected);
+});
+$('detailMemPickBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.selected && state.selected !== 'root') {
+    openMemTargetMenu($('detailMemPickBtn'), { kind: 'extract', turnId: state.selected });
+  }
 });
 $('toggleMinCardsBtn').addEventListener('click', () => {
   if (!state.tree || !Array.isArray(state.tree.turns)) return;
@@ -2145,7 +2819,7 @@ function scheduleView() {
 
 let drag = null, dragMoved = false;
 elCanvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .new-session-overlay, button')) return;
+  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .new-session-overlay, .know-hud, .mem-hud, .know-focus-pill, .know-link-hit, .know-link-dot, button')) return;
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
 });
@@ -2170,7 +2844,7 @@ window.addEventListener('pointerup', () => {
   setTimeout(() => { dragMoved = false; }, 0);
 });
 elCanvas.addEventListener('wheel', (e) => {
-  if (state.pendingNew) return;
+  if (state.pendingNew || e.target.closest('.know-hud-card, .mem-hud-card')) return;
   e.preventDefault();
   state.followLive = false;
   if (e.ctrlKey || e.metaKey) {
@@ -2257,6 +2931,14 @@ function followSelectionTo(id) {
 }
 
 async function selectTurn(id, { ensure = true } = {}) {
+  state.selectedKnowledgeId = null;
+  state.selectedKnowledgeRelFile = '';
+  if (state.knowledgeFocus.active) {
+    state.knowledgeFocus = { ...state.knowledgeFocus, active: false, cardId: null };
+    updateKnowledgeFocusUi();
+  }
+  $('annot').classList.remove('hidden');
+  document.querySelectorAll('.kcard.sel').forEach(el => el.classList.remove('sel'));
   const el = highlightNode(id);
   if (isNarrow()) $('side').classList.add('hidden');
   $('detail').classList.remove('hidden');
@@ -2270,9 +2952,11 @@ async function selectTurn(id, { ensure = true } = {}) {
   const isSyn = !!(turn && turn.kind === 'synthesis');
   const isSideOnly = isSub || isDiag || isArt || isSum || isSyn;
   $('detailBranchBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canBranch);
+  $('detailDeleteTurnBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canDeleteTurn(id));
   $('detailSummarizeBtn').classList.toggle('hidden', id === 'root' || isSideOnly);
-  $('detailMemExtractBtn').classList.toggle('hidden', id === 'root' || isSideOnly);
+  $('detailMemGroup').classList.toggle('hidden', id === 'root' || isSideOnly);
   hideSelMemPopup();
+  renderTermContextBar();
   if (ensure && el && !isNarrow()) ensureVisible(el);
   renderedDetail = { id: null, headerSig: '', itemSigs: [] };
   lastSideCardRefreshSig = sideCardTreeSig(turn);
@@ -2359,7 +3043,7 @@ async function loadDetail(id, scrollTop) {
       </details>` : '';
     body.innerHTML = `<div class="detail-synthesis">
       <div class="detail-diag-bar">
-        <span class="syn-badge">定案總結 · ${srcTag}</span>
+        <span class="syn-badge">定案總結 · ${srcTag}${d.synthesisSlotName ? ` · ${esc(d.synthesisSlotName)}` : ''}</span>
         <div class="detail-diag-acts">
           ${(!isGen && !isErr) ? `<button type="button" class="mini primary-soft btn-ico" data-syn-paste="${esc(d.id)}" title="貼入下方終端機輸入框（不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>` : ''}
           ${(!isGen && !isErr) ? `<button type="button" class="mini btn-ico" data-syn-copy="${esc(d.id)}" title="複製定案為 Markdown">${ico('copy', 'ico-xs')}<span>複製 MD</span></button>` : ''}
@@ -2761,6 +3445,11 @@ function closeDetail() {
   annState.id = null;
   $('detail').classList.add('hidden');
   state.selected = null;
+  state.selectedKnowledgeId = null;
+  state.selectedKnowledgeRelFile = '';
+  $('annot').classList.remove('hidden');
+  document.querySelectorAll('.kcard.sel').forEach(el => el.classList.remove('sel'));
+  renderTermContextBar();
   detailSig = '';
   lastSideCardRefreshSig = '';
   renderedDetail = { id: null, headerSig: '', itemSigs: [] };
@@ -3518,31 +4207,81 @@ async function watchNewSession({ sessionId, agySince, shellSince, termId }) {
   }
 }
 
-// ---------- 跨節點暫存記憶區（Working Memory）與最終定案總結（Synthesis） ----------
+// ---------- 跨對話／跨節點多暫存記憶區（Working Memory Slots）與最終定案總結（Synthesis） ----------
 const MEM_STATUS_META = {
   tentative: { label: '暫定', next: 'decided' },
   decided: { label: '定案', next: 'discarded' },
   discarded: { label: '作廢', next: 'tentative' },
 };
 const MEM_ORIGIN_LABEL = { ai: 'AI', selection: '反白', manual: '手記' };
-let pendingSelCapture = null; // { turnId, turnLabel, text }
+let pendingSelCapture = null; // { groupKey, groupTitle, turnId, turnLabel, text }
+let pendingMemTargetIntent = null; // { kind: 'extract'|'selection'|'move', ... }
+
+const memoryApiUrl = () => (state.current ? groupUrl('memory') : '/api/memory');
+
+async function loadGlobalMemory() {
+  try {
+    const r = await fetch('/api/memory', { cache: 'no-store' });
+    if (!r.ok) return;
+    const mem = await r.json();
+    if (mem && Array.isArray(mem.slots)) {
+      if (state.tree && state.tree.memory) {
+        state.memory = {
+          ...mem,
+          syntheses: state.tree.memory.syntheses || [],
+          synthesizing: state.tree.memory.synthesizing || null,
+        };
+        state.tree.memory = state.memory;
+      } else {
+        state.memory = mem;
+      }
+      state.lastMemHudSig = '';
+      renderMemoryHud();
+    }
+  } catch { /* ignore */ }
+}
 
 function getMemoryState() {
-  const m = state.tree && state.tree.memory;
-  return {
+  const m = state.memory || (state.tree && state.tree.memory) || null;
+  const rawSlots = (m && Array.isArray(m.slots) && m.slots.length) ? m.slots : null;
+  const slots = rawSlots || [{
+    id: 'slot-default',
+    name: '預設暫存區',
     working: (m && Array.isArray(m.working)) ? m.working : [],
     extracting: (m && Array.isArray(m.extracting)) ? m.extracting : [],
-    syntheses: (m && Array.isArray(m.syntheses)) ? m.syntheses : [],
-    synthesizing: (m && m.synthesizing) || null,
+  }];
+  const activeSlot = slots.find(s => m && s.id === m.activeSlotId) || slots[0];
+  const working = Array.isArray(activeSlot.working) ? activeSlot.working : [];
+  const extracting = Array.isArray(activeSlot.extracting) ? activeSlot.extracting : [];
+  const allExtracting = slots.some(s => Array.isArray(s.extracting) && s.extracting.some(j => j.status === 'generating'));
+  const synSource = (state.tree && state.tree.memory) || m;
+  return {
+    activeSlotId: activeSlot.id,
+    activeSlot,
+    slots,
+    working,
+    extracting,
+    allExtracting,
+    syntheses: (synSource && Array.isArray(synSource.syntheses)) ? synSource.syntheses : [],
+    synthesizing: (synSource && synSource.synthesizing) || null,
   };
 }
 
+function findSlotName(slotId) {
+  const { slots, activeSlot } = getMemoryState();
+  const hit = slotId ? slots.find(s => s.id === slotId) : activeSlot;
+  return (hit && hit.name) || '預設暫存區';
+}
+
 function applyLocalMemory(mem) {
-  if (!state.tree || !mem) return;
-  state.tree.memory = mem;
-  state.lastTreeVisualSig = '';
+  if (!mem) return;
+  state.memory = mem;
+  if (state.tree) {
+    state.tree.memory = mem;
+    state.lastTreeVisualSig = '';
+    renderTree();
+  }
   state.lastMemHudSig = '';
-  renderTree();
   renderMemoryHud();
 }
 
@@ -3554,6 +4293,7 @@ function setMemOpen(next) {
   if (hud) hud.classList.toggle('is-open', state.memOpen);
   if (card) card.classList.toggle('hidden', !state.memOpen);
   if (toggle) toggle.setAttribute('aria-expanded', String(state.memOpen));
+  if (!state.memOpen) closeSlotEditor();
 }
 
 function highlightCanvasNodes(ids) {
@@ -3576,13 +4316,15 @@ function resolveCurrentAnchorTurn() {
   return null;
 }
 
-function formatWorkingMarkdown(entries) {
+function formatWorkingMarkdown(entries, slotName = '') {
   const active = (entries || []).filter(e => e && e.text && e.status !== 'discarded');
   if (!active.length) return '';
-  const lines = ['以下是目前跨節點累積的暫存定義：'];
+  const heading = slotName ? `以下是暫存區「${slotName}」累積的暫存定義：` : '以下是目前累積的暫存定義：';
+  const lines = [heading];
   active.forEach((e, i) => {
     const st = e.status === 'decided' ? '已定案' : '暫定';
-    lines.push(`${i + 1}. [${st}] ${e.text}`);
+    const src = e.groupTitle ? `（${e.groupTitle}）` : '';
+    lines.push(`${i + 1}. [${st}]${src} ${e.text}`);
   });
   return lines.join('\n');
 }
@@ -3641,30 +4383,188 @@ async function copySynthesisMarkdown(synId) {
   }
 }
 
+function openSlotEditor(mode) {
+  const editor = $('memSlotEditor');
+  const input = $('memSlotNameInput');
+  if (!editor || !input) return;
+  const { activeSlot } = getMemoryState();
+  state.memSlotEditorMode = mode;
+  editor.classList.remove('hidden');
+  if (mode === 'rename') {
+    input.value = activeSlot.name || '';
+    input.placeholder = '輸入新的暫存區名稱…';
+    $('memSlotEditorOk').textContent = '改名';
+  } else {
+    input.value = '';
+    input.placeholder = '新暫存區名稱（留空自動命名）…';
+    $('memSlotEditorOk').textContent = '新增';
+  }
+  setMemOpen(true);
+  input.focus();
+  input.select();
+}
+
+function closeSlotEditor() {
+  state.memSlotEditorMode = null;
+  const editor = $('memSlotEditor');
+  if (editor) editor.classList.add('hidden');
+}
+
+function closeMemTargetMenu() {
+  pendingMemTargetIntent = null;
+  const menu = $('memTargetMenu');
+  if (menu) menu.classList.add('hidden');
+  const newBtn = $('memTargetNewBtn');
+  const newForm = $('memTargetNewForm');
+  if (newBtn) newBtn.classList.remove('hidden');
+  if (newForm) newForm.classList.add('hidden');
+}
+
+function openMemTargetMenu(anchorEl, intent) {
+  const menu = $('memTargetMenu');
+  const listEl = $('memTargetList');
+  if (!menu || !listEl || !intent) return;
+  pendingMemTargetIntent = intent;
+  const isMove = intent.kind === 'move';
+  const { slots, activeSlotId } = getMemoryState();
+  const currentId = isMove ? (intent.fromSlotId || activeSlotId) : activeSlotId;
+
+  $('memTargetMenuHead').textContent = isMove ? '移至哪個暫存區？' : '存入哪個暫存區？';
+  $('memTargetNewBtn').textContent = isMove ? '＋ 新增暫存區並移入…' : '＋ 新增暫存區並存入…';
+  $('memTargetNewSubmit').textContent = isMove ? '移入' : '存入';
+  $('memTargetNewBtn').classList.remove('hidden');
+  $('memTargetNewForm').classList.add('hidden');
+  $('memTargetNewInput').value = '';
+
+  listEl.innerHTML = slots.map(s => {
+    const cnt = Array.isArray(s.working) ? s.working.filter(e => e && e.status !== 'discarded').length : 0;
+    const isCur = s.id === currentId;
+    const disabled = isMove && isCur;
+    return `<button type="button" class="mem-target-item${isCur ? ' is-active' : ''}" role="menuitem" data-pick-slot="${esc(s.id)}"${disabled ? ' disabled' : ''}>
+      <span class="mem-target-item-chk">${isCur ? ico('check', 'ico-xs') : ''}</span>
+      <span class="mem-target-item-name">${esc(s.name)}</span>
+      <span class="mem-target-item-cnt">${cnt} 筆</span>
+    </button>`;
+  }).join('');
+
+  menu.classList.remove('hidden');
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: 16, bottom: 60, right: 200, top: 20 };
+  const mw = menu.offsetWidth || 236;
+  const mh = menu.offsetHeight || 200;
+  let left = rect.left;
+  if (left + mw > window.innerWidth - 10) left = Math.max(10, rect.right - mw);
+  left = Math.max(10, Math.min(left, window.innerWidth - mw - 10));
+  let top = rect.bottom + 6;
+  if (top + mh > window.innerHeight - 10) {
+    top = Math.max(10, rect.top - mh - 6);
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+async function executeMemTargetIntent({ slotId = '', newSlotName = '' } = {}) {
+  const intent = pendingMemTargetIntent;
+  closeMemTargetMenu();
+  if (!intent) return;
+  if (intent.kind === 'extract') {
+    await triggerMemoryExtract(intent.turnId, { slotId, newSlotName });
+  } else if (intent.kind === 'selection') {
+    const cap = intent.cap;
+    if (!cap) return;
+    await addMemoryEntry({
+      turnId: cap.turnId,
+      turnLabel: cap.turnLabel,
+      text: cap.text,
+      origin: 'selection',
+      slotId,
+      newSlotName,
+      activate: true,
+    });
+  } else if (intent.kind === 'move') {
+    await moveMemoryEntry(intent.entryId, {
+      fromSlotId: intent.fromSlotId,
+      targetSlotId: slotId,
+      newSlotName,
+    });
+  }
+}
+
+function jumpToMemorySource(turnId, groupKey) {
+  const curKey = (state.current && state.current.key) || '';
+  if (!groupKey || groupKey === curKey) {
+    if (!turnId) return;
+    const node = state.lastNodes.find(n => n.id === turnId);
+    if (node) focusNode(node);
+    if (findTurn(turnId)) selectTurn(turnId);
+    return;
+  }
+  const targetGroup = state.groups.find(g => g.key === groupKey);
+  if (!targetGroup) {
+    toast('找不到來源對話（可能已被移除）', 2800);
+    return;
+  }
+  state.pendingMemJump = { groupKey, turnId: turnId || '' };
+  openGroup(targetGroup, { autoTerm: false });
+  toast(`已切換至來源對話「${targetGroup.title}」`, 2200);
+}
+
 function renderMemoryHud() {
   const hud = $('memHud');
   if (!hud) return;
-  if (!state.current || !state.tree) {
+  if (!state.memory && !state.current && !state.tree) {
     hud.classList.add('hidden');
     return;
   }
   hud.classList.remove('hidden');
-  const { working, extracting, synthesizing } = getMemoryState();
+  const { activeSlotId, activeSlot, slots, working, extracting, allExtracting, synthesizing } = getMemoryState();
   const activeCount = working.filter(e => e && e.status !== 'discarded').length;
-  const isBusy = extracting.some(j => j.status === 'generating') || !!(synthesizing && synthesizing.status === 'generating');
+  const isBusy = allExtracting || !!(synthesizing && synthesizing.status === 'generating');
 
   const toggle = $('memHudToggle');
   toggle.classList.toggle('has-items', activeCount > 0);
+  const pillLbl = $('memPillLabel');
+  if (pillLbl) {
+    pillLbl.textContent = (slots.length > 1 || activeSlot.name !== '預設暫存區')
+      ? activeSlot.name
+      : '暫存記憶';
+  }
   $('memHudCount').textContent = String(activeCount);
   $('memHudBusy').classList.toggle('hidden', !isBusy);
   $('memCardCount').textContent = `${activeCount} 筆`;
 
+  const addInput = $('memAddInput');
+  if (addInput) {
+    addInput.placeholder = slots.length > 1
+      ? `補充至「${activeSlot.name}」，按 Enter 收錄…`
+      : '補充暫時定義，按 Enter 收錄…';
+  }
+  const detBtn = $('detailMemExtractBtn');
+  if (detBtn) {
+    detBtn.title = `讓 AI 擷取這個節點的重點與暫時定義，加入「${activeSlot.name}」`;
+  }
+  const selLbl = $('selMemSaveLbl');
+  if (selLbl) {
+    selLbl.textContent = slots.length > 1
+      ? `＋ 收入「${activeSlot.name.slice(0, 10)}」`
+      : '＋ 收入暫存';
+  }
+
+  const delSlotBtn = $('memSlotDeleteBtn');
+  if (delSlotBtn) {
+    delSlotBtn.disabled = slots.length <= 1;
+    delSlotBtn.title = slots.length <= 1 ? '至少需保留一個暫存區' : `刪除暫存區「${activeSlot.name}」`;
+  }
+
   const traceBtn = $('memTraceBtn');
+  traceBtn.disabled = !state.current || !state.tree;
   traceBtn.setAttribute('aria-pressed', String(state.memShowTrace));
   $('memClearBtn').disabled = working.length === 0 && extracting.length === 0;
   const synthBtn = $('memSynthBtn');
   const isSynthGen = !!(synthesizing && synthesizing.status === 'generating');
-  synthBtn.disabled = activeCount === 0 || isSynthGen;
+  synthBtn.disabled = !state.current || activeCount === 0 || isSynthGen;
+  synthBtn.title = !state.current
+    ? '請先開啟任一對話，定案總結卡將釘在該對話畫布上'
+    : `讓 AI 依時間序整合「${activeSlot.name}」所有暫存定義，產出畫布定案總結卡`;
   synthBtn.querySelector('span').textContent = isSynthGen ? '彙整中…' : 'AI 彙整總結';
   $('memPasteWorkingBtn').disabled = activeCount === 0;
   $('memSynthPrompt').classList.toggle('hidden', activeCount === 0);
@@ -3674,36 +4574,76 @@ function renderMemoryHud() {
   }
   state.memEditingId = null;
 
+  const curGroupKey = (state.current && state.current.key) || '';
   const sig = JSON.stringify({
-    w: working.map(e => [e.id, e.turnId, e.turnLabel, e.text, e.status, e.origin]),
-    ex: extracting.map(j => [j.id, j.turnId, j.turnLabel, j.status, j.error]),
+    ck: curGroupKey,
+    aid: activeSlotId,
+    sl: slots.map(s => [
+      s.id,
+      s.name,
+      Array.isArray(s.working) ? s.working.filter(e => e && e.status !== 'discarded').length : 0,
+      Array.isArray(s.extracting) && s.extracting.some(j => j.status === 'generating') ? 1 : 0,
+    ]),
+    w: working.map(e => [e.id, e.groupKey, e.groupTitle, e.turnId, e.turnLabel, e.text, e.status, e.origin]),
+    ex: extracting.map(j => [j.id, j.groupKey, j.turnId, j.turnLabel, j.status, j.error]),
   });
   if (sig === state.lastMemHudSig) return;
   state.lastMemHudSig = sig;
 
+  const tabsEl = $('memSlotTabs');
+  if (tabsEl) {
+    tabsEl.innerHTML = slots.map(s => {
+      const cnt = Array.isArray(s.working) ? s.working.filter(e => e && e.status !== 'discarded').length : 0;
+      const busy = Array.isArray(s.extracting) && s.extracting.some(j => j.status === 'generating');
+      const isAct = s.id === activeSlotId;
+      return `<button type="button" role="tab" class="mem-slot-tab${isAct ? ' is-active' : ''}" aria-selected="${isAct}" data-slot-id="${esc(s.id)}" title="${esc(s.name)}（${cnt} 筆，雙擊可改名）">
+        <span class="mem-slot-tab-name">${esc(s.name)}</span>
+        <span class="mem-slot-tab-cnt">${cnt}</span>
+        ${busy ? '<span class="mem-slot-tab-busy" aria-hidden="true"></span>' : ''}
+      </button>`;
+    }).join('');
+  }
+
   const listEl = $('memHudList');
   if (!working.length && !extracting.length) {
     listEl.innerHTML = `<div class="mem-empty">
-      尚未收錄暫時定義。<br>
-      可點節點的 <b>AI 暫存</b> 自動擷取重點、在右側<b>反白文字</b>收錄，或在下方直接輸入。
+      暫存區「<b>${esc(activeSlot.name)}</b>」尚無條目。<br>
+      可跨對話點節點的 <b>AI 暫存</b>、在右側<b>反白文字</b>收錄，或在下方直接輸入。
     </div>`;
     return;
   }
 
+  const canMove = slots.length > 1;
   const rows = working.map((e, idx) => {
     const st = MEM_STATUS_META[e.status] || MEM_STATUS_META.tentative;
     const orig = MEM_ORIGIN_LABEL[e.origin] || '手記';
-    const turn = e.turnId ? findTurn(e.turnId) : null;
+    const isOtherSess = !!(e.groupKey && curGroupKey && e.groupKey !== curGroupKey) || !!(e.groupKey && !curGroupKey);
+    const turn = (!isOtherSess && e.turnId) ? findTurn(e.turnId) : null;
     const srcLabel = (turn && ((turn.ann && turn.ann.title) || turn.text)) || e.turnLabel || '';
-    const idxTag = e.turnId
-      ? `<button type="button" class="mem-idx-chip" data-mem-jump="${esc(e.turnId)}" title="跳至來源節點">M${idx + 1}</button>`
+    const otherGroup = isOtherSess ? state.groups.find(g => g.key === e.groupKey) : null;
+    const sessTitle = (otherGroup && otherGroup.title) || e.groupTitle || (isOtherSess ? '其他對話' : '');
+    const canJump = Boolean(e.turnId || isOtherSess);
+    const jumpTitle = isOtherSess
+      ? `切換至「${sessTitle}」並跳至來源節點`
+      : '跳至來源節點';
+    const idxTag = canJump
+      ? `<button type="button" class="mem-idx-chip" data-mem-jump="${esc(e.turnId || '')}" data-mem-group="${esc(e.groupKey || '')}" title="${esc(jumpTitle)}">M${idx + 1}</button>`
       : `<span class="mem-idx-chip no-turn">M${idx + 1}</span>`;
-    return `<div class="mem-item st-${esc(e.status || 'tentative')}" data-mem-id="${esc(e.id)}" data-mem-turn="${esc(e.turnId || '')}">
+    const sessBadge = isOtherSess
+      ? `<span class="mem-sess-badge" title="來自其他對話：${esc(sessTitle)}">${esc(sessTitle)}</span>`
+      : '';
+    const moveBtn = canMove
+      ? `<button type="button" class="mem-move-btn" data-mem-move="${esc(e.id)}" title="移至其他暫存區" aria-label="移至其他暫存區">${ico('folder', 'ico-xs')}</button>`
+      : '';
+    const hoverTurnAttr = (!isOtherSess && e.turnId) ? ` data-mem-turn="${esc(e.turnId)}"` : '';
+    return `<div class="mem-item st-${esc(e.status || 'tentative')}" data-mem-id="${esc(e.id)}"${hoverTurnAttr}>
       <div class="mem-item-top">
         ${idxTag}
+        ${sessBadge}
         <span class="mem-src-lbl" title="${esc(srcLabel)}">${esc(srcLabel || '未關聯節點')}</span>
         <span class="mem-origin">${esc(orig)}</span>
         <button type="button" class="mem-st-btn st-${esc(e.status || 'tentative')}" data-mem-cycle="${esc(e.id)}" title="點擊切換狀態（暫定 → 定案 → 作廢）">${esc(st.label)}</button>
+        ${moveBtn}
         <button type="button" class="mem-del-btn" data-mem-del="${esc(e.id)}" title="移除這筆暫存" aria-label="移除這筆暫存">${ico('x', 'ico-xs')}</button>
       </div>
       <div class="mem-item-text" data-mem-edit="${esc(e.id)}" title="點擊可直接編輯內容">${esc(e.text)}</div>
@@ -3712,7 +4652,8 @@ function renderMemoryHud() {
 
   for (const job of extracting) {
     if (job.status === 'generating') {
-      rows.push(`<div class="mem-item is-extracting" data-mem-turn="${esc(job.turnId || '')}">
+      const hoverAttr = (job.turnId && (!job.groupKey || job.groupKey === curGroupKey)) ? ` data-mem-turn="${esc(job.turnId)}"` : '';
+      rows.push(`<div class="mem-item is-extracting"${hoverAttr}>
         <div class="mem-extract-row">
           <span class="sum-spin">${ico('loader-circle', 'ico-xs')}</span>
           <span>AI 正在擷取「${esc((job.turnLabel || '本回合').slice(0, 20))}」重點…</span>
@@ -3731,15 +4672,105 @@ function renderMemoryHud() {
   listEl.innerHTML = rows.join('');
 }
 
-async function addMemoryEntry({ turnId = '', turnLabel = '', text = '', status = 'tentative', origin = 'manual' } = {}) {
-  if (!state.current) return null;
-  const clean = String(text || '').trim();
+async function createMemorySlot(name = '') {
+  try {
+    const res = await post(memoryApiUrl(), { op: 'slot-create', name: String(name || '').trim(), activate: true });
+    if (res && res.memory) applyLocalMemory(res.memory);
+    const createdName = (res && res.result && res.result.name) || name || '新暫存區';
+    toast(`已新增暫存區「${createdName}」`, 2200);
+    return res && res.result;
+  } catch (err) {
+    toast('新增暫存區失敗：' + err.message, 4000);
+    return null;
+  }
+}
+
+async function renameMemorySlot(slotId, name) {
+  const clean = String(name || '').trim();
   if (!clean) return null;
   try {
-    const res = await post(groupUrl('memory'), { op: 'add', turnId, turnLabel, text: clean, status, origin });
+    const res = await post(memoryApiUrl(), { op: 'slot-rename', id: slotId, name: clean });
+    if (res && res.memory) applyLocalMemory(res.memory);
+    toast(`已將暫存區更名為「${clean}」`, 2200);
+    return res && res.result;
+  } catch (err) {
+    toast('重新命名失敗：' + err.message, 4000);
+    return null;
+  }
+}
+
+async function deleteMemorySlot(slotId) {
+  const oldName = findSlotName(slotId);
+  try {
+    const res = await post(memoryApiUrl(), { op: 'slot-delete', id: slotId });
+    if (res && res.memory) applyLocalMemory(res.memory);
+    toast(`已刪除暫存區「${oldName}」`, 2200);
+  } catch (err) {
+    toast('刪除暫存區失敗：' + err.message, 4000);
+  }
+}
+
+async function activateMemorySlot(slotId) {
+  if (!slotId) return;
+  try {
+    const res = await post(memoryApiUrl(), { op: 'slot-activate', id: slotId });
+    if (res && res.memory) applyLocalMemory(res.memory);
+  } catch (err) {
+    toast('切換暫存區失敗：' + err.message, 3500);
+  }
+}
+
+async function moveMemoryEntry(entryId, { fromSlotId = '', targetSlotId = '', newSlotName = '' } = {}) {
+  if (!entryId) return;
+  try {
+    const res = await post(memoryApiUrl(), {
+      op: 'move',
+      id: entryId,
+      slotId: fromSlotId,
+      targetSlotId,
+      newSlotName,
+      activate: true,
+    });
+    if (res && res.memory) applyLocalMemory(res.memory);
+    const destName = newSlotName || findSlotName(targetSlotId);
+    toast(`已移至暫存區「${destName}」`, 2200);
+  } catch (err) {
+    toast('移動暫存條目失敗：' + err.message, 4000);
+  }
+}
+
+async function addMemoryEntry({
+  turnId = '',
+  turnLabel = '',
+  text = '',
+  status = 'tentative',
+  origin = 'manual',
+  slotId = '',
+  newSlotName = '',
+  activate = true,
+} = {}) {
+  const clean = String(text || '').trim();
+  if (!clean) return null;
+  const groupKey = (state.current && state.current.key) || '';
+  const groupTitle = (state.tree && state.tree.title) || (state.current && state.current.title) || '';
+  try {
+    const res = await post(memoryApiUrl(), {
+      op: 'add',
+      groupKey,
+      groupTitle,
+      turnId,
+      turnLabel,
+      text: clean,
+      status,
+      origin,
+      slotId,
+      newSlotName,
+      activate,
+    });
     if (res && res.memory) applyLocalMemory(res.memory);
     setMemOpen(true);
-    toast(origin === 'selection' ? '已將反白片段收入暫存記憶區' : '已加入暫存記憶區', 2200);
+    const destName = newSlotName || findSlotName(slotId || (res && res.memory && res.memory.activeSlotId));
+    toast(origin === 'selection' ? `已將反白片段收入「${destName}」` : `已加入暫存區「${destName}」`, 2400);
     return res && res.result;
   } catch (err) {
     toast('加入暫存失敗：' + err.message, 4000);
@@ -3747,31 +4778,42 @@ async function addMemoryEntry({ turnId = '', turnLabel = '', text = '', status =
   }
 }
 
-async function triggerMemoryExtract(turnId, { customPrompt = '' } = {}) {
+async function triggerMemoryExtract(turnId, { customPrompt = '', slotId = '', newSlotName = '' } = {}) {
   if (!state.current || !turnId) return;
   setMemOpen(true);
   const srcName = state.current.source === 'agy' ? 'agy' : 'Claude';
-  toast(`正在透過 ${srcName} 擷取本節點重點至暫存記憶區…`, 3800);
+  const targetLabel = newSlotName || findSlotName(slotId);
+  toast(`正在透過 ${srcName} 擷取本節點重點至「${targetLabel}」…`, 3800);
   try {
-    const res = await post(groupUrl('memory-extract'), { turnId, customPrompt });
+    const res = await post(groupUrl('memory-extract'), {
+      turnId,
+      customPrompt,
+      slotId,
+      newSlotName,
+      activate: true,
+    });
     if (res && res.memory) applyLocalMemory(res.memory);
     const cnt = (res && Array.isArray(res.entries)) ? res.entries.length : 1;
-    toast(`AI 已擷取 ${cnt} 筆重點至暫存記憶區`, 2500);
+    const finalName = newSlotName || findSlotName(slotId || (res && res.memory && res.memory.activeSlotId));
+    toast(`AI 已擷取 ${cnt} 筆重點至「${finalName}」`, 2600);
   } catch (err) {
     toast('AI 擷取暫存失敗：' + err.message, 5000);
   }
 }
 
-async function triggerMemorySynthesize({ synthesisId = '', customPrompt = '' } = {}) {
+async function triggerMemorySynthesize({ synthesisId = '', customPrompt = '', slotId = '' } = {}) {
   if (!state.current) return;
+  const { activeSlotId, activeSlot } = getMemoryState();
+  const useSlotId = slotId || activeSlotId;
   const srcName = state.current.source === 'agy' ? 'agy' : 'Claude';
   const promptVal = customPrompt || ($('memSynthPrompt') ? $('memSynthPrompt').value.trim() : '');
   const anchor = resolveCurrentAnchorTurn();
-  toast(`正在透過 ${srcName} 彙整暫存定義並產出定案總結…`, 4500);
+  toast(`正在透過 ${srcName} 彙整「${activeSlot.name}」暫存定義並產出定案總結…`, 4500);
   try {
     const res = await post(groupUrl('memory-synthesize'), {
       anchorTurnId: anchor ? anchor.id : '',
       synthesisId,
+      slotId: useSlotId,
       customPrompt: promptVal,
     });
     if (res && res.memory) applyLocalMemory(res.memory);
@@ -3812,7 +4854,7 @@ async function deleteSynthesis(synId) {
 }
 
 function startInlineEditMem(id, textEl) {
-  const { working } = getMemoryState();
+  const { activeSlotId, working } = getMemoryState();
   const entry = working.find(e => e.id === id);
   if (!entry || !textEl) return;
   state.memEditingId = id;
@@ -3832,9 +4874,9 @@ function startInlineEditMem(id, textEl) {
     const nextText = ta.value.trim();
     state.memEditingId = null;
     state.lastMemHudSig = '';
-    if (saveChange && nextText && nextText !== entry.text && state.current) {
+    if (saveChange && nextText && nextText !== entry.text) {
       try {
-        const res = await post(groupUrl('memory'), { op: 'update', id, text: nextText });
+        const res = await post(memoryApiUrl(), { op: 'update', id, slotId: activeSlotId, text: nextText });
         if (res && res.memory) applyLocalMemory(res.memory);
       } catch (err) {
         toast('更新暫存條目失敗：' + err.message, 3500);
@@ -3890,8 +4932,14 @@ function updateSelMemPopup() {
     return;
   }
   const turnLabel = (turn.ann && turn.ann.title) || turn.text || '';
-  pendingSelCapture = { turnId: turn.id, turnLabel, text: text.slice(0, 2000) };
-  const x = Math.min(window.innerWidth - 76, Math.max(76, rect.left + rect.width / 2));
+  pendingSelCapture = {
+    groupKey: state.current.key,
+    groupTitle: (state.tree && state.tree.title) || state.current.title || '',
+    turnId: turn.id,
+    turnLabel,
+    text: text.slice(0, 2000),
+  };
+  const x = Math.min(window.innerWidth - 110, Math.max(110, rect.left + rect.width / 2));
   const y = Math.max(46, rect.top - 8);
   pop.style.left = x + 'px';
   pop.style.top = y + 'px';
@@ -3943,6 +4991,68 @@ $('memHudClose').addEventListener('click', () => setMemOpen(false));
   head.addEventListener('pointerup', endDrag);
   head.addEventListener('pointercancel', endDrag);
 })();
+$('memSlotTabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-slot-id]');
+  if (!tab) return;
+  const sid = tab.dataset.slotId;
+  const { activeSlotId } = getMemoryState();
+  if (sid && sid !== activeSlotId) {
+    closeSlotEditor();
+    activateMemorySlot(sid);
+  }
+});
+$('memSlotTabs').addEventListener('dblclick', (e) => {
+  const tab = e.target.closest('[data-slot-id]');
+  if (!tab) return;
+  const sid = tab.dataset.slotId;
+  const { activeSlotId } = getMemoryState();
+  if (sid === activeSlotId) openSlotEditor('rename');
+});
+$('memSlotAddBtn').addEventListener('click', () => openSlotEditor('create'));
+$('memSlotRenameBtn').addEventListener('click', () => openSlotEditor('rename'));
+$('memSlotDeleteBtn').addEventListener('click', () => {
+  const { activeSlotId, slots } = getMemoryState();
+  if (slots.length <= 1) return;
+  closeSlotEditor();
+  deleteMemorySlot(activeSlotId);
+});
+$('memSlotEditor').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const mode = state.memSlotEditorMode;
+  const val = $('memSlotNameInput').value.trim();
+  const { activeSlotId } = getMemoryState();
+  closeSlotEditor();
+  if (mode === 'rename') {
+    if (val) await renameMemorySlot(activeSlotId, val);
+  } else {
+    await createMemorySlot(val);
+  }
+});
+$('memSlotEditorCancel').addEventListener('click', () => closeSlotEditor());
+$('memSlotNameInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); closeSlotEditor(); }
+});
+
+$('memTargetList').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-pick-slot]');
+  if (!btn || btn.disabled) return;
+  executeMemTargetIntent({ slotId: btn.dataset.pickSlot });
+});
+$('memTargetNewBtn').addEventListener('click', () => {
+  $('memTargetNewBtn').classList.add('hidden');
+  $('memTargetNewForm').classList.remove('hidden');
+  $('memTargetNewInput').focus();
+});
+$('memTargetNewForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('memTargetNewInput').value.trim();
+  const fallback = name || `暫存區 ${getMemoryState().slots.length + 1}`;
+  executeMemTargetIntent({ newSlotName: fallback });
+});
+$('memTargetNewInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); closeMemTargetMenu(); }
+});
+
 $('memTraceBtn').addEventListener('click', () => {
   state.memShowTrace = !state.memShowTrace;
   $('memTraceBtn').setAttribute('aria-pressed', String(state.memShowTrace));
@@ -3950,11 +5060,11 @@ $('memTraceBtn').addEventListener('click', () => {
   renderTree();
 });
 $('memClearBtn').addEventListener('click', async () => {
-  if (!state.current) return;
+  const { activeSlotId, activeSlot } = getMemoryState();
   try {
-    const res = await post(groupUrl('memory'), { op: 'clear' });
+    const res = await post(memoryApiUrl(), { op: 'clear', slotId: activeSlotId });
     if (res && res.memory) applyLocalMemory(res.memory);
-    toast('已清空暫存記憶區', 2000);
+    toast(`已清空暫存區「${activeSlot.name}」`, 2000);
   } catch (err) {
     toast('清空失敗：' + err.message, 3500);
   }
@@ -3963,36 +5073,41 @@ $('memAddForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const inp = $('memAddInput');
   const text = inp.value.trim();
-  if (!text || !state.current) return;
-  const anchor = resolveCurrentAnchorTurn();
+  if (!text) return;
+  const anchor = state.current ? resolveCurrentAnchorTurn() : null;
   const turnLabel = anchor ? ((anchor.ann && anchor.ann.title) || anchor.text || '') : '';
+  const { activeSlotId } = getMemoryState();
   inp.value = '';
-  await addMemoryEntry({ turnId: anchor ? anchor.id : '', turnLabel, text, origin: 'manual' });
+  await addMemoryEntry({ turnId: anchor ? anchor.id : '', turnLabel, text, origin: 'manual', slotId: activeSlotId });
 });
 $('memSynthBtn').addEventListener('click', () => triggerMemorySynthesize());
 $('memPasteWorkingBtn').addEventListener('click', () => {
-  const { working } = getMemoryState();
-  pasteToTerminalOrCopy(formatWorkingMarkdown(working), '暫存定義');
+  const { working, activeSlot } = getMemoryState();
+  pasteToTerminalOrCopy(formatWorkingMarkdown(working, activeSlot.name), '暫存定義');
 });
 
 $('memHudList').addEventListener('click', async (e) => {
   const jumpBtn = e.target.closest('[data-mem-jump]');
   if (jumpBtn) {
-    const tid = jumpBtn.dataset.memJump;
-    const node = state.lastNodes.find(n => n.id === tid);
-    if (node) focusNode(node);
-    selectTurn(tid);
+    jumpToMemorySource(jumpBtn.dataset.memJump, jumpBtn.dataset.memGroup || '');
+    return;
+  }
+  const moveBtn = e.target.closest('[data-mem-move]');
+  if (moveBtn) {
+    e.stopPropagation();
+    const { activeSlotId } = getMemoryState();
+    openMemTargetMenu(moveBtn, { kind: 'move', entryId: moveBtn.dataset.memMove, fromSlotId: activeSlotId });
     return;
   }
   const cycBtn = e.target.closest('[data-mem-cycle]');
-  if (cycBtn && state.current) {
+  if (cycBtn) {
     const id = cycBtn.dataset.memCycle;
-    const { working } = getMemoryState();
+    const { activeSlotId, working } = getMemoryState();
     const cur = working.find(x => x.id === id);
     if (!cur) return;
     const next = (MEM_STATUS_META[cur.status] || MEM_STATUS_META.tentative).next;
     try {
-      const res = await post(groupUrl('memory'), { op: 'update', id, status: next });
+      const res = await post(memoryApiUrl(), { op: 'update', id, slotId: activeSlotId, status: next });
       if (res && res.memory) applyLocalMemory(res.memory);
     } catch (err) {
       toast('切換狀態失敗：' + err.message, 3500);
@@ -4000,10 +5115,11 @@ $('memHudList').addEventListener('click', async (e) => {
     return;
   }
   const delBtn = e.target.closest('[data-mem-del]');
-  if (delBtn && state.current) {
+  if (delBtn) {
     const id = delBtn.dataset.memDel;
+    const { activeSlotId } = getMemoryState();
     try {
-      const res = await post(groupUrl('memory'), { op: 'delete', id });
+      const res = await post(memoryApiUrl(), { op: 'delete', id, slotId: activeSlotId });
       if (res && res.memory) applyLocalMemory(res.memory);
     } catch (err) {
       toast('刪除失敗：' + err.message, 3500);
@@ -4058,16 +5174,1579 @@ document.addEventListener('mousedown', (e) => {
   if (pop && !pop.classList.contains('hidden') && !pop.contains(e.target)) {
     hideSelMemPopup();
   }
+  const menu = $('memTargetMenu');
+  if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target)
+    && !e.target.closest('[data-act="mem-extract-pick"], #detailMemPickBtn, #selMemPickBtn, [data-mem-move]')) {
+    closeMemTargetMenu();
+  }
+  const knowMenu = $('knowNodeMenu');
+  if (knowMenu && !knowMenu.classList.contains('hidden') && !knowMenu.contains(e.target)
+    && !e.target.closest('[data-act="know-link"]')) {
+    closeKnowNodeMenu();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeMemTargetMenu();
+    closeKnowNodeMenu();
+  }
+});
+window.addEventListener('resize', () => {
+  closeMemTargetMenu();
+  closeKnowNodeMenu();
 });
 $('selMemPopup').addEventListener('mousedown', (e) => {
   e.preventDefault(); // 保留反白選區直到 click 讀取
 });
-$('selMemPopup').addEventListener('click', async () => {
+$('selMemPopup').addEventListener('click', async (e) => {
   const cap = pendingSelCapture;
+  if (e.target.closest('#selMemPickBtn')) {
+    e.stopPropagation();
+    const pickBtn = $('selMemPickBtn');
+    hideSelMemPopup();
+    try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
+    if (!cap) return;
+    openMemTargetMenu(pickBtn, { kind: 'selection', cap });
+    return;
+  }
   hideSelMemPopup();
   try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
   if (!cap) return;
-  await addMemoryEntry({ turnId: cap.turnId, turnLabel: cap.turnLabel, text: cap.text, origin: 'selection' });
+  const { activeSlotId } = getMemoryState();
+  await addMemoryEntry({ turnId: cap.turnId, turnLabel: cap.turnLabel, text: cap.text, origin: 'selection', slotId: activeSlotId });
+});
+
+// ---------- 知識卡（Knowledge Cards：全域知識庫 + 畫布獨立圖卡 + Path 往返鎖定） ----------
+const KNOW_KIND_META = {
+  obsidian: { label: 'Obsidian', icon: 'folder-open', cls: 'kind-obsidian' },
+  markdown: { label: 'MD 檔', icon: 'file-text', cls: 'kind-markdown' },
+  url: { label: '連結', icon: 'link-2', cls: 'kind-url' },
+  text: { label: '文字', icon: 'sticky-note', cls: 'kind-text' },
+};
+
+const knowledgeApiUrl = () => (state.current ? groupUrl('knowledge') : '/api/knowledge');
+
+function getKnowledgeState() {
+  const k = state.knowledge || (state.tree && state.tree.knowledge) || null;
+  const items = (k && Array.isArray(k.items)) ? k.items : [];
+  const pinnedByGroup = (k && k.pinnedByGroup && typeof k.pinnedByGroup === 'object') ? k.pinnedByGroup : {};
+  const linksByGroup = (k && k.linksByGroup && typeof k.linksByGroup === 'object') ? k.linksByGroup : {};
+  const curKey = (state.current && state.current.key) || '';
+  const pinnedIds = curKey
+    ? (Array.isArray(pinnedByGroup[curKey]) ? pinnedByGroup[curKey] : (Array.isArray(k && k.pinnedIds) && k.groupKey === curKey ? k.pinnedIds : []))
+    : [];
+  const links = curKey
+    ? ((linksByGroup[curKey] && typeof linksByGroup[curKey] === 'object') ? linksByGroup[curKey] : ((k && k.links && k.groupKey === curKey) ? k.links : {}))
+    : {};
+  return { items, pinnedByGroup, linksByGroup, pinnedIds, links, curKey };
+}
+
+function computeKnowledgeNodeMap() {
+  const { items, pinnedIds, links } = getKnowledgeState();
+  const byId = new Map(items.map(it => [it.id, it]));
+  const cardsByTurn = new Map();
+  const turnsByCard = new Map();
+  const cardIndexById = new Map();
+  const pinnedSet = new Set(pinnedIds);
+
+  pinnedIds.forEach((cid, idx) => {
+    cardIndexById.set(cid, `K${idx + 1}`);
+  });
+
+  for (const [cid, tlist] of Object.entries(links || {})) {
+    if (!pinnedSet.has(cid) || !Array.isArray(tlist) || !tlist.length) continue;
+    const item = byId.get(cid);
+    if (!item) continue;
+    const badge = cardIndexById.get(cid) || 'K';
+    const validTurns = [];
+    for (const tid of tlist) {
+      if (!tid) continue;
+      validTurns.push(tid);
+      if (!cardsByTurn.has(tid)) cardsByTurn.set(tid, []);
+      cardsByTurn.get(tid).push({ cardId: cid, badge, title: item.title, kind: item.kind });
+    }
+    if (validTurns.length) turnsByCard.set(cid, validTurns);
+  }
+  return { cardsByTurn, turnsByCard, cardIndexById };
+}
+
+function getPinnedKnowledgeItems() {
+  const { items, pinnedIds } = getKnowledgeState();
+  if (!pinnedIds.length) return [];
+  const byId = new Map(items.map(it => [it.id, it]));
+  const out = [];
+  for (const id of pinnedIds) {
+    const it = byId.get(id);
+    if (it) out.push(it);
+  }
+  return out;
+}
+
+function findKnowledgeItem(id) {
+  if (!id) return null;
+  const { items } = getKnowledgeState();
+  return items.find(it => it.id === id) || null;
+}
+
+function applyLocalKnowledge(k) {
+  if (!k) return;
+  state.knowledge = k;
+  if (state.tree) state.tree.knowledge = k;
+  state.lastKnowHudSig = '';
+  state.lastKnowCanvasSig = '';
+  if (state.tree) {
+    state.lastTreeVisualSig = '';
+    renderTree();
+  } else {
+    renderKnowledgeCards();
+  }
+  renderKnowledgeHud();
+  if (state.knowNodeMenuTurnId && !$('knowNodeMenu').classList.contains('hidden')) {
+    renderKnowNodeMenuList(state.knowNodeMenuTurnId);
+  }
+}
+
+async function loadGlobalKnowledge() {
+  try {
+    const curKey = (state.current && state.current.key) || '';
+    const url = curKey ? `/api/knowledge?group=${encodeURIComponent(curKey)}` : '/api/knowledge';
+    const r = await fetch(url, { cache: 'no-store' });
+    if (!r.ok) return;
+    const k = await r.json();
+    if (k && Array.isArray(k.items)) {
+      applyLocalKnowledge(k);
+    }
+  } catch { /* ignore */ }
+}
+
+function setKnowOpen(next) {
+  state.knowOpen = Boolean(next);
+  const hud = $('knowHud');
+  const card = $('knowHudCard');
+  const toggle = $('knowHudToggle');
+  if (!hud || !card || !toggle) return;
+  hud.classList.toggle('is-open', state.knowOpen);
+  card.classList.toggle('hidden', !state.knowOpen);
+  toggle.setAttribute('aria-expanded', String(state.knowOpen));
+  if (state.knowOpen) {
+    renderKnowledgeHud();
+  }
+}
+
+function detectInputKindHint(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { kind: '', text: '自動辨識：連結 / MD / 資料夾 / 文字' };
+  const stripped = (!s.includes('\n') && s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))))
+    ? s.slice(1, -1).trim()
+    : s;
+  if (!stripped.includes('\n') && /^(?:https?|obsidian):\/\/\S+$/i.test(stripped)) {
+    return { kind: 'url', text: '偵測：連結資源 (URL)' };
+  }
+  const pathLike = !stripped.includes('\n') && (
+    /^file:\/\//i.test(stripped) ||
+    /^[A-Za-z]:[\\/]/.test(stripped) ||
+    /^\\\\[^\\]+\\[^\\]+/.test(stripped) ||
+    /^~[\\/]/.test(stripped) ||
+    /^\/[^/\s]+\//.test(stripped) ||
+    (/^\/[^\s]+\.(?:md|markdown)$/i.test(stripped))
+  );
+  if (pathLike) {
+    if (/\.(?:md|markdown)$/i.test(stripped)) {
+      return { kind: 'markdown', text: '偵測：本地 Markdown 文件 (.md)' };
+    }
+    return { kind: 'obsidian', text: '偵測：本地資料夾（自動偵測 CLAUDE.md）' };
+  }
+  return { kind: 'text', text: '偵測：純文字知識筆記' };
+}
+
+function formatKnowledgePathLabel(item) {
+  if (!item) return '';
+  if (item.kind === 'obsidian' || item.kind === 'markdown') {
+    return (item.meta && item.meta.displayPath) || item.source || '';
+  }
+  if (item.kind === 'url') {
+    return item.source || '';
+  }
+  const pv = (item.meta && item.meta.previewText) || item.content || '';
+  const oneLine = String(pv).replace(/\s+/g, ' ').trim();
+  return oneLine.length > 64 ? oneLine.slice(0, 63) + '…' : (oneLine || '純文字知識');
+}
+
+function formatKnowledgePromptClient(item, { relFile = '' } = {}) {
+  if (!item) return '';
+  if (item.kind === 'obsidian') {
+    const meta = item.meta || {};
+    const rootPath = meta.resolvedPath || item.source || '';
+    const cleanRel = String(relFile || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (cleanRel && rootPath) {
+      const sep = rootPath.includes('\\') ? '\\' : '/';
+      const fullPath = rootPath.replace(/[\\/]+$/, '') + sep + cleanRel.replace(/\//g, sep);
+      return `請參考本地知識文件（${item.title}）：\`${fullPath}\``;
+    }
+    const idxList = Array.isArray(meta.indexFiles) ? meta.indexFiles : [];
+    if (meta.hasClaudeMd && meta.claudeMdPath) {
+      const idxHint = idxList.length
+        ? `（內含索引檔：${idxList.slice(0, 3).map(f => `\`${f.relPath}\``).join('、')}）`
+        : '';
+      return `請參考本地知識庫資料夾：\`${rootPath}\`\n此目錄包含 \`${meta.claudeMdName || 'CLAUDE.md'}\`（\`${meta.claudeMdPath}\`）${idxHint}。請先閱讀 \`${meta.claudeMdName || 'CLAUDE.md'}\` 了解知識結構與索引查找規則，再依目前需求按需讀取相關 \`.md\` 檔案，不要一次掃描整個資料夾。`;
+    }
+    if (idxList.length) {
+      const sep = rootPath.includes('\\') ? '\\' : '/';
+      const firstIdx = rootPath.replace(/[\\/]+$/, '') + sep + idxList[0].relPath.replace(/\//g, sep);
+      return `請參考本地知識庫資料夾：\`${rootPath}\`（共 ${meta.mdCount || 0} 篇筆記），建議先閱讀索引檔 \`${firstIdx}\`，再依需求按需讀取相關 \`.md\` 檔案，不要一次載入整個資料夾。`;
+    }
+    return `請參考本地知識庫資料夾：\`${rootPath}\`（共 ${meta.mdCount || 0} 篇筆記）。請依目前需求精準搜尋檔名或關鍵字並按需讀取相關 \`.md\` 檔案，不要一次載入整個資料夾。`;
+  }
+  if (item.kind === 'markdown') {
+    const p = (item.meta && item.meta.resolvedPath) || item.source || '';
+    const note = item.content ? `\n補充說明：${item.content}` : '';
+    return `請參考本地 Markdown 文件（${item.title}）：\`${p}\`${note}`;
+  }
+  if (item.kind === 'url') {
+    const note = item.content ? `\n補充說明：${item.content}` : '';
+    return `請參考連結資源「${item.title}」：${item.source}${note}`;
+  }
+  return `請參考以下知識筆記「${item.title}」：\n${item.content || ''}`;
+}
+
+function formatAllPinnedKnowledgePrompt() {
+  const pinned = getPinnedKnowledgeItems();
+  if (!pinned.length) return '';
+  if (pinned.length === 1) return formatKnowledgePromptClient(pinned[0]);
+  return `以下是本次任務掛載的 ${pinned.length} 張參考知識卡：\n\n` + pinned.map((it, i) => `${i + 1}. ${formatKnowledgePromptClient(it)}`).join('\n\n');
+}
+
+function updateKnowledgeFocusUi() {
+  const pill = $('knowFocusReturnPill');
+  const pillTxt = $('knowFocusReturnText');
+  const kf = state.knowledgeFocus;
+  if (pill && pillTxt) {
+    if (kf.active && kf.cardId) {
+      const retTitle = (kf.returnAnchor && kf.returnAnchor.nodeTitle) ? kf.returnAnchor.nodeTitle.slice(0, 18) : '對話節點';
+      pillTxt.textContent = `往返鎖定中 · 返回「${retTitle}」`;
+      pill.classList.remove('hidden');
+    } else {
+      pill.classList.add('hidden');
+    }
+  }
+  // 同步畫布圖卡與 HUD 清單上的鎖定高亮
+  document.querySelectorAll('.kcard').forEach((el) => {
+    const isLocked = Boolean(kf.active && kf.cardId === el.dataset.kid);
+    el.classList.toggle('is-focus-locked', isLocked);
+  });
+  document.querySelectorAll('.know-item').forEach((el) => {
+    const isLocked = Boolean(kf.active && kf.cardId === el.dataset.kid);
+    el.classList.toggle('is-locked', isLocked);
+    const pbtn = el.querySelector('.know-path-btn');
+    if (pbtn) pbtn.classList.toggle('is-locked', isLocked);
+  });
+  const detailPathBtn = document.querySelector('#detailBody [data-know-focus]');
+  if (detailPathBtn) {
+    const isLocked = Boolean(kf.active && kf.cardId === detailPathBtn.dataset.knowFocus);
+    detailPathBtn.classList.toggle('is-locked', isLocked);
+    const lbl = detailPathBtn.querySelector('[data-detail-focus-hint]');
+    if (lbl) lbl.textContent = isLocked ? '往返鎖定中 · 點此返回節點' : '點擊聚焦鎖定畫布圖卡';
+  }
+  renderKnowledgeLinks();
+}
+
+function jumpToKnowledgeFromTurn(cardId, fromTurnId) {
+  const item = findKnowledgeItem(cardId);
+  if (!item) return;
+  const returnAnchor = {
+    nodeId: fromTurnId || '',
+    nodeTitle: fromTurnId ? turnDisplayTitle(fromTurnId, '對話節點') : '對話畫布',
+    view: { x: state.view.x, y: state.view.y, k: state.view.k },
+    followLive: state.followLive,
+    hadDetailOpen: !$('detail').classList.contains('hidden') && !state.selectedKnowledgeId,
+  };
+  state.followLive = false;
+  state.knowledgeFocus = {
+    active: true,
+    cardId,
+    lastCardId: cardId,
+    returnAnchor,
+  };
+  renderKnowledgeCards();
+  focusKnowledgeCard(cardId, { ping: true });
+  selectKnowledgeCard(cardId);
+  updateKnowledgeFocusUi();
+}
+
+function jumpToReferencedNode(turnId, fromCardId = '') {
+  if (!turnId) return;
+  const nd = state.lastNodes.find(n => n.id === turnId);
+  state.followLive = false;
+  state.knowledgeFocus = {
+    active: false,
+    cardId: null,
+    lastCardId: fromCardId || state.knowledgeFocus.lastCardId || null,
+    returnAnchor: {
+      nodeId: turnId,
+      nodeTitle: turnDisplayTitle(turnId, '對話節點'),
+      view: null,
+      followLive: false,
+      hadDetailOpen: true,
+    },
+  };
+  if (nd) focusNode(nd);
+  if (findTurn(turnId)) {
+    selectTurn(turnId, { ensure: false });
+  } else {
+    closeDetail();
+  }
+  pulseTermActiveNode(turnId);
+  updateKnowledgeFocusUi();
+}
+
+function renderKnowledgeLinks() {
+  if (!elKnowEdges) return;
+  const { turnsByCard } = computeKnowledgeNodeMap();
+  const boxById = new Map((state.knowledgeBoxes || []).map(b => [b.id, b]));
+  const nodeById = new Map((state.lastNodes || []).map(n => [n.id, n]));
+  const itemById = new Map(getKnowledgeState().items.map(it => [it.id, it]));
+  const isMM = state.layout === 'mindmap';
+
+  const edgesHtml = [];
+  const hitsHtml = [];
+  const dotsHtml = [];
+  let maxX = 0, maxY = 0;
+
+  for (const [cardId, turnIds] of turnsByCard.entries()) {
+    const box = boxById.get(cardId);
+    const item = itemById.get(cardId);
+    if (!box || !item) continue;
+    const kindCls = item.kind === 'obsidian' ? 'kind-obsidian' : '';
+    const isCardFocused = Boolean(
+      (state.knowledgeFocus.active && state.knowledgeFocus.cardId === cardId)
+      || state.selectedKnowledgeId === cardId
+    );
+
+    for (const turnId of turnIds) {
+      const nd = nodeById.get(turnId);
+      if (!nd || typeof nd.x !== 'number') continue;
+      const isHover = Boolean(
+        state.knowHoverLink
+        && state.knowHoverLink.cardId === cardId
+        && (!state.knowHoverLink.turnId || state.knowHoverLink.turnId === turnId)
+      );
+      const isHighlight = isCardFocused || isHover || state.selected === turnId;
+      const hiCls = isHighlight ? ' is-highlight' : '';
+
+      let x1, y1, x2, y2, d;
+      if (isMM) {
+        // 心智圖：知識卡在上方，從知識卡下緣連向節點上緣
+        x1 = Math.round(box.x + box.w / 2);
+        y1 = Math.round(box.y + box.h);
+        x2 = Math.round(nd.x + (nd.w || NODE_W) / 2);
+        y2 = Math.round(nd.y);
+        const dy = Math.max(36, Math.abs(y2 - y1) * 0.45);
+        d = `M${x1},${y1} C${x1},${y1 + dy} ${x2},${y2 - dy} ${x2},${y2}`;
+      } else {
+        // 樹狀圖：知識卡在左側，從知識卡右緣連向節點左緣
+        x1 = Math.round(box.x + box.w);
+        y1 = Math.round(box.y + box.h / 2);
+        x2 = Math.round(nd.x);
+        y2 = Math.round(nd.y + (nd.h || 60) / 2);
+        const dx = Math.max(40, Math.abs(x2 - x1) * 0.42);
+        d = `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
+      }
+      maxX = Math.max(maxX, x1, x2);
+      maxY = Math.max(maxY, y1, y2);
+
+      const nTitle = turnDisplayTitle(turnId, '對話節點').slice(0, 32);
+      const tip = `點擊線條跳躍：知識卡「${item.title}」 ⇄ 節點「${nTitle}」`;
+      edgesHtml.push(`<path class="know-link-edge ${kindCls}${hiCls}" data-know-edge-card="${esc(cardId)}" data-know-edge-turn="${esc(turnId)}" d="${d}"/>`);
+      hitsHtml.push(`<path class="know-link-hit" data-know-edge-card="${esc(cardId)}" data-know-edge-turn="${esc(turnId)}" data-x1="${x1}" data-y1="${y1}" data-x2="${x2}" data-y2="${y2}" d="${d}"><title>${esc(tip)}</title></path>`);
+      dotsHtml.push(`<circle class="know-link-dot ${kindCls}${hiCls}" data-know-edge-card="${esc(cardId)}" data-know-edge-turn="${esc(turnId)}" data-know-edge-end="card" cx="${x1}" cy="${y1}" r="${isHighlight ? 5 : 4}"><title>跳至引用節點「${esc(nTitle)}」</title></circle>`);
+      dotsHtml.push(`<circle class="know-link-dot ${kindCls}${hiCls}" data-know-edge-card="${esc(cardId)}" data-know-edge-turn="${esc(turnId)}" data-know-edge-end="node" cx="${x2}" cy="${y2}" r="${isHighlight ? 5 : 4}"><title>跳至知識卡「${esc(item.title)}」</title></circle>`);
+    }
+  }
+
+  elKnowEdges.setAttribute('width', Math.max(10, maxX + 80));
+  elKnowEdges.setAttribute('height', Math.max(10, maxY + 80));
+  elKnowEdges.innerHTML = edgesHtml.join('') + hitsHtml.join('') + dotsHtml.join('');
+}
+
+function focusKnowledgeCard(cardId, { ping = true } = {}) {
+  const box = (state.knowledgeBoxes || []).find(b => b.id === cardId);
+  if (!box) return false;
+  const c = $('canvas').getBoundingClientRect();
+  const k = Math.max(0.75, Math.min(1.15, state.view.k));
+  state.view.k = k;
+  state.view.x = c.width / 2 - (box.x + box.w / 2) * k;
+  state.view.y = c.height * 0.45 - (box.y + box.h / 2) * k;
+  applyView();
+  if (ping && elKnowledgeCards) {
+    const cardEl = elKnowledgeCards.querySelector(`.kcard[data-kid="${CSS.escape(cardId)}"]`);
+    if (cardEl) {
+      cardEl.classList.remove('kcard-ping');
+      void cardEl.offsetWidth;
+      cardEl.classList.add('kcard-ping');
+    }
+  }
+  return true;
+}
+
+function returnFromKnowledgeFocus() {
+  const kf = state.knowledgeFocus;
+  const anchor = kf.returnAnchor;
+  state.knowledgeFocus = {
+    active: false,
+    cardId: null,
+    lastCardId: kf.cardId || kf.lastCardId || null,
+    returnAnchor: anchor || null,
+  };
+  if (anchor) {
+    if (anchor.view) {
+      state.view.x = anchor.view.x;
+      state.view.y = anchor.view.y;
+      state.view.k = anchor.view.k;
+      applyView();
+    } else if (anchor.nodeId) {
+      const nd = state.lastNodes.find(n => n.id === anchor.nodeId);
+      if (nd) focusNode(nd);
+    }
+    state.followLive = Boolean(anchor.followLive);
+    if (anchor.nodeId && findTurn(anchor.nodeId)) {
+      if (anchor.hadDetailOpen) {
+        selectTurn(anchor.nodeId, { ensure: false });
+      } else {
+        closeDetail();
+        highlightNode(anchor.nodeId);
+      }
+      pulseTermActiveNode(anchor.nodeId);
+    } else {
+      closeDetail();
+    }
+  } else {
+    const cur = state.lastNodes.find(n => n.current) || state.lastNodes[state.lastNodes.length - 1];
+    if (cur) focusNode(cur);
+    closeDetail();
+  }
+  updateKnowledgeFocusUi();
+}
+
+async function toggleKnowledgeFocus(cardId, { openDetail = true } = {}) {
+  const item = findKnowledgeItem(cardId);
+  if (!item) return;
+
+  // 若已鎖定在同一張知識卡上，再次點擊 Path 立即往返跳回原對話節點
+  if (state.knowledgeFocus.active && state.knowledgeFocus.cardId === cardId) {
+    returnFromKnowledgeFocus();
+    return;
+  }
+
+  // 若尚未釘選到目前畫布（例如從全域知識庫點擊），自動釘選讓獨立圖卡呈現在畫布上
+  const { curKey, pinnedIds } = getKnowledgeState();
+  if (curKey && !pinnedIds.includes(cardId)) {
+    try {
+      const res = await post(knowledgeApiUrl(), { op: 'pin', id: cardId, groupKey: curKey });
+      if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    } catch { /* ignore */ }
+  }
+
+  // 若尚未處於知識卡鎖定狀態，先拍下目前對話節點與視口快照供往返返回
+  let returnAnchor = state.knowledgeFocus.returnAnchor;
+  if (!state.knowledgeFocus.active) {
+    const curNodeId = (state.selected && !state.selectedKnowledgeId)
+      ? state.selected
+      : ((resolveCurrentAnchorTurn() && resolveCurrentAnchorTurn().id)
+        || (state.lastNodes.find(n => n.current) && state.lastNodes.find(n => n.current).id)
+        || (state.lastNodes[0] && state.lastNodes[0].id)
+        || '');
+    returnAnchor = {
+      nodeId: curNodeId,
+      nodeTitle: curNodeId ? turnDisplayTitle(curNodeId, '對話節點') : '對話畫布',
+      view: { x: state.view.x, y: state.view.y, k: state.view.k },
+      followLive: state.followLive,
+      hadDetailOpen: !$('detail').classList.contains('hidden') && !state.selectedKnowledgeId,
+    };
+  }
+
+  state.followLive = false;
+  state.knowledgeFocus = {
+    active: true,
+    cardId,
+    lastCardId: cardId,
+    returnAnchor,
+  };
+
+  renderKnowledgeCards();
+  focusKnowledgeCard(cardId, { ping: true });
+  if (openDetail) {
+    selectKnowledgeCard(cardId);
+  }
+  updateKnowledgeFocusUi();
+}
+
+function renderKnowledgeCards() {
+  if (!elKnowledgeCards) return;
+  const pinned = getPinnedKnowledgeItems();
+  const isMM = state.layout === 'mindmap';
+
+  if (!pinned.length) {
+    elKnowledgeCards.innerHTML = '';
+    if (elKnowEdges) elKnowEdges.innerHTML = '';
+    state.knowledgeBoxes = [];
+    state.lastKnowCanvasSig = '';
+    if (state.knowledgeFocus.active) {
+      state.knowledgeFocus = { ...state.knowledgeFocus, active: false, cardId: null };
+      updateKnowledgeFocusUi();
+    }
+    return;
+  }
+
+  const { turnsByCard, cardIndexById } = computeKnowledgeNodeMap();
+  const nodes = state.lastNodes || [];
+  let treeMinX = Infinity, treeMinY = Infinity;
+  for (const n of nodes) {
+    if (typeof n.x === 'number') treeMinX = Math.min(treeMinX, n.x);
+    if (typeof n.y === 'number') treeMinY = Math.min(treeMinY, n.y);
+  }
+  if (!Number.isFinite(treeMinX)) treeMinX = 0;
+  if (!Number.isFinite(treeMinY)) treeMinY = 0;
+
+  const sig = JSON.stringify({
+    layout: state.layout,
+    tx: Math.round(treeMinX),
+    ty: Math.round(treeMinY),
+    sel: state.selectedKnowledgeId || '',
+    lock: state.knowledgeFocus.active ? state.knowledgeFocus.cardId : '',
+    list: pinned.map(it => [
+      it.id, it.kind, it.title, it.source, it.updatedAt,
+      it.meta && it.meta.exists,
+      it.meta && it.meta.hasClaudeMd,
+      it.meta && it.meta.mdCount,
+      it.meta && it.meta.previewText,
+      (turnsByCard.get(it.id) || []).join(','),
+    ]),
+  });
+  if (sig === state.lastKnowCanvasSig && state.knowledgeBoxes.length === pinned.length) {
+    renderKnowledgeLinks();
+    return;
+  }
+  state.lastKnowCanvasSig = sig;
+
+  const K_W = 288;
+  const K_GAP_X = 18;
+  const K_GAP_Y = 16;
+  const ZONE_PAD = 16;
+
+  // 先建立 DOM 並量測每張卡片實際高度
+  elKnowledgeCards.innerHTML = '';
+  const frameEl = document.createElement('div');
+  frameEl.className = 'kzone-frame';
+  frameEl.innerHTML = `<div class="kzone-label">${ico('book-open', 'ico-xs')}<span>知識卡 · ${pinned.length} 張</span></div>`;
+  elKnowledgeCards.appendChild(frameEl);
+
+  const cardEls = [];
+  for (const it of pinned) {
+    const km = KNOW_KIND_META[it.kind] || KNOW_KIND_META.text;
+    const meta = it.meta || {};
+    const isMissing = (it.kind === 'obsidian' || it.kind === 'markdown') && meta.exists === false;
+    const isSel = state.selectedKnowledgeId === it.id;
+    const isLocked = Boolean(state.knowledgeFocus.active && state.knowledgeFocus.cardId === it.id);
+    const pathText = formatKnowledgePathLabel(it);
+
+    let previewHtml = '';
+    if (it.kind === 'obsidian') {
+      const pv = meta.claudeMdPreview || (meta.indexFiles && meta.indexFiles.length ? `索引檔：${meta.indexFiles.map(f => f.name).join('、')}` : '');
+      if (pv) previewHtml = `<div class="kcard-preview">${esc(pv)}</div>`;
+    } else if (it.kind === 'markdown') {
+      if (meta.previewText) previewHtml = `<div class="kcard-preview">${esc(meta.previewText)}</div>`;
+    } else if (it.kind === 'text') {
+      const pv = meta.previewText || it.content || '';
+      if (pv) previewHtml = `<div class="kcard-preview">${esc(pv)}</div>`;
+    } else if (it.kind === 'url' && it.content) {
+      previewHtml = `<div class="kcard-preview">${esc(it.content)}</div>`;
+    }
+
+    const chips = [];
+    if (it.kind === 'obsidian') {
+      if (meta.hasClaudeMd) {
+        chips.push(`<span class="kcard-chip is-claude">${ico('file-check', 'ico-xs')}<span>${esc(meta.claudeMdName || 'CLAUDE.md')}</span></span>`);
+      }
+      if (meta.exists !== false) {
+        chips.push(`<span class="kcard-chip">${meta.mdCount || 0} 篇 MD</span>`);
+      }
+      if (meta.vaultName) {
+        chips.push(`<span class="kcard-chip">Vault: ${esc(meta.vaultName)}</span>`);
+      }
+    } else if (it.kind === 'markdown' && meta.vaultName) {
+      chips.push(`<span class="kcard-chip">Vault: ${esc(meta.vaultName)}</span>`);
+    } else if (it.kind === 'url' && meta.host) {
+      chips.push(`<span class="kcard-chip">${esc(meta.host)}</span>`);
+    }
+    if (isMissing) {
+      chips.push(`<span class="kcard-chip is-err">找不到路徑</span>`);
+    }
+
+    const linkedTurns = (turnsByCard.get(it.id) || []).filter(tid => findTurn(tid));
+    const kBadge = cardIndexById.get(it.id) || '';
+    const refChipsHtml = linkedTurns.length
+      ? `<div class="kcard-refs">${linkedTurns.map((tid, idx) => {
+          const tTitle = turnDisplayTitle(tid, `節點 ${idx + 1}`).slice(0, 22);
+          return `<button type="button" class="kcard-ref-chip" data-kcard-jump-node="${esc(tid)}" data-kcard-from="${esc(it.id)}" title="跳躍至引用節點「${esc(tTitle)}」">${ico('arrow-left-right', 'ico-xs')}<span>${esc(tTitle)}</span></button>`;
+        }).join('')}</div>`
+      : '';
+
+    const el = document.createElement('article');
+    el.className = [
+      'kcard',
+      km.cls,
+      isSel ? 'sel' : '',
+      isLocked ? 'is-focus-locked' : '',
+      isMissing ? 'is-missing' : '',
+    ].filter(Boolean).join(' ');
+    el.dataset.kid = it.id;
+    el.setAttribute('aria-label', `知識卡：${it.title}`);
+    el.innerHTML = `
+      <div class="kcard-head">
+        ${kBadge ? `<span class="kcard-chip" style="font-weight:700;color:var(--know-fg);background:var(--know-soft);">${esc(kBadge)}</span>` : ''}
+        <span class="know-kind-tag ${km.cls}">${ico(km.icon, 'ico-xs')}<span>${esc(km.label)}</span></span>
+        ${it.kind === 'obsidian' && meta.hasClaudeMd ? `<span class="know-claude-badge" title="已自動偵測到 ${esc(meta.claudeMdName || 'CLAUDE.md')}">CLAUDE.md</span>` : ''}
+      </div>
+      <div class="kcard-title">${esc(it.title)}</div>
+      <button type="button" class="kcard-path" data-kcard-path-jump="${esc(it.id)}" title="${linkedTurns.length ? `點擊跳躍至引用此知識卡的節點（共 ${linkedTurns.length} 個）` : '點擊路徑快速聚焦鎖定，再點一次往返原對話節點'}">
+        ${ico('arrow-left-right', 'ico-xs')}
+        <span>${esc(pathText)}</span>
+      </button>
+      ${refChipsHtml}
+      ${previewHtml}
+      ${chips.length ? `<div class="kcard-meta-row">${chips.join('')}</div>` : ''}
+      <div class="kcard-acts">
+        <button type="button" class="mini primary-soft btn-ico" data-kcard-paste="${esc(it.id)}" title="貼入精簡參考指引至下方終端機（不自動送出）">
+          ${ico('terminal', 'ico-xs')}<span>貼入終端機</span>
+        </button>
+        <span class="kcard-act-spacer"></span>
+        <button type="button" class="know-ico-btn" data-kcard-unpin="${esc(it.id)}" title="從本畫布移出（保留於全域知識庫）" aria-label="從本畫布移出知識卡">
+          ${ico('pin-off', 'ico-xs')}
+        </button>
+      </div>
+    `;
+    elKnowledgeCards.appendChild(el);
+    cardEls.push({ it, el });
+  }
+
+  // 量測每張卡片高度並排版（心智圖：對話樹上方獨立知識橫列；直向樹狀：左側獨立知識直欄）
+  const heights = cardEls.map(c => Math.max(118, c.el.offsetHeight || 148));
+  const boxes = [];
+  let zMinX = Infinity, zMinY = Infinity, zMaxX = -Infinity, zMaxY = -Infinity;
+
+  if (isMM) {
+    const cols = Math.min(3, cardEls.length);
+    const rowCount = Math.ceil(cardEls.length / cols);
+    const rowHeights = [];
+    for (let r = 0; r < rowCount; r++) {
+      let mh = 0;
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        if (idx < heights.length) mh = Math.max(mh, heights[idx]);
+      }
+      rowHeights.push(mh);
+    }
+    const totalH = rowHeights.reduce((s, h) => s + h, 0) + Math.max(0, rowCount - 1) * K_GAP_Y;
+    const baseLeft = treeMinX;
+    const baseTop = Math.round(treeMinY - totalH - ZONE_PAD - 44);
+    let curY = baseTop;
+    for (let r = 0; r < rowCount; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        if (idx >= cardEls.length) break;
+        const x = Math.round(baseLeft + c * (K_W + K_GAP_X));
+        const y = Math.round(curY);
+        const h = heights[idx];
+        cardEls[idx].el.style.left = x + 'px';
+        cardEls[idx].el.style.top = y + 'px';
+        boxes.push({ id: cardEls[idx].it.id, x, y, w: K_W, h });
+        zMinX = Math.min(zMinX, x);
+        zMinY = Math.min(zMinY, y);
+        zMaxX = Math.max(zMaxX, x + K_W);
+        zMaxY = Math.max(zMaxY, y + h);
+      }
+      curY += rowHeights[r] + K_GAP_Y;
+    }
+  } else {
+    const baseLeft = Math.round(treeMinX - K_W - 64);
+    let curY = Math.round(treeMinY);
+    for (let i = 0; i < cardEls.length; i++) {
+      const x = baseLeft;
+      const y = Math.round(curY);
+      const h = heights[i];
+      cardEls[i].el.style.left = x + 'px';
+      cardEls[i].el.style.top = y + 'px';
+      boxes.push({ id: cardEls[i].it.id, x, y, w: K_W, h });
+      zMinX = Math.min(zMinX, x);
+      zMinY = Math.min(zMinY, y);
+      zMaxX = Math.max(zMaxX, x + K_W);
+      zMaxY = Math.max(zMaxY, y + h);
+      curY += h + K_GAP_Y;
+    }
+  }
+
+  frameEl.style.left = Math.round(zMinX - ZONE_PAD) + 'px';
+  frameEl.style.top = Math.round(zMinY - ZONE_PAD - 6) + 'px';
+  frameEl.style.width = Math.round((zMaxX - zMinX) + ZONE_PAD * 2) + 'px';
+  frameEl.style.height = Math.round((zMaxY - zMinY) + ZONE_PAD * 2 + 6) + 'px';
+  state.knowledgeBoxes = boxes;
+  renderKnowledgeLinks();
+}
+
+function renderKnowledgeJumpSelect() {
+  const sel = $('knowJumpSelect');
+  if (!sel) return;
+  const pinned = getPinnedKnowledgeItems();
+  const { turnsByCard, cardIndexById } = computeKnowledgeNodeMap();
+
+  const nodeOpts = [];
+  const seenNodes = new Set();
+  for (const it of pinned) {
+    const kBadge = cardIndexById.get(it.id) || 'K';
+    const tids = turnsByCard.get(it.id) || [];
+    for (const tid of tids) {
+      if (seenNodes.has(tid) || !findTurn(tid)) continue;
+      seenNodes.add(tid);
+      const tTitle = turnDisplayTitle(tid, tid).slice(0, 24);
+      nodeOpts.push(`<option value="node:${esc(tid)}">${esc(kBadge)} → ${esc(tTitle)}</option>`);
+    }
+  }
+  const cardOpts = pinned.map((it) => {
+    const kBadge = cardIndexById.get(it.id) || 'K';
+    return `<option value="card:${esc(it.id)}">${esc(kBadge)} · ${esc(it.title.slice(0, 26))}</option>`;
+  });
+
+  const hasAny = nodeOpts.length > 0 || cardOpts.length > 0;
+  sel.disabled = !hasAny;
+  let html = `<option value="">${hasAny ? '選擇節點／知識卡跳轉…' : '尚無可跳轉項目'}</option>`;
+  if (nodeOpts.length) html += `<optgroup label="引用節點">${nodeOpts.join('')}</optgroup>`;
+  if (cardOpts.length) html += `<optgroup label="本畫布知識卡">${cardOpts.join('')}</optgroup>`;
+  sel.innerHTML = html;
+  sel.value = '';
+}
+
+function renderKnowledgeHud() {
+  const hud = $('knowHud');
+  if (!hud) return;
+  const { items, pinnedIds, curKey } = getKnowledgeState();
+  const pinnedSet = new Set(pinnedIds);
+  const pinnedItems = getPinnedKnowledgeItems();
+
+  const toggle = $('knowHudToggle');
+  const pillCount = curKey ? pinnedItems.length : items.length;
+  toggle.classList.toggle('has-items', pillCount > 0 || items.length > 0);
+  $('knowHudCount').textContent = String(pillCount);
+  $('knowCardCount').textContent = curKey
+    ? `本畫布 ${pinnedItems.length} / 全域 ${items.length}`
+    : `${items.length} 張`;
+
+  $('knowScopeCanvasCnt').textContent = String(pinnedItems.length);
+  $('knowScopeGlobalCnt').textContent = String(items.length);
+
+  document.querySelectorAll('#knowScopeTabs [data-know-scope]').forEach((tab) => {
+    const active = tab.dataset.knowScope === state.knowScope;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+  });
+
+  $('knowPasteAllBtn').disabled = pinnedItems.length === 0;
+  renderKnowledgeJumpSelect();
+
+  const { turnsByCard } = computeKnowledgeNodeMap();
+  const list = state.knowScope === 'global' ? items : pinnedItems;
+  const sig = JSON.stringify({
+    scope: state.knowScope,
+    ck: curKey,
+    lock: state.knowledgeFocus.active ? state.knowledgeFocus.cardId : '',
+    pins: pinnedIds,
+    items: list.map(it => [
+      it.id, it.kind, it.title, it.source, it.updatedAt,
+      it.meta && it.meta.hasClaudeMd, it.meta && it.meta.mdCount, it.meta && it.meta.exists,
+      (turnsByCard.get(it.id) || []).join(','),
+    ]),
+  });
+  if (sig === state.lastKnowHudSig) {
+    updateKnowledgeFocusUi();
+    return;
+  }
+  state.lastKnowHudSig = sig;
+
+  const listEl = $('knowHudList');
+  if (!list.length) {
+    if (state.knowScope === 'canvas') {
+      listEl.innerHTML = `<div class="know-empty">
+        本畫布尚未掛載知識卡。<br>
+        在上方貼上 <b>URL、.md 路徑、Obsidian 資料夾或純文字</b>，或切換至「全域知識庫」一鍵釘選既有知識卡。
+      </div>`;
+    } else {
+      listEl.innerHTML = `<div class="know-empty">
+        全域知識庫尚無資料。<br>
+        新增的知識卡會跨對話保留，隨時可釘選到任意畫布。
+      </div>`;
+    }
+    updateKnowledgeFocusUi();
+    return;
+  }
+
+  listEl.innerHTML = list.map((it) => {
+    const km = KNOW_KIND_META[it.kind] || KNOW_KIND_META.text;
+    const meta = it.meta || {};
+    const isPinned = pinnedSet.has(it.id);
+    const isLocked = Boolean(state.knowledgeFocus.active && state.knowledgeFocus.cardId === it.id);
+    const pathText = formatKnowledgePathLabel(it);
+    const pinBtn = curKey
+      ? `<button type="button" class="know-ico-btn${isPinned ? ' is-pinned' : ''}" data-know-toggle-pin="${esc(it.id)}" title="${isPinned ? '從本畫布移出（保留在全域知識庫）' : '釘選為本畫布獨立圖卡'}" aria-label="${isPinned ? '從本畫布移出' : '釘選到本畫布'}">${ico(isPinned ? 'pin' : 'pin-off', 'ico-xs')}</button>`
+      : '';
+    const claudeBadge = (it.kind === 'obsidian' && meta.hasClaudeMd)
+      ? `<span class="know-claude-badge" title="已自動偵測 ${esc(meta.claudeMdName || 'CLAUDE.md')}">CLAUDE.md</span>`
+      : '';
+    const extraMeta = [];
+    const linkedCount = (turnsByCard.get(it.id) || []).filter(tid => findTurn(tid)).length;
+    if (linkedCount > 0) extraMeta.push(`連結 ${linkedCount} 個節點`);
+    if (it.kind === 'obsidian') {
+      extraMeta.push(meta.exists === false ? '資料夾不存在' : `${meta.mdCount || 0} 篇 MD`);
+      if (meta.vaultName) extraMeta.push(`Vault: ${meta.vaultName}`);
+    } else if (it.kind === 'markdown' && meta.exists === false) {
+      extraMeta.push('檔案不存在');
+    } else if (it.kind === 'url' && meta.host) {
+      extraMeta.push(meta.host);
+    }
+
+    return `<div class="know-item ${km.cls}${isLocked ? ' is-locked' : ''}" data-kid="${esc(it.id)}">
+      <div class="know-item-top">
+        <span class="know-kind-tag ${km.cls}">${ico(km.icon, 'ico-xs')}<span>${esc(km.label)}</span></span>
+        ${claudeBadge}
+        <button type="button" class="know-item-title" data-know-open="${esc(it.id)}" title="檢視知識卡詳情：${esc(it.title)}">${esc(it.title)}</button>
+        <div class="know-item-acts">
+          <button type="button" class="know-ico-btn" data-know-paste="${esc(it.id)}" title="貼入終端機" aria-label="貼入終端機">${ico('terminal', 'ico-xs')}</button>
+          ${pinBtn}
+          <button type="button" class="know-ico-btn danger" data-know-del="${esc(it.id)}" title="永久刪除此知識卡" aria-label="刪除知識卡">${ico('trash-2', 'ico-xs')}</button>
+        </div>
+      </div>
+      <button type="button" class="know-path-btn${isLocked ? ' is-locked' : ''}" data-know-focus="${esc(it.id)}" title="點擊路徑快速聚焦鎖定畫布圖卡，再點一次往返原對話節點">
+        ${ico('arrow-left-right', 'ico-xs')}
+        <span>${esc(pathText)}</span>
+      </button>
+      ${extraMeta.length ? `<div class="know-item-meta">${extraMeta.map(x => `<span>${esc(x)}</span>`).join(' · ')}</div>` : ''}
+    </div>`;
+  }).join('');
+
+  updateKnowledgeFocusUi();
+}
+
+async function selectKnowledgeCard(cardId, { relFile = '' } = {}) {
+  const item = findKnowledgeItem(cardId);
+  if (!item) return;
+  state.selectedKnowledgeId = cardId;
+  state.selectedKnowledgeRelFile = relFile || '';
+  state.selected = null;
+
+  document.querySelectorAll('.node.sel').forEach(el => {
+    el.classList.remove('sel');
+    const rec = nodeDomCache.get(el.dataset.id);
+    if (rec) rec.cls = el.className;
+  });
+  document.querySelectorAll('.kcard').forEach(el => {
+    el.classList.toggle('sel', el.dataset.kid === cardId);
+  });
+
+  if (isNarrow()) $('side').classList.add('hidden');
+  $('detail').classList.remove('hidden');
+  $('annot').classList.add('hidden');
+  $('detailBranchBtn').classList.add('hidden');
+  $('detailDeleteTurnBtn').classList.add('hidden');
+  $('detailSummarizeBtn').classList.add('hidden');
+  $('detailMemGroup').classList.add('hidden');
+  hideSelMemPopup();
+  syncDrawerBackdrop();
+
+  const km = KNOW_KIND_META[item.kind] || KNOW_KIND_META.text;
+  $('detailKind').innerHTML = `${ico(km.icon, 'ico-xs')}<span>知識卡 · ${esc(km.label)}</span>`;
+  $('detailTime').textContent = item.updatedAt ? fmtTime(item.updatedAt) : '';
+  $('detailBody').innerHTML = '<div class="muted">載入知識卡內容…</div>';
+
+  try {
+    const q = new URLSearchParams({ id: cardId });
+    if (relFile) q.set('file', relFile);
+    const r = await fetch('/api/knowledge/detail?' + q.toString(), { cache: 'no-store' });
+    if (!r.ok) {
+      const errData = await r.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${r.status}`);
+    }
+    const data = await r.json();
+    if (state.selectedKnowledgeId !== cardId) return;
+    if (data.item) {
+      // 同步本地最新偵測結果（例如新建立的 CLAUDE.md）
+      const st = getKnowledgeState();
+      const idx = st.items.findIndex(x => x.id === cardId);
+      if (idx >= 0) {
+        st.items[idx] = data.item;
+        state.lastKnowHudSig = '';
+        state.lastKnowCanvasSig = '';
+        renderKnowledgeHud();
+        renderKnowledgeCards();
+      }
+    }
+    renderKnowledgeDetail(data);
+  } catch (err) {
+    if (state.selectedKnowledgeId !== cardId) return;
+    $('detailBody').innerHTML = `<div class="detail-diag-missing">${ico('alert-triangle', 'ico')}<div>讀取知識卡失敗：${esc(err.message)}</div></div>`;
+  }
+}
+
+function renderKnowledgeDetail(data) {
+  const item = data.item;
+  if (!item) return;
+  const meta = item.meta || {};
+  const km = KNOW_KIND_META[item.kind] || KNOW_KIND_META.text;
+  const { curKey, pinnedIds } = getKnowledgeState();
+  const isPinned = curKey && pinnedIds.includes(item.id);
+  const isLocked = Boolean(state.knowledgeFocus.active && state.knowledgeFocus.cardId === item.id);
+  const pathText = formatKnowledgePathLabel(item);
+
+  const actBtns = [
+    `<button type="button" class="mini primary-soft btn-ico" data-kd-paste="${esc(item.id)}">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>`,
+  ];
+  if (item.source) {
+    actBtns.push(`<button type="button" class="mini btn-ico" data-kd-copy="${esc(item.source)}">${ico('copy', 'ico-xs')}<span>複製路徑/連結</span></button>`);
+  }
+  if (item.kind === 'url' && /^https?:\/\//i.test(item.source)) {
+    actBtns.push(`<a class="mini btn-ico" href="${esc(item.source)}" target="_blank" rel="noopener noreferrer">${ico('external-link', 'ico-xs')}<span>開啟連結</span></a>`);
+  }
+  if (meta.obsidianUri && /^obsidian:\/\//i.test(meta.obsidianUri)) {
+    actBtns.push(`<a class="mini btn-ico" href="${esc(meta.obsidianUri)}">${ico('external-link', 'ico-xs')}<span>在 Obsidian 開啟</span></a>`);
+  }
+  if (item.kind === 'obsidian' || item.kind === 'markdown') {
+    actBtns.push(`<button type="button" class="mini btn-ico" data-kd-refresh="${esc(item.id)}">${ico('rotate-cw', 'ico-xs')}<span>重新偵測</span></button>`);
+  }
+  if (curKey) {
+    actBtns.push(`<button type="button" class="mini btn-ico" data-kd-toggle-pin="${esc(item.id)}">${ico(isPinned ? 'pin-off' : 'pin', 'ico-xs')}<span>${isPinned ? '移出本畫布' : '釘選到本畫布'}</span></button>`);
+  }
+  actBtns.push(`<button type="button" class="mini danger-btn btn-ico" data-kd-del="${esc(item.id)}">${ico('trash-2', 'ico-xs')}<span>刪除</span></button>`);
+
+  let mainSections = '';
+
+  const { turnsByCard: detailTurnsByCard } = computeKnowledgeNodeMap();
+  const linkedTurns = (detailTurnsByCard.get(item.id) || []).filter(tid => findTurn(tid));
+  if (linkedTurns.length) {
+    mainSections += `<section class="know-file-section" aria-label="引用此知識卡的對話節點">
+      <div class="know-file-section-head">
+        <span>引用此知識卡的節點（${linkedTurns.length}）</span>
+      </div>
+      <div class="know-file-list">
+        ${linkedTurns.map((tid) => {
+          const tTitle = turnDisplayTitle(tid, tid);
+          return `<div class="know-file-row">
+            <button type="button" class="know-file-open-btn" data-kd-jump-node="${esc(tid)}" title="跳躍至節點：${esc(tTitle)}">
+              ${ico('arrow-left-right', 'ico-xs')}
+              <span class="know-file-name">${esc(tTitle)}</span>
+            </button>
+            <button type="button" class="know-ico-btn danger" data-kd-unlink-node="${esc(tid)}" title="取消與此節點的連結" aria-label="取消與此節點的連結">${ico('x', 'ico-xs')}</button>
+          </div>`;
+        }).join('')}
+      </div>
+    </section>`;
+  }
+
+  if (data.error) {
+    mainSections += `<div class="detail-diag-missing">${ico('alert-triangle', 'ico')}<div>${esc(data.error)}</div></div>`;
+  }
+
+  if (item.kind === 'obsidian') {
+    if (meta.hasClaudeMd) {
+      mainSections += `<section class="know-claude-panel" aria-label="偵測到 CLAUDE.md">
+        <div class="know-claude-panel-head">
+          <span>${ico('file-check', 'ico-xs')} 已自動偵測 ${esc(meta.claudeMdName || 'CLAUDE.md')}</span>
+          <button type="button" class="mini" data-kd-paste="${esc(item.id)}">貼入索引導覽指令</button>
+        </div>
+        <div class="know-claude-panel-body md">${data.claudeMdContent ? md(data.claudeMdContent) : '<div class="muted">（檔案為空）</div>'}</div>
+      </section>`;
+    } else if (meta.exists) {
+      mainSections += `<div class="know-claude-missing">
+        尚未在此資料夾偵測到 <code>CLAUDE.md</code>。<br>
+        你仍可直接點「貼入終端機」指引 AI 按需查詢此資料夾，或在該目錄建立 <code>CLAUDE.md</code> 與索引檔後按「重新偵測」。
+      </div>`;
+    }
+
+    const entries = Array.isArray(meta.entries) ? meta.entries : [];
+    if (entries.length) {
+      mainSections += `<section class="know-file-section" aria-label="資料夾 Markdown 筆記清單">
+        <div class="know-file-section-head">
+          <span>筆記目錄（${meta.mdCount || entries.length} 篇${meta.truncated ? '+' : ''}）</span>
+          <input type="search" id="knowFileFilter" class="know-file-filter" aria-label="篩選資料夾筆記" placeholder="篩選檔名或標題…">
+        </div>
+        <div id="knowFileList" class="know-file-list">
+          ${entries.map((f) => {
+            const isActive = data.selectedFile === f.relPath;
+            const badge = f.isClaudeMd
+              ? '<span class="know-claude-badge">CLAUDE.md</span>'
+              : (f.isIndex ? '<span class="kcard-chip">索引</span>' : '');
+            return `<div class="know-file-row${isActive ? ' is-active' : ''}" data-file-search="${esc((f.title + ' ' + f.relPath).toLowerCase())}">
+              <button type="button" class="know-file-open-btn" data-kd-open-file="${esc(f.relPath)}" title="預覽 ${esc(f.relPath)}">
+                ${ico('file-text', 'ico-xs')}
+                <span class="know-file-name">${esc(f.title)}</span>
+                ${badge}
+              </button>
+              <button type="button" class="know-ico-btn" data-kd-paste-file="${esc(f.relPath)}" title="貼入此筆記路徑到終端機" aria-label="貼入筆記路徑">${ico('terminal', 'ico-xs')}</button>
+            </div>`;
+          }).join('')}
+        </div>
+      </section>`;
+    }
+
+    if (data.selectedFile) {
+      mainSections += `<div class="know-md-preview">
+        <div class="know-detail-acts" style="margin-bottom:8px;justify-content:space-between;">
+          <strong style="font-size:12px;">${esc(data.selectedFile)}</strong>
+          <button type="button" class="mini primary-soft btn-ico" data-kd-paste-file="${esc(data.selectedFile)}">${ico('terminal', 'ico-xs')}<span>貼入此筆記路徑</span></button>
+        </div>
+        <div class="md">${data.selectedFileContent ? md(data.selectedFileContent) : '<div class="muted">（檔案為空）</div>'}</div>
+      </div>`;
+    }
+  } else if (item.kind === 'markdown') {
+    if (data.fileContent) {
+      mainSections += `<div class="know-md-preview md">${md(data.fileContent)}</div>`;
+    }
+  } else if (item.kind === 'text') {
+    mainSections += `<div class="know-md-preview md">${md(item.content || '')}</div>`;
+  } else if (item.kind === 'url') {
+    mainSections += `<div class="know-md-preview">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">連結位址</div>
+      <div style="word-break:break-all;font-family:ui-monospace,Consolas,monospace;font-size:12px;">${esc(item.source)}</div>
+      ${item.content ? `<div class="md" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line-soft);">${md(item.content)}</div>` : ''}
+    </div>`;
+  }
+
+  const editForm = `<details class="know-edit-box">
+    <summary>編輯標題與備註</summary>
+    <form class="know-edit-form" data-kd-edit-form="${esc(item.id)}">
+      <input type="text" name="title" aria-label="知識卡標題" value="${esc(item.title)}" maxlength="160" required>
+      ${item.kind !== 'text' ? `<input type="text" name="source" aria-label="來源路徑或連結" value="${esc(item.source || '')}" maxlength="1024">` : ''}
+      <textarea name="content" rows="4" aria-label="${item.kind === 'text' ? '純文字內容' : '補充備註'}" placeholder="${item.kind === 'text' ? '輸入知識內容…' : '選填補充備註…'}" maxlength="20000">${esc(item.content || '')}</textarea>
+      <div class="know-detail-acts">
+        <button type="submit" class="mini primary-soft">儲存變更</button>
+      </div>
+    </form>
+  </details>`;
+
+  $('detailBody').innerHTML = `<div class="know-detail-card">
+    <div class="know-detail-head-box ${km.cls}">
+      <div class="know-detail-title">${esc(item.title)}</div>
+      <button type="button" class="know-path-btn${isLocked ? ' is-locked' : ''}" data-know-focus="${esc(item.id)}" title="點擊快速在畫布知識卡與對話節點之間往返鎖定">
+        ${ico('arrow-left-right', 'ico-xs')}
+        <span>${esc(pathText)}</span>
+        <span data-detail-focus-hint style="margin-left:auto;font-family:inherit;font-size:10.5px;">${isLocked ? '往返鎖定中 · 點此返回節點' : '點擊聚焦鎖定畫布圖卡'}</span>
+      </button>
+      <div class="know-detail-acts">${actBtns.join('')}</div>
+    </div>
+    ${mainSections}
+    ${editForm}
+  </div>`;
+
+  const fileFilter = $('knowFileFilter');
+  if (fileFilter) {
+    fileFilter.addEventListener('input', () => {
+      const q = fileFilter.value.trim().toLowerCase();
+      document.querySelectorAll('#knowFileList .know-file-row').forEach((row) => {
+        const hay = row.dataset.fileSearch || '';
+        row.style.display = (!q || hay.includes(q)) ? '' : 'none';
+      });
+    });
+  }
+}
+
+async function submitKnowledgeAdd() {
+  const inp = $('knowAddInput');
+  if (!inp) return;
+  const raw = inp.value.trim();
+  if (!raw) return;
+  const btn = $('knowAddSubmit');
+  if (btn) btn.disabled = true;
+  try {
+    const curKey = (state.current && state.current.key) || '';
+    const res = await post(knowledgeApiUrl(), {
+      op: 'add',
+      input: raw,
+      groupKey: curKey,
+      pin: Boolean(curKey),
+    });
+    inp.value = '';
+    updateKnowDetectBadge();
+    if (res && res.knowledge) {
+      if (curKey) state.knowScope = 'canvas';
+      applyLocalKnowledge(res.knowledge);
+    }
+    const created = res && res.result && res.result.item;
+    if (created) {
+      if (created.kind === 'obsidian' && created.meta && created.meta.hasClaudeMd) {
+        toast(`已加入知識卡「${created.title}」並自動偵測到 ${created.meta.claudeMdName || 'CLAUDE.md'}！`, 3400);
+      } else if (res.result && res.result.existed) {
+        toast(`已從全域知識庫釘選「${created.title}」至畫布`, 2400);
+      } else {
+        toast(`已加入知識卡「${created.title}」`, 2200);
+      }
+    }
+  } catch (err) {
+    toast('加入知識卡失敗：' + err.message, 4000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function updateKnowDetectBadge() {
+  const inp = $('knowAddInput');
+  const badge = $('knowDetectBadge');
+  if (!inp || !badge) return;
+  const hint = detectInputKindHint(inp.value);
+  badge.textContent = hint.text;
+  badge.className = 'know-detect-badge' + (hint.kind ? ` is-${hint.kind}` : '');
+}
+
+async function toggleKnowledgePin(cardId) {
+  const { curKey, pinnedIds } = getKnowledgeState();
+  if (!curKey) { toast('請先開啟任一對話畫布', 2200); return; }
+  const isPinned = pinnedIds.includes(cardId);
+  try {
+    const res = await post(knowledgeApiUrl(), { op: isPinned ? 'unpin' : 'pin', id: cardId, groupKey: curKey });
+    if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    if (state.selectedKnowledgeId === cardId) selectKnowledgeCard(cardId, { relFile: state.selectedKnowledgeRelFile });
+    toast(isPinned ? '已從本畫布移出（保留於全域知識庫）' : '已釘選為本畫布獨立知識卡', 2200);
+  } catch (err) {
+    toast('更新釘選失敗：' + err.message, 3500);
+  }
+}
+
+async function deleteKnowledgeItem(cardId) {
+  try {
+    const res = await post(knowledgeApiUrl(), { op: 'delete', id: cardId });
+    if (state.selectedKnowledgeId === cardId) closeDetail();
+    if (state.knowledgeFocus.cardId === cardId) {
+      state.knowledgeFocus = { active: false, cardId: null, lastCardId: null, returnAnchor: null };
+    }
+    if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    toast('已刪除知識卡', 2000);
+  } catch (err) {
+    toast('刪除失敗：' + err.message, 3500);
+  }
+}
+
+async function refreshKnowledgeItem(cardId) {
+  try {
+    const res = await post(knowledgeApiUrl(), { op: 'refresh', id: cardId });
+    if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    if (state.selectedKnowledgeId === cardId) await selectKnowledgeCard(cardId, { relFile: state.selectedKnowledgeRelFile });
+    const updated = res && res.result;
+    if (updated && updated.kind === 'obsidian' && updated.meta && updated.meta.hasClaudeMd) {
+      toast(`重新偵測完成：已偵測到 ${updated.meta.claudeMdName || 'CLAUDE.md'}（${updated.meta.mdCount || 0} 篇筆記）`, 3000);
+    } else {
+      toast('已重新偵測本地路徑狀態', 2000);
+    }
+  } catch (err) {
+    toast('重新偵測失敗：' + err.message, 3500);
+  }
+}
+
+$('knowHudToggle').addEventListener('click', () => setKnowOpen(!state.knowOpen));
+$('knowHudClose').addEventListener('click', () => setKnowOpen(false));
+$('knowFocusReturnPill').addEventListener('click', () => returnFromKnowledgeFocus());
+
+$('knowScopeTabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-know-scope]');
+  if (!tab) return;
+  const next = tab.dataset.knowScope;
+  if (next && next !== state.knowScope) {
+    state.knowScope = next;
+    state.lastKnowHudSig = '';
+    renderKnowledgeHud();
+  }
+});
+
+$('knowAddInput').addEventListener('input', updateKnowDetectBadge);
+$('knowAddInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    submitKnowledgeAdd();
+  }
+});
+$('knowAddForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  submitKnowledgeAdd();
+});
+
+$('knowPasteAllBtn').addEventListener('click', () => {
+  pasteToTerminalOrCopy(formatAllPinnedKnowledgePrompt(), '畫布知識卡');
+});
+
+async function linkKnowledgeToTurn(cardId, turnId, { unlink = false } = {}) {
+  const { curKey } = getKnowledgeState();
+  if (!curKey || !cardId || !turnId) return;
+  try {
+    const res = await post(knowledgeApiUrl(), {
+      op: unlink ? 'unlink' : 'link',
+      id: cardId,
+      turnId,
+      groupKey: curKey,
+    });
+    if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    if (state.selectedKnowledgeId === cardId) {
+      await selectKnowledgeCard(cardId, { relFile: state.selectedKnowledgeRelFile });
+    }
+    toast(unlink ? '已取消節點與知識卡連結' : '已將知識卡連結至此節點', 2000);
+  } catch (err) {
+    toast((unlink ? '取消連結失敗：' : '連結失敗：') + err.message, 3500);
+  }
+}
+
+function closeKnowNodeMenu() {
+  state.knowNodeMenuTurnId = null;
+  const menu = $('knowNodeMenu');
+  if (menu) menu.classList.add('hidden');
+}
+
+function renderKnowNodeMenuList(turnId) {
+  const listEl = $('knowNodeMenuList');
+  if (!listEl) return;
+  const { items, links } = getKnowledgeState();
+  if (!items.length) {
+    listEl.innerHTML = '<div class="know-node-menu-empty">尚無既有知識卡，請直接於下方貼上連結、.md 路徑、Obsidian 資料夾或文字新增。</div>';
+    return;
+  }
+  listEl.innerHTML = items.map((it) => {
+    const km = KNOW_KIND_META[it.kind] || KNOW_KIND_META.text;
+    const isLinked = Array.isArray(links[it.id]) && links[it.id].includes(turnId);
+    return `<button type="button" class="know-node-pick-btn${isLinked ? ' is-linked' : ''}" data-know-node-toggle="${esc(it.id)}" aria-pressed="${isLinked}">
+      ${ico(isLinked ? 'check-square' : km.icon, 'ico-xs')}
+      <span class="know-node-pick-title">${esc(it.title)}</span>
+      <span class="know-kind-tag ${km.cls}">${esc(km.label)}</span>
+    </button>`;
+  }).join('');
+}
+
+function openKnowNodeMenu(anchorEl, turnId) {
+  const menu = $('knowNodeMenu');
+  if (!menu || !anchorEl || !turnId) return;
+  if (state.knowNodeMenuTurnId === turnId && !menu.classList.contains('hidden')) {
+    closeKnowNodeMenu();
+    return;
+  }
+  closeMemTargetMenu();
+  state.knowNodeMenuTurnId = turnId;
+  const tTitle = turnDisplayTitle(turnId, '此節點').slice(0, 18);
+  $('knowNodeMenuTitle').textContent = `連結知識卡 → ${tTitle}`;
+  renderKnowNodeMenuList(turnId);
+  $('knowNodeAddInput').value = '';
+  menu.classList.remove('hidden');
+
+  const r = anchorEl.getBoundingClientRect();
+  const mw = menu.offsetWidth || 316;
+  const mh = menu.offsetHeight || 220;
+  let left = Math.min(window.innerWidth - mw - 10, Math.max(10, r.left));
+  let top = r.bottom + 6;
+  if (top + mh > window.innerHeight - 10) {
+    top = Math.max(10, r.top - mh - 6);
+  }
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+  $('knowNodeAddInput').focus();
+}
+
+$('knowNodeMenuClose').addEventListener('click', () => closeKnowNodeMenu());
+$('knowNodeMenuList').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-know-node-toggle]');
+  if (!btn || !state.knowNodeMenuTurnId) return;
+  const cardId = btn.dataset.knowNodeToggle;
+  const isLinked = btn.classList.contains('is-linked');
+  linkKnowledgeToTurn(cardId, state.knowNodeMenuTurnId, { unlink: isLinked });
+});
+$('knowNodeAddForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const turnId = state.knowNodeMenuTurnId;
+  const inp = $('knowNodeAddInput');
+  const raw = inp ? inp.value.trim() : '';
+  if (!turnId || !raw) return;
+  const submitBtn = $('knowNodeAddSubmit');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const curKey = (state.current && state.current.key) || '';
+    const res = await post(knowledgeApiUrl(), {
+      op: 'add',
+      input: raw,
+      groupKey: curKey,
+      pin: true,
+      linkTurnId: turnId,
+    });
+    inp.value = '';
+    if (res && res.knowledge) {
+      state.knowScope = 'canvas';
+      applyLocalKnowledge(res.knowledge);
+    }
+    const created = res && res.result && res.result.item;
+    closeKnowNodeMenu();
+    if (created) {
+      if (created.kind === 'obsidian' && created.meta && created.meta.hasClaudeMd) {
+        toast(`已新增並連結「${created.title}」（偵測到 ${created.meta.claudeMdName || 'CLAUDE.md'}）`, 3200);
+      } else {
+        toast(`已新增知識卡「${created.title}」並連結至此節點`, 2400);
+      }
+    }
+  } catch (err) {
+    toast('新增並連結失敗：' + err.message, 3500);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
+
+$('knowJumpSelect').addEventListener('change', (e) => {
+  const val = e.target.value;
+  e.target.value = '';
+  if (!val) return;
+  if (val.startsWith('node:')) {
+    jumpToReferencedNode(val.slice(5));
+  } else if (val.startsWith('card:')) {
+    toggleKnowledgeFocus(val.slice(5));
+  }
+});
+
+if (elKnowEdges) {
+  elKnowEdges.addEventListener('pointerover', (e) => {
+    const hit = e.target.closest('[data-know-edge-card]');
+    if (!hit) return;
+    const next = { cardId: hit.dataset.knowEdgeCard, turnId: hit.dataset.knowEdgeTurn || '' };
+    if (state.knowHoverLink && state.knowHoverLink.cardId === next.cardId && state.knowHoverLink.turnId === next.turnId) return;
+    state.knowHoverLink = next;
+    if (next.turnId) highlightCanvasNodes([next.turnId]);
+    renderKnowledgeLinks();
+  });
+  elKnowEdges.addEventListener('pointerout', (e) => {
+    const hit = e.target.closest('[data-know-edge-card]');
+    if (!hit) return;
+    const rel = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('[data-know-edge-card]') : null;
+    if (rel && rel.dataset.knowEdgeCard === hit.dataset.knowEdgeCard && rel.dataset.knowEdgeTurn === hit.dataset.knowEdgeTurn) return;
+    state.knowHoverLink = null;
+    highlightCanvasNodes([]);
+    renderKnowledgeLinks();
+  });
+  elKnowEdges.addEventListener('click', (e) => {
+    if (dragMoved) return;
+    const hit = e.target.closest('[data-know-edge-card]');
+    if (!hit) return;
+    e.stopPropagation();
+    const cardId = hit.dataset.knowEdgeCard;
+    const turnId = hit.dataset.knowEdgeTurn;
+    const end = hit.dataset.knowEdgeEnd || '';
+    if (end === 'node') {
+      jumpToKnowledgeFromTurn(cardId, turnId);
+      return;
+    }
+    if (end === 'card') {
+      jumpToReferencedNode(turnId, cardId);
+      return;
+    }
+    // 點擊路徑本體：若目前正在檢視／鎖定知識卡，或點擊點較靠近知識卡側 → 跳至引用節點；反之 → 跳至知識卡
+    const isOnCard = Boolean(
+      (state.knowledgeFocus.active && state.knowledgeFocus.cardId === cardId)
+      || state.selectedKnowledgeId === cardId
+    );
+    if (isOnCard) {
+      jumpToReferencedNode(turnId, cardId);
+      return;
+    }
+    const r = elCanvas.getBoundingClientRect();
+    const wx = (e.clientX - r.left - state.view.x) / state.view.k;
+    const wy = (e.clientY - r.top - state.view.y) / state.view.k;
+    const x1 = Number(hit.dataset.x1 || 0), y1 = Number(hit.dataset.y1 || 0);
+    const x2 = Number(hit.dataset.x2 || 0), y2 = Number(hit.dataset.y2 || 0);
+    const distToCard = Math.hypot(wx - x1, wy - y1);
+    const distToNode = Math.hypot(wx - x2, wy - y2);
+    if (distToCard < distToNode) {
+      jumpToReferencedNode(turnId, cardId);
+    } else {
+      jumpToKnowledgeFromTurn(cardId, turnId);
+    }
+  });
+}
+
+$('knowHudList').addEventListener('click', (e) => {
+  const focusBtn = e.target.closest('[data-know-focus]');
+  if (focusBtn) {
+    toggleKnowledgeFocus(focusBtn.dataset.knowFocus);
+    return;
+  }
+  const openBtn = e.target.closest('[data-know-open]');
+  if (openBtn) {
+    selectKnowledgeCard(openBtn.dataset.knowOpen);
+    return;
+  }
+  const pasteBtn = e.target.closest('[data-know-paste]');
+  if (pasteBtn) {
+    const it = findKnowledgeItem(pasteBtn.dataset.knowPaste);
+    if (it) pasteToTerminalOrCopy(formatKnowledgePromptClient(it), `知識卡「${it.title}」`);
+    return;
+  }
+  const pinBtn = e.target.closest('[data-know-toggle-pin]');
+  if (pinBtn) {
+    toggleKnowledgePin(pinBtn.dataset.knowTogglePin);
+    return;
+  }
+  const delBtn = e.target.closest('[data-know-del]');
+  if (delBtn) {
+    deleteKnowledgeItem(delBtn.dataset.knowDel);
+  }
+});
+
+if (elKnowledgeCards) {
+  elKnowledgeCards.addEventListener('click', (e) => {
+    if (dragMoved) return;
+    const jumpNodeBtn = e.target.closest('[data-kcard-jump-node]');
+    if (jumpNodeBtn) {
+      e.stopPropagation();
+      jumpToReferencedNode(jumpNodeBtn.dataset.kcardJumpNode, jumpNodeBtn.dataset.kcardFrom || '');
+      return;
+    }
+    const pathJumpBtn = e.target.closest('[data-kcard-path-jump]');
+    if (pathJumpBtn) {
+      e.stopPropagation();
+      const cid = pathJumpBtn.dataset.kcardPathJump;
+      const { turnsByCard } = computeKnowledgeNodeMap();
+      const linked = (turnsByCard.get(cid) || []).filter(tid => findTurn(tid));
+      if (linked.length) {
+        const idx = (state.knowCycleByCard.get(cid) || 0) % linked.length;
+        state.knowCycleByCard.set(cid, (idx + 1) % linked.length);
+        jumpToReferencedNode(linked[idx], cid);
+      } else {
+        toggleKnowledgeFocus(cid);
+      }
+      return;
+    }
+    const focusBtn = e.target.closest('[data-know-focus]');
+    if (focusBtn) {
+      e.stopPropagation();
+      toggleKnowledgeFocus(focusBtn.dataset.knowFocus);
+      return;
+    }
+    const pasteBtn = e.target.closest('[data-kcard-paste]');
+    if (pasteBtn) {
+      e.stopPropagation();
+      const it = findKnowledgeItem(pasteBtn.dataset.kcardPaste);
+      if (it) pasteToTerminalOrCopy(formatKnowledgePromptClient(it), `知識卡「${it.title}」`);
+      return;
+    }
+    const unpinBtn = e.target.closest('[data-kcard-unpin]');
+    if (unpinBtn) {
+      e.stopPropagation();
+      toggleKnowledgePin(unpinBtn.dataset.kcardUnpin);
+      return;
+    }
+    const cardEl = e.target.closest('.kcard[data-kid]');
+    if (cardEl) {
+      selectKnowledgeCard(cardEl.dataset.kid);
+    }
+  });
+  elKnowledgeCards.addEventListener('pointerover', (e) => {
+    const cardEl = e.target.closest('.kcard[data-kid]');
+    const nextCid = cardEl ? cardEl.dataset.kid : '';
+    if ((state.knowHoverLink && state.knowHoverLink.cardId === nextCid && !state.knowHoverLink.turnId) || (!nextCid && !state.knowHoverLink)) return;
+    if (nextCid) {
+      state.knowHoverLink = { cardId: nextCid, turnId: '' };
+      const { turnsByCard } = computeKnowledgeNodeMap();
+      highlightCanvasNodes(turnsByCard.get(nextCid) || []);
+    } else {
+      state.knowHoverLink = null;
+      highlightCanvasNodes([]);
+    }
+    renderKnowledgeLinks();
+  });
+  elKnowledgeCards.addEventListener('pointerleave', () => {
+    if (!state.knowHoverLink) return;
+    state.knowHoverLink = null;
+    highlightCanvasNodes([]);
+    renderKnowledgeLinks();
+  });
+}
+
+$('detailBody').addEventListener('click', async (e) => {
+  if (!state.selectedKnowledgeId) return;
+  const focusBtn = e.target.closest('[data-know-focus]');
+  if (focusBtn) {
+    toggleKnowledgeFocus(focusBtn.dataset.knowFocus, { openDetail: false });
+    return;
+  }
+  const jumpNodeBtn = e.target.closest('[data-kd-jump-node]');
+  if (jumpNodeBtn) {
+    jumpToReferencedNode(jumpNodeBtn.dataset.kdJumpNode, state.selectedKnowledgeId);
+    return;
+  }
+  const unlinkNodeBtn = e.target.closest('[data-kd-unlink-node]');
+  if (unlinkNodeBtn) {
+    linkKnowledgeToTurn(state.selectedKnowledgeId, unlinkNodeBtn.dataset.kdUnlinkNode, { unlink: true });
+    return;
+  }
+  const pasteBtn = e.target.closest('[data-kd-paste]');
+  if (pasteBtn) {
+    const it = findKnowledgeItem(pasteBtn.dataset.kdPaste);
+    if (it) pasteToTerminalOrCopy(formatKnowledgePromptClient(it), `知識卡「${it.title}」`);
+    return;
+  }
+  const pasteFileBtn = e.target.closest('[data-kd-paste-file]');
+  if (pasteFileBtn) {
+    const it = findKnowledgeItem(state.selectedKnowledgeId);
+    if (it) pasteToTerminalOrCopy(formatKnowledgePromptClient(it, { relFile: pasteFileBtn.dataset.kdPasteFile }), '知識文件路徑');
+    return;
+  }
+  const openFileBtn = e.target.closest('[data-kd-open-file]');
+  if (openFileBtn) {
+    selectKnowledgeCard(state.selectedKnowledgeId, { relFile: openFileBtn.dataset.kdOpenFile });
+    return;
+  }
+  const copyBtn = e.target.closest('[data-kd-copy]');
+  if (copyBtn) {
+    try {
+      await navigator.clipboard.writeText(copyBtn.dataset.kdCopy);
+      toast('已複製到剪貼簿', 1800);
+    } catch {
+      toast('無法存取剪貼簿', 2500);
+    }
+    return;
+  }
+  const refreshBtn = e.target.closest('[data-kd-refresh]');
+  if (refreshBtn) {
+    refreshKnowledgeItem(refreshBtn.dataset.kdRefresh);
+    return;
+  }
+  const pinBtn = e.target.closest('[data-kd-toggle-pin]');
+  if (pinBtn) {
+    toggleKnowledgePin(pinBtn.dataset.kdTogglePin);
+    return;
+  }
+  const delBtn = e.target.closest('[data-kd-del]');
+  if (delBtn) {
+    deleteKnowledgeItem(delBtn.dataset.kdDel);
+  }
+});
+
+$('detailBody').addEventListener('submit', async (e) => {
+  const form = e.target.closest('[data-kd-edit-form]');
+  if (!form) return;
+  e.preventDefault();
+  const id = form.dataset.kdEditForm;
+  const fd = new FormData(form);
+  const patch = {
+    op: 'update',
+    id,
+    title: String(fd.get('title') || '').trim(),
+    content: String(fd.get('content') || ''),
+  };
+  if (form.querySelector('input[name="source"]')) {
+    patch.source = String(fd.get('source') || '').trim();
+  }
+  try {
+    const res = await post(knowledgeApiUrl(), patch);
+    if (res && res.knowledge) applyLocalKnowledge(res.knowledge);
+    await selectKnowledgeCard(id, { relFile: state.selectedKnowledgeRelFile });
+    toast('已更新知識卡', 2000);
+  } catch (err) {
+    toast('更新失敗：' + err.message, 3500);
+  }
 });
 
 // ---------- 啟動 ----------
@@ -4085,30 +6764,65 @@ $('selMemPopup').addEventListener('click', async () => {
   window.TermPanel.init({
     post,
     onNotify: toast,
-    onTermsChange: (map) => {
+    onTermsChange: (map, activeMeta) => {
       state.termLiveGroups = map;
+      state.activeTerm = activeMeta || null;
+      if (state.resumedTarget && !state.resumedTarget.pending) {
+        if (!activeMeta || !activeMeta.alive || (state.resumedTarget.termId && activeMeta.id !== state.resumedTarget.termId)) {
+          state.resumedTarget = null;
+        }
+      }
       renderGroupList();
+      if (state.tree) {
+        state.lastTreeVisualSig = '';
+        renderTree();
+      }
+      renderTermContextBar();
     },
     onSelectTab: (meta) => {
+      state.activeTerm = meta || null;
       if (meta.groupKey) {
         if (state.pendingNew) clearPendingNew({ restoreHeader: true });
         if (!state.current || state.current.key !== meta.groupKey) {
           const g = state.groups.find(x => x.key === meta.groupKey);
           if (g) openGroup(g, { autoTerm: false });
+        } else if (state.tree) {
+          state.lastTreeVisualSig = '';
+          renderTree();
+          const pv = meta.id ? state.termPreviews.get(meta.id) : null;
+          const focusId = (pv && pv.id) || resolveTermActiveNodeId(state.tree);
+          const node = focusId ? state.lastNodes.find(n => n.id === focusId) : null;
+          if (node) focusNode(node);
+          if (focusId) pulseTermActiveNode(focusId);
         }
       } else if (state.pendingTabs.has(meta.id)) {
         const info = state.pendingTabs.get(meta.id);
         if (info && !info.dismissed) enterPendingNew(info);
       }
+      renderTermContextBar();
     },
     onCloseTab: (meta) => {
-      if (meta && meta.id) state.pendingTabs.delete(meta.id);
+      if (meta && meta.id) {
+        state.pendingTabs.delete(meta.id);
+        state.termPreviews.delete(meta.id);
+      }
       if (state.pendingNew && meta && state.pendingNew.termId === meta.id) {
         clearPendingNew({ restoreHeader: true });
       }
+      if (window.TermPanel && typeof window.TermPanel.getActiveMeta === 'function') {
+        state.activeTerm = window.TermPanel.getActiveMeta();
+      }
+      if (state.tree) {
+        state.lastTreeVisualSig = '';
+        renderTree();
+      }
+      renderTermContextBar();
     },
   });
+  $('termCtxLocateBtn').addEventListener('click', () => locateActiveTermOnCanvas());
   const key = location.hash.slice(1);
+  loadGlobalMemory();
+  loadGlobalKnowledge();
   await loadGroups();
   const visible = filteredGroups();
   const g = (key && state.groups.find(x => x.key === key)) || visible[0] || state.groups.find(x => !x.archived) || state.groups[0];
@@ -4121,6 +6835,10 @@ $('selMemPopup').addEventListener('click', async () => {
     } else {
       loadGroups();
       if (state.current) connectGroupStream();
+      else {
+        loadGlobalMemory();
+        loadGlobalKnowledge();
+      }
     }
   });
 })();

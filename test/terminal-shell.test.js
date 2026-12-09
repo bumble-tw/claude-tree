@@ -1,7 +1,9 @@
 'use strict';
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const terminal = require('../lib/terminal');
 
 describe('terminal: 支援 claude / agy / 單純 CLI (shell)', () => {
@@ -58,5 +60,25 @@ describe('terminal: 支援 claude / agy / 單純 CLI (shell)', () => {
       assert.equal(terminal.close(term.id), true);
       assert.equal(terminal.get(term.id), null);
     }
+  });
+
+  it('Windows 下應修補 node-pty 避免關閉 PTY 時 fork conpty_console_list_agent 彈出視窗', () => {
+    if (process.platform !== 'win32') return;
+    const { WindowsPtyAgent } = require('node-pty/lib/windowsPtyAgent');
+    assert.equal(WindowsPtyAgent.prototype._smindPatched, true);
+    const fakeAgent = { _innerPid: 0, _smindTreeKilled: false };
+    return WindowsPtyAgent.prototype._getConsoleProcessList.call(fakeAgent).then((list) => {
+      assert.deepEqual(list, []);
+    });
+  });
+
+  it('launch.js 與 server.js 的 codeStamp 檔案清單應完全一致，避免每次開啟誤判重啟', () => {
+    const extract = (file) => {
+      const src = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+      const m = src.match(/function codeStamp\(\)[\s\S]*?for \(const f of (\[[^\]]+\])\)/);
+      assert.ok(m, `${file} 應定義 codeStamp 檔案清單`);
+      return m[1];
+    };
+    assert.equal(extract('launch.js'), extract('server.js'));
   });
 });

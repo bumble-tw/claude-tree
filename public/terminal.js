@@ -115,13 +115,22 @@ window.TermPanel = (() => {
     return map;
   }
 
+  function getActiveMeta() {
+    const active = activeId ? tabs.get(activeId) : null;
+    return active && active.meta ? { ...active.meta } : null;
+  }
+
   function notifyLiveChange() {
     if (!onTermsChangeCb) return;
     const map = getLiveGroupMap();
-    const sig = [...map.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v.busy ? 1 : 0}`).join('|');
+    const active = getActiveMeta();
+    const activeSig = active
+      ? `${active.id}:${active.sessionId || ''}:${active.groupKey || ''}:${active.alive ? 1 : 0}:${active.busy ? 1 : 0}`
+      : '';
+    const sig = activeSig + '#' + [...map.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v.busy ? 1 : 0}`).join('|');
     if (sig === lastLiveSig) return;
     lastLiveSig = sig;
-    onTermsChangeCb(map);
+    onTermsChangeCb(map, active);
   }
 
   function renderTabs(force = false) {
@@ -482,12 +491,17 @@ window.TermPanel = (() => {
     if (activeId === id) {
       const next = [...tabs.keys()].pop() || null;
       activeId = null;
-      if (next) selectTab(next, { focus: true, notifyParent: false });
+      if (next) selectTab(next, { focus: true, notifyParent: true });
       else renderTabs(true);
     } else {
       renderTabs(true);
     }
     if (onCloseTabCb) onCloseTabCb(closedMeta);
+  }
+
+  function closeById(id) {
+    if (!id || !tabs.has(id)) return Promise.resolve(false);
+    return closeTab(id).then(() => true);
   }
 
   async function restartActive() {
@@ -518,6 +532,17 @@ window.TermPanel = (() => {
   function openOrFocus(meta, { focus = true } = {}) {
     createSlot(meta, { mount: false });
     selectTab(meta.id, { focus, notifyParent: false });
+  }
+
+  function focusById(id, { focus = true, notifyParent = false } = {}) {
+    if (!id || !tabs.has(id)) return false;
+    selectTab(id, { focus, notifyParent });
+    return true;
+  }
+
+  function hasLiveTerm(id) {
+    const entry = id ? tabs.get(id) : null;
+    return !!(entry && entry.meta && entry.meta.alive);
   }
 
   function focusBySession(sessionId, { focus = true } = {}) {
@@ -699,5 +724,5 @@ window.TermPanel = (() => {
     return { ok: true, tabId: target.meta.id, label: target.meta.label || '' };
   }
 
-  return { init, openOrFocus, focusBySession, focusByGroup, pasteText, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap };
+  return { init, openOrFocus, focusById, closeById, hasLiveTerm, focusBySession, focusByGroup, pasteText, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
 })();

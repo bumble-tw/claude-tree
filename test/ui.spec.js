@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { test, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
@@ -11,6 +12,13 @@ test.beforeAll(() => {
 });
 
 async function waitForDemoTree(page) {
+  // 等待前序測試建立的暫存 session 從列表快取過期，確保回到單一示範樹
+  await expect.poll(async () => {
+    const r = await page.request.get('/api/groups');
+    if (!r.ok()) return -1;
+    const list = await r.json();
+    return Array.isArray(list) ? list.length : -1;
+  }, { timeout: 10000 }).toBe(1);
   await page.goto('/');
   await expect(page).toHaveTitle('Session Mind');
   await expect(page.locator('#sessList li')).toHaveCount(1);
@@ -952,7 +960,23 @@ test('節點觸發 AI 摘要圖卡支線、自動偵測 MD/HTML 產出卡片與�
   }
 });
 
+async function resetMemoryStore(page) {
+  const headers = { origin: 'http://127.0.0.1:4399', 'x-session-mind': '1' };
+  const stRes = await page.request.get('/api/memory').catch(() => null);
+  if (stRes && stRes.ok()) {
+    const mem = await stRes.json();
+    for (const s of (mem.slots || [])) {
+      if (s.id !== 'slot-default') {
+        await page.request.post('/api/memory', { headers, data: { op: 'slot-delete', id: s.id } }).catch(() => {});
+      }
+    }
+    await page.request.post('/api/memory', { headers, data: { op: 'clear', slotId: 'slot-default' } }).catch(() => {});
+    await page.request.post('/api/memory', { headers, data: { op: 'slot-activate', id: 'slot-default' } }).catch(() => {});
+  }
+}
+
 test('跨節點暫存記憶區：AI 暫存擷取、詳情反白收錄、脈絡線與最終定案總結卡完整流程', async ({ page }) => {
+  await resetMemoryStore(page);
   await page.setViewportSize({ width: 1360, height: 860 });
   await waitForDemoTree(page);
 
@@ -1047,5 +1071,496 @@ test('跨節點暫存記憶區：AI 暫存擷取、詳情反白收錄、脈絡�
       await page.locator('#memClearBtn').click().catch(() => {});
       await expect(page.locator('#memHudCount')).toHaveText('0', { timeout: 4000 }).catch(() => {});
     }
+  }
+});
+
+test('跨對話多暫存記憶區：新增／改名／切換暫存區、各入口指定目標暫存區與跨 session 顯示', async ({ page }) => {
+  await resetMemoryStore(page);
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+
+  const memHud = page.locator('#memHud');
+  const memCard = page.locator('#memHudCard');
+  await expect(memHud).toBeVisible();
+
+  const createdSlots = [];
+  try {
+    // 1. 展開暫存記憶區，新增一個名為「架構設計」的新暫存區，並手動加入一筆條目
+    if (await memCard.evaluate(el => el.classList.contains('hidden'))) {
+      await page.locator('#memHudToggle').click();
+    }
+    await expect(memCard).not.toHaveClass(/\bhidden\b/);
+    await expect(page.locator('#memSlotTabs .mem-slot-tab')).toHaveCount(1);
+    await expect(page.locator('#memSlotDeleteBtn')).toBeDisabled();
+
+    await page.locator('#memSlotAddBtn').click();
+    await expect(page.locator('#memSlotEditor')).not.toHaveClass(/\bhidden\b/);
+    await page.locator('#memSlotNameInput').fill('架構設計');
+    await page.locator('#memSlotEditorOk').click();
+
+    await expect(page.locator('#memSlotTabs .mem-slot-tab')).toHaveCount(2, { timeout: 4000 });
+    await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('架構設計');
+    await expect(page.locator('#memSlotDeleteBtn')).toBeEnabled();
+
+    // 重新命名「架構設計」→「後端架構」
+    await page.locator('#memSlotRenameBtn').click();
+    await page.locator('#memSlotNameInput').fill('後端架構');
+    await page.locator('#memSlotEditorOk').click();
+    await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('後端架構', { timeout: 4000 });
+
+    // 2. 在畫布節點 hover 點擊「指定暫存區」箭頭，指定把 AI 暫存存入「預設暫存區」（而非目前 active 的「後端架構」）
+    const firstNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+    await firstNode.hover();
+    await firstNode.locator('[data-act="mem-extract-pick"]').click();
+    const targetMenu = page.locator('#memTargetMenu');
+    await expect(targetMenu).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
+    await expect(targetMenu.locator('.mem-target-item')).toHaveCount(2);
+
+    // 檢查目標選單展開時在淺色與深色主題下無無障礙嚴重違規
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(120);
+      const results = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題多暫存區與目標選單存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+
+    await targetMenu.locator('.mem-target-item', { hasText: '預設暫存區' }).click();
+    await expect(targetMenu).toHaveClass(/\bhidden\b/);
+    await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('預設暫存區', { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(1, { timeout: 6000 });
+
+    // 3. 先收合暫存卡避免遮住畫布節點，點開第二個節點，在詳情頁反白文字後點選「▾」指定存入「後端架構」
+    await page.locator('#memHudClose').click();
+    await expect(memCard).toHaveClass(/\bhidden\b/);
+    const secondNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
+    await secondNode.click();
+    await expect(page.locator('#detailBody .md')).toBeVisible({ timeout: 5000 });
+    await page.evaluate(() => {
+      const target = document.querySelector('#detailBody .md');
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node && node.textContent.trim().length < 6) node = walker.nextNode();
+      if (!node) return;
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, Math.min(node.textContent.length, 16));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.getElementById('detailBody').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await expect(page.locator('#selMemPopup')).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
+    await page.locator('#selMemPickBtn').click();
+    await expect(targetMenu).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
+    await targetMenu.locator('.mem-target-item', { hasText: '後端架構' }).click();
+    await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('後端架構', { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item').first()).toContainText('反白');
+
+    // 4. 在詳情頁「AI 擷取暫存 ▾」直接新建第三暫存區「UI 清單」並存入
+    await page.locator('#detailMemPickBtn').click();
+    await expect(targetMenu).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
+    await page.locator('#memTargetNewBtn').click();
+    await page.locator('#memTargetNewInput').fill('UI 清單');
+    await page.locator('#memTargetNewSubmit').click();
+    await expect(page.locator('#memSlotTabs .mem-slot-tab')).toHaveCount(3, { timeout: 5000 });
+    await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('UI 清單', { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(1, { timeout: 6000 });
+
+    // 5. 透過全域 /api/memory 寫入一筆來自其他 session 的條目，驗證跨 session 顯示與來源標籤
+    const crossRes = await page.request.post('/api/memory', {
+      headers: { origin: 'http://127.0.0.1:4399', 'x-session-mind': '1' },
+      data: {
+        op: 'add',
+        groupKey: 'g-other-session-demo',
+        groupTitle: '另一個對話',
+        turnId: 'turn-ext-1',
+        turnLabel: '跨對話節點',
+        text: '這是來自另一個 session 的共享定義',
+        origin: 'manual',
+      },
+    });
+    expect(crossRes.ok()).toBeTruthy();
+    await page.reload();
+    await waitForDemoTree(page);
+    await page.locator('#memHudToggle').click();
+    await expect(page.locator('#memSlotTabs .mem-slot-tab')).toHaveCount(3, { timeout: 5000 });
+    await expect(page.locator('#memHudList .mem-sess-badge')).toContainText('另一個對話', { timeout: 5000 });
+    await expect(page.locator('#memHudList')).toContainText('這是來自另一個 session 的共享定義');
+  } finally {
+    await resetMemoryStore(page);
+    void createdSlots;
+  }
+});
+
+test('分支樣式與摺疊鈕防遮擋：首個分支與分支根節點樣式呼應，且心智圖／樹狀模式收納鈕皆不蓋到動作按鈕', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+
+  const rootForkNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+  const firstBranchNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
+
+  // 1. 分支根節點應具備 .branch-root 與對應分支色點；首個分支應具備 .branch-start 與「分支 1」徽章且非主線色 --b0
+  await expect(rootForkNode).toHaveClass(/\bbranch-root\b/);
+  await expect(rootForkNode.locator('.branch-root-pill .branch-dot')).toHaveCount(1);
+  await expect(firstBranchNode).toHaveClass(/\bbranch-start\b/);
+  await expect(firstBranchNode.locator('.branch-start-pill')).toContainText('分支 1');
+  const branchVar = await firstBranchNode.evaluate(el => el.style.getPropertyValue('--branch').trim());
+  expect(branchVar).not.toBe('var(--b0)');
+  expect(branchVar).toMatch(/^var\(--b[1-5]\)$/);
+
+  // 2. 在心智圖與樹狀兩種模式下，hover 有子節點的節點時，.collapse-btn 與 .acts 幾何上絕不重疊
+  const assertNoOverlap = async (modeName) => {
+    await firstBranchNode.hover();
+    const actsBox = await firstBranchNode.locator('.acts').boundingBox();
+    const foldBox = await firstBranchNode.locator('.collapse-btn').boundingBox();
+    expect(actsBox, `${modeName} 模式應顯示 .acts`).toBeTruthy();
+    expect(foldBox, `${modeName} 模式應顯示 .collapse-btn`).toBeTruthy();
+    const overlapX = Math.min(actsBox.x + actsBox.width, foldBox.x + foldBox.width) - Math.max(actsBox.x, foldBox.x);
+    const overlapY = Math.min(actsBox.y + actsBox.height, foldBox.y + foldBox.height) - Math.max(actsBox.y, foldBox.y);
+    expect(overlapX > 0 && overlapY > 0, `${modeName} 模式下分支收納鈕與節點動作按鈕重疊 (overlapX=${overlapX}, overlapY=${overlapY})`).toBe(false);
+  };
+
+  await assertNoOverlap('心智圖');
+  await page.locator('#layoutSwitch button[data-layout="tree"]').click();
+  await page.waitForTimeout(200);
+  await assertNoOverlap('樹狀');
+  await page.locator('#layoutSwitch button[data-layout="mindmap"]').click();
+});
+
+test('點擊「接續」與「新分支」應立即彈出預覽節點，且「接續中」與一般 focus (.sel) 明確區隔', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await waitForDemoTree(page);
+
+  const mockTerms = [];
+  // 攔截 open 端點回傳模擬的存活終端機（避免測試環境 CLAUDE_BIN=/usr/bin/true 立即結束）
+  await page.route('**/api/group/*/open', async (route) => {
+    const reqUrl = route.request().url();
+    const m = reqUrl.match(/\/api\/group\/([^/]+)\/open/);
+    const groupKey = m ? decodeURIComponent(m[1]) : '';
+    const postBody = route.request().postDataJSON() || {};
+    const isBranch = !!postBody.branch;
+    const term = {
+      id: isBranch ? 'term-mock-branch-1' : 'term-mock-resume-1',
+      engine: 'claude',
+      sessionId: isBranch ? 'demo-fork-1' : 'demo',
+      groupKey,
+      label: isBranch ? '⑂ 新分支 · 待辦清單 app' : 'S1 · 待辦清單 app',
+      cwd: 'C:/demo',
+      alive: true,
+      busy: false,
+    };
+    if (!mockTerms.some(t => t.id === term.id)) mockTerms.push(term);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, forked: isBranch, term }),
+    });
+  });
+  await page.route('**/api/terminals', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(mockTerms),
+    });
+  });
+  await page.route('**/api/terminals/*/close', async (route) => {
+    const m = route.request().url().match(/\/api\/terminals\/([^/]+)\/close/);
+    const cid = m ? decodeURIComponent(m[1]) : '';
+    const idx = mockTerms.findIndex(t => t.id === cid);
+    if (idx >= 0) mockTerms.splice(idx, 1);
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+  });
+
+  const leafNode = page.locator('#nodes .node', { hasText: '改成存 SQLite' }).first();
+  const otherNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+  const reactNode = page.locator('#nodes .node', { hasText: '用網頁版，React' }).first();
+  const ctxBar = page.locator('#termContextBar');
+
+  // 1. 點擊「接續」→ 節點呈現 .term-active，畫布彈出作用中的「接續節點預覽」，CLI 頂部顯示明確對應節點
+  await leafNode.hover();
+  await leafNode.locator('[data-act="resume"]').click();
+  await expect(leafNode).toHaveClass(/\bterm-active\b/, { timeout: 4000 });
+  await expect(leafNode.locator('.term-active-pill')).toContainText('接續中');
+
+  const resumeGhost = page.locator('#nodes .node.ghost.ghost-resume');
+  await expect(resumeGhost).toHaveCount(1, { timeout: 4000 });
+  await expect(resumeGhost).toHaveClass(/\bghost-active\b/);
+  await expect(resumeGhost).toContainText('CLI 使用中');
+  await expect(ctxBar).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#termCtxBadge')).toHaveText('接續預覽');
+  await expect(page.locator('#termCtxText')).toContainText('改成存 SQLite');
+
+  // 2. 點擊其他歷史節點一般 focus → CLI 保留原分頁，但狀態列跳出「畫布正檢視他處」提醒
+  await page.locator('#fitAllBtn').click();
+  await page.waitForTimeout(120);
+  await otherNode.click();
+  await expect(otherNode).toHaveClass(/\bsel\b/);
+  await expect(otherNode).not.toHaveClass(/\bterm-active\b/);
+  await expect(leafNode).toHaveClass(/\bterm-active\b/);
+  await expect(page.locator('#termCtxDiff')).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#termCtxDiff')).toContainText('幫我設計一個待辦清單 app');
+
+  // 3. 再開「新分支」→ 新分支預覽變成作用中，原接續預覽切為背景分頁提示，CLI 狀態列同步改為「新分支預覽」
+  await reactNode.hover();
+  await reactNode.locator('[data-act="branch"]').click();
+  const branchGhost = page.locator('#nodes .node.ghost.ghost-branch');
+  await expect(branchGhost).toHaveCount(1, { timeout: 4000 });
+  await expect(branchGhost).toHaveClass(/\bghost-active\b/);
+  await expect(branchGhost).toHaveClass(/\bbranch-start\b/);
+  await expect(reactNode).toHaveClass(/\bbranch-root\b/);
+  await expect(resumeGhost).not.toHaveClass(/\bghost-active\b/);
+  await expect(resumeGhost).toContainText('背景終端機分頁');
+  await expect(page.locator('#termCtxBadge')).toHaveText('⑂ 新分支預覽');
+  await expect(page.locator('#termCtxText')).toContainText('用網頁版，React');
+
+  // 4. 直接點擊畫布上的「接續預覽節點」即可切回該終端機分頁並恢復作用中樣式
+  await page.locator('#fitAllBtn').click();
+  await page.waitForTimeout(120);
+  await resumeGhost.click();
+  await expect(resumeGhost).toHaveClass(/\bghost-active\b/);
+  await expect(branchGhost).not.toHaveClass(/\bghost-active\b/);
+  await expect(page.locator('#termCtxBadge')).toHaveText('接續預覽');
+  await expect(page.locator('#termTabs .term-tab-wrap.on')).toContainText('S1');
+
+  // 5. 檢查淺色與深色無障礙零嚴重違規
+  for (const scheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await page.waitForTimeout(150);
+    const results = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+    expect(severe, `${scheme} 主題「接續中」、預覽節點與 CLI 對應條存在 serious/critical 無障礙違規`).toEqual([]);
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+
+  // 6. 關閉「接續預覽節點」→ 同步關閉其 CLI 分頁，自動退回上一個「新分支」分頁並亮起對應預覽節點
+  await resumeGhost.locator('[data-act="ghost-dismiss"]').click();
+  await expect(resumeGhost).toHaveCount(0);
+  await expect(page.locator('#termTabs .term-tab-wrap')).toHaveCount(1);
+  await expect(branchGhost).toHaveClass(/\bghost-active\b/);
+  await expect(page.locator('#termCtxBadge')).toHaveText('⑂ 新分支預覽');
+
+  // 7. 再關閉最後一個「新分支預覽節點」→ CLI 呈現無分頁空白提示且隱藏對應條
+  await branchGhost.locator('[data-act="ghost-dismiss"]').click();
+  await expect(branchGhost).toHaveCount(0);
+  await expect(page.locator('#termTabs .term-tab-wrap')).toHaveCount(0);
+  await expect(page.locator('#termEmpty')).not.toHaveClass(/\bhidden\b/);
+  await expect(ctxBar).toHaveClass(/\bhidden\b/);
+});
+
+test('刪除節點與記憶：確認彈窗顯示影響範圍、移除節點與關聯暫存記憶並寫回 .jsonl', async ({ page }) => {
+  await resetMemoryStore(page);
+  await page.setViewportSize({ width: 1360, height: 860 });
+
+  const fixtureDir = path.join(__dirname, 'fixture', 'C--demo');
+  const tmpFile = path.join(fixtureDir, 'prune-ui-temp.jsonl');
+  const records = [
+    { type: 'user', uuid: 'p-u1', parentUuid: null, timestamp: '2026-12-09T06:00:00Z', sessionId: 'prune-ui-temp', cwd: 'C:\\demo', message: { role: 'user', content: '保留的主線提問' } },
+    { type: 'assistant', uuid: 'p-a1', parentUuid: 'p-u1', timestamp: '2026-12-09T06:01:00Z', sessionId: 'prune-ui-temp', cwd: 'C:\\demo', message: { id: 'pm1', content: [{ type: 'text', text: '主線回覆完成' }] } },
+    { type: 'user', uuid: 'p-u2', parentUuid: 'p-a1', timestamp: '2026-12-09T06:02:00Z', sessionId: 'prune-ui-temp', cwd: 'C:\\demo', message: { role: 'user', content: '接錯源頭要刪除的節點' } },
+    { type: 'assistant', uuid: 'p-a2', parentUuid: 'p-u2', timestamp: '2026-12-09T06:03:00Z', sessionId: 'prune-ui-temp', cwd: 'C:\\demo', message: { id: 'pm2', content: [{ type: 'text', text: '錯誤回覆內容' }] } },
+    { type: 'ai-title', aiTitle: '刪除節點測試對話', sessionId: 'prune-ui-temp' },
+  ];
+  fs.writeFileSync(tmpFile, records.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  try {
+    await page.goto('/');
+    const targetItem = page.locator('#sessList li', { hasText: '刪除節點測試對話' });
+    await expect(targetItem).toBeVisible({ timeout: 8000 });
+    await targetItem.click();
+
+    const wrongNode = page.locator('#nodes .node', { hasText: '接錯源頭要刪除的節點' }).first();
+    await expect(wrongNode).toBeVisible({ timeout: 5000 });
+
+    // 先對該錯誤節點收錄一筆暫存記憶
+    await wrongNode.hover();
+    await wrongNode.locator('[data-act="mem-extract"]').click();
+    await expect(page.locator('#memHudCount')).toHaveText('1', { timeout: 6000 });
+    await page.locator('#memHudClose').click();
+
+    // 點擊節點上的刪除鈕 → 開啟確認彈窗
+    await wrongNode.hover();
+    await wrongNode.locator('[data-act="delete-turn"]').click();
+    const dlg = page.locator('#deleteTurnDialog');
+    await expect(dlg).toBeVisible();
+    await expect(page.locator('#delTurnTarget')).toContainText('接錯源頭要刪除的節點');
+    await expect(page.locator('#delTurnImpact')).toContainText('1 筆');
+
+    // 確認彈窗在淺色／深色主題皆無 serious/critical 無障礙違規
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(120);
+      const results = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題刪除節點確認彈窗存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+
+    // 確認刪除 → 節點消失、暫存記憶同步清空、且 .jsonl 內容已移除
+    await page.locator('#delTurnConfirm').click();
+    await expect(dlg).not.toBeVisible({ timeout: 4000 });
+    await expect(wrongNode).toHaveCount(0, { timeout: 5000 });
+    await expect(page.locator('#nodes .node', { hasText: '保留的主線提問' })).toHaveCount(1);
+    await expect(page.locator('#memHudCount')).toHaveText('0', { timeout: 5000 });
+
+    const rawAfter = fs.readFileSync(tmpFile, 'utf8');
+    expect(rawAfter).toContain('保留的主線提問');
+    expect(rawAfter).not.toContain('接錯源頭要刪除的節點');
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+    await resetMemoryStore(page);
+  }
+});
+
+test('知識卡：支援 URL／MD／純文字／Obsidian CLAUDE.md 自動偵測、雙層全域＋畫布釘選與 Path 往返鎖定', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+  });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'smind-ui-know-'));
+  const vaultRoot = path.join(tmpRoot, 'DemoVault');
+  const obsFolder = path.join(vaultRoot, 'Architecture');
+  fs.mkdirSync(path.join(vaultRoot, '.obsidian'), { recursive: true });
+  fs.mkdirSync(obsFolder, { recursive: true });
+  fs.writeFileSync(path.join(obsFolder, 'CLAUDE.md'), '# 架構知識庫導覽\n\n先讀 `INDEX.md` 再依需求查筆記。', 'utf8');
+  fs.writeFileSync(path.join(obsFolder, 'INDEX.md'), '# 架構索引\n\n- [[api-spec|API 設計規格]]', 'utf8');
+  fs.writeFileSync(path.join(obsFolder, 'api-spec.md'), '# API 設計規格\n\n所有端點均驗證本機 Origin。', 'utf8');
+  const localMd = path.join(tmpRoot, 'brief.md');
+  fs.writeFileSync(localMd, '# 需求摘要\n\n這份本地 MD 檔案會在畫布上以獨立圖卡呈現。', 'utf8');
+
+  async function cleanupKnowledge() {
+    const r = await page.request.get('/api/knowledge');
+    if (!r.ok()) return;
+    const data = await r.json();
+    for (const it of (data.items || [])) {
+      await page.request.post('/api/knowledge', {
+        headers: { 'X-Session-Mind': '1' },
+        data: { op: 'delete', id: it.id },
+      }).catch(() => {});
+    }
+  }
+
+  await waitForDemoTree(page);
+  await cleanupKnowledge();
+
+  try {
+    // 1. 檢查知識卡 HUD 開關零跳動（關閉膠囊與展開卡片左上角座標完全一致）
+    const knowToggle = page.locator('#knowHudToggle');
+    await expect(knowToggle).toBeVisible();
+    const pillBox = await knowToggle.boundingBox();
+    await knowToggle.click();
+    const cardBox = await page.locator('#knowHudCard').boundingBox();
+    expect(Math.abs(cardBox.x - pillBox.x)).toBeLessThanOrEqual(1);
+    expect(Math.abs(cardBox.y - pillBox.y)).toBeLessThanOrEqual(1);
+    // 已移除舊的「往返知識區」按鈕，改為節點／知識卡選擇下拉欄
+    await expect(page.locator('#knowFocusZoneBtn')).toHaveCount(0);
+    await expect(page.locator('#knowJumpSelect')).toBeVisible();
+
+    // 2. 檢查節點動作按鈕齊平對齊（所有按鈕高度與垂直中心線一致）
+    await page.locator('#knowHudClose').click();
+    const firstNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+    await firstNode.hover();
+    const actsMetrics = await firstNode.locator('.acts > *').evaluateAll((els) => els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { h: r.height, cy: r.top + r.height / 2 };
+    }));
+    expect(actsMetrics.length).toBeGreaterThanOrEqual(4);
+    for (const m of actsMetrics) {
+      expect(Math.abs(m.h - actsMetrics[0].h)).toBeLessThanOrEqual(1.2);
+      expect(Math.abs(m.cy - actsMetrics[0].cy)).toBeLessThanOrEqual(1.2);
+    }
+
+    // 3. 直接在第一個節點按「知識卡」按鈕 → 貼入 Obsidian 資料夾並自動連結（同時偵測 CLAUDE.md）
+    await firstNode.locator('[data-act="know-link"]').click();
+    await expect(page.locator('#knowNodeMenu')).not.toHaveClass(/\bhidden\b/);
+    await page.locator('#knowNodeAddInput').fill(obsFolder);
+    await page.locator('#knowNodeAddSubmit').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-obsidian')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('#knowledgeCards .kcard.kind-obsidian .know-claude-badge')).toContainText('CLAUDE.md');
+    await expect(firstNode.locator('.node-know-badge')).toContainText('K1');
+    await expect(page.locator('#knowEdges path.know-link-edge')).toHaveCount(1);
+
+    // 4. 在第二個節點按「知識卡」按鈕 → 勾選同一張知識卡（多節點引用同張知識圖卡 → 出現 2 條 SVG Path 線條）
+    const secondNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
+    await secondNode.hover();
+    await secondNode.locator('[data-act="know-link"]').click();
+    await page.locator('#knowNodeMenuList .know-node-pick-btn').first().click();
+    await expect(secondNode.locator('.node-know-badge')).toContainText('K1');
+    await expect(page.locator('#knowEdges path.know-link-edge')).toHaveCount(2);
+    await page.locator('#knowNodeMenuClose').click();
+
+    // 5. 從節點端點擊 SVG Path 端點 / 節點 K1 徽章 → 跳躍至知識卡並顯示 CLAUDE.md 與 2 個引用節點
+    await firstNode.locator('.node-know-badge').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-obsidian')).toHaveClass(/\bis-focus-locked\b/);
+    await expect(page.locator('#detailBody')).toContainText('已自動偵測 CLAUDE.md');
+    await expect(page.locator('#detailBody')).toContainText('引用此知識卡的節點（2）');
+
+    // 點擊子筆記 api-spec.md 應即時在詳情面板預覽
+    await page.locator('#knowFileList button[data-kd-open-file="api-spec.md"]').click();
+    await expect(page.locator('#detailBody')).toContainText('所有端點均驗證本機 Origin');
+
+    // 6. 在知識卡 HUD 補新增 MD、URL、純文字，確認 4 種類型都呈現為獨立圖卡且對話節點數維持 7
+    await knowToggle.click();
+    const addInput = page.locator('#knowAddInput');
+    await addInput.fill(localMd);
+    await page.locator('#knowAddSubmit').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-markdown')).toHaveCount(1, { timeout: 5000 });
+
+    await addInput.fill('https://docs.anthropic.com/en/docs/claude-code');
+    await page.locator('#knowAddSubmit').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-url')).toHaveCount(1, { timeout: 5000 });
+
+    await addInput.fill('上線檢查清單\n確認備份與回滾腳本皆已就緒。');
+    await page.locator('#knowAddSubmit').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-text')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('#nodes .node')).toHaveCount(7);
+    await expect(page.locator('#knowHudCount')).toHaveText('4');
+
+    // 7. 淺色／深色模式 WCAG AA 無障礙檢查（知識卡 HUD + 獨立圖卡 + SVG Path 線條 + 詳情面板）
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForTimeout(120);
+      const results = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa'])
+        .analyze();
+      const severe = results.violations.filter(v => v.impact === 'critical' || v.impact === 'serious');
+      expect(severe, `${scheme} 主題知識卡畫面存在 serious/critical 無障礙違規`).toEqual([]);
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+
+    // 8. 從知識卡的 Path 跳躍至引用節點，並測試知識卡區下拉欄跳轉指定節點
+    await page.locator('#knowHudClose').click();
+    await page.locator('#knowledgeCards .kcard.kind-obsidian .kcard-path').click();
+    await expect(page.locator('#knowledgeCards .kcard.kind-obsidian')).not.toHaveClass(/\bis-focus-locked\b/);
+    await expect(page.locator('#knowFocusReturnPill')).toHaveClass(/\bhidden\b/);
+
+    await knowToggle.click();
+    const jumpOpts = await page.locator('#knowJumpSelect option[value^="node:"]').evaluateAll(els => els.map(e => e.value));
+    expect(jumpOpts.length).toBe(2);
+    await page.locator('#knowJumpSelect').selectOption(jumpOpts[1]);
+    await expect(page.locator('#detailBody')).toContainText('import typer');
+
+    // 9. 雙層範圍驗證：從本畫布移出後，畫布獨立圖卡減少 1 張，但「全域知識庫」分頁仍保留且可再釘選回畫布
+    await page.locator('#knowHudList .know-item.kind-url [data-know-toggle-pin]').click();
+    await expect(page.locator('#knowledgeCards .kcard')).toHaveCount(3, { timeout: 5000 });
+    await page.locator('#knowScopeTabs [data-know-scope="global"]').click();
+    await expect(page.locator('#knowHudList .know-item')).toHaveCount(4);
+    await page.locator('#knowHudList .know-item.kind-url [data-know-toggle-pin]').click();
+    await expect(page.locator('#knowledgeCards .kcard')).toHaveCount(4, { timeout: 5000 });
+
+    expect(errors).toEqual([]);
+  } finally {
+    await cleanupKnowledge();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
