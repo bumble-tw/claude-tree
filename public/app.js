@@ -64,6 +64,8 @@ const state = {
   knowledgeBoxes: [], // 畫布上獨立知識卡座標 [{ id, x, y, w, h }]
   knowledgeFocus: { active: false, cardId: null, lastCardId: null, returnAnchor: null },
   knowHoverLink: null, // { cardId, turnId }
+  knowEdgeJump: { key: null, side: null }, // 紀錄知識卡連線最近一次點擊跳躍方向，再點一次往返
+  edgeJump: { key: null, originId: null, targetId: null }, // 紀錄節點連線最近一次點擊跳躍，再點一次跳回原節點
   knowNodeMenuTurnId: null,
   knowCycleByCard: new Map(), // cardId -> next index when cycling multiple referencing nodes
   lastKnowHudSig: '',
@@ -1080,6 +1082,8 @@ function openGroup(g, { autoTerm = true } = {}) {
   state.knowledgeFocus = { active: false, cardId: null, lastCardId: null, returnAnchor: null };
   state.knowledgeBoxes = [];
   state.knowHoverLink = null;
+  state.knowEdgeJump = { key: null, side: null };
+  state.edgeJump = { key: null, originId: null, targetId: null };
   state.knowNodeMenuTurnId = null;
   state.knowCycleByCard.clear();
   state.lastKnowHudSig = '';
@@ -2093,7 +2097,12 @@ function renderTree() {
     }
 
     edgeKeys.push(`${edgeCls}|${edgeColor}|${d}`);
-    paths.push(`<path class="${edgeCls}" style="--branch:${edgeColor}" d="${d}"/>`);
+    const eKey = `tree:${p.id}->${n.id}`;
+    const pTitle = p.id === 'root' ? (tree.title || '根節點') : turnDisplayTitle(p.id, '父節點');
+    const nTitle = n.kind === 'ghost' ? (n.ghostMode === 'branch' ? '新分支預覽' : '接續預覽') : turnDisplayTitle(n.id, '子節點');
+    const edgeTip = `點擊連線跳躍置中：${pTitle.slice(0, 28)} ⇄ ${nTitle.slice(0, 28)}（再點一次跳回）`;
+    paths.push(`<path class="${edgeCls}" data-edge-key="${esc(eKey)}" style="--branch:${edgeColor}" d="${d}"/>`);
+    paths.push(`<path class="edge-hit" data-edge-key="${esc(eKey)}" data-edge-from="${esc(p.id)}" data-edge-to="${esc(n.id)}" data-x1="${px1}" data-y1="${py1}" data-x2="${px2}" data-y2="${py2}" d="${d}"><title>${esc(edgeTip)}</title></path>`);
     if (n.isBranchStart) {
       ports.push(`<circle class="port branch-origin-port ${activeEdge ? 'active' : 'dim'}" style="--branch:${edgeColor}" cx="${px1}" cy="${py1}" r="4.2"/>`);
     }
@@ -2124,8 +2133,11 @@ function renderTree() {
       const cx = (x1 + x2) / 2;
       const cy = Math.min(y1, y2) - Math.min(64, Math.max(24, Math.abs(x2 - x1) * 0.16));
       const d = `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`;
+      const mKey = `mtrace:${a.id}->${b.id}`;
+      const mTip = `點擊脈絡線跳躍置中：${turnDisplayTitle(a.id, '節點').slice(0, 24)} ⇄ ${turnDisplayTitle(b.id, '節點').slice(0, 24)}（再點一次跳回）`;
       edgeKeys.push(`mtrace|${d}`);
-      tracePaths.push(`<path class="mem-trace-edge" d="${d}"/>`);
+      tracePaths.push(`<path class="mem-trace-edge" data-edge-key="${esc(mKey)}" d="${d}"/>`);
+      tracePaths.push(`<path class="edge-hit trace-hit" data-edge-key="${esc(mKey)}" data-edge-from="${esc(a.id)}" data-edge-to="${esc(b.id)}" data-x1="${x1}" data-y1="${y1}" data-x2="${x2}" data-y2="${y2}" d="${d}"><title>${esc(mTip)}</title></path>`);
     }
     for (const nd of seqNodes) {
       const x = nd.x + nd.w / 2, y = nd.y + nd.h / 2;
@@ -2143,8 +2155,11 @@ function renderTree() {
         const tx = src.x + src.w / 2, ty = src.y + src.h / 2;
         const cx = (sx + tx) / 2, cy = Math.min(sy, ty) - 28;
         const d = `M${tx},${ty} Q${cx},${cy} ${sx},${sy}`;
+        const sKey = `strace:${src.id}->${synNode.id}`;
+        const sTip = `點擊溯源線跳躍置中：${turnDisplayTitle(src.id, '來源節點').slice(0, 24)} ⇄ 定案總結（再點一次跳回）`;
         edgeKeys.push(`strace|${d}`);
-        tracePaths.push(`<path class="mem-trace-edge syn-trace" d="${d}"/>`);
+        tracePaths.push(`<path class="mem-trace-edge syn-trace" data-edge-key="${esc(sKey)}" d="${d}"/>`);
+        tracePaths.push(`<path class="edge-hit trace-hit" data-edge-key="${esc(sKey)}" data-edge-from="${esc(src.id)}" data-edge-to="${esc(synNode.id)}" data-x1="${tx}" data-y1="${ty}" data-x2="${sx}" data-y2="${sy}" d="${d}"><title>${esc(sTip)}</title></path>`);
         traceDots.push(`<circle class="mem-trace-dot syn-trace" cx="${tx}" cy="${ty}" r="4"/>`);
       }
     }
@@ -2182,14 +2197,78 @@ function renderTree() {
   }
 }
 
-function focusNode(n) {
+let smoothPanTimer = null;
+function stopSmoothPan() {
+  if (smoothPanTimer) { clearTimeout(smoothPanTimer); smoothPanTimer = null; }
+  elCanvas.classList.remove('smooth-pan');
+}
+
+function focusNode(n, { exactCenter = false, smooth = false } = {}) {
   const c = $('canvas').getBoundingClientRect();
   const k = state.view.k;
   const w = n.w || NODE_W;
   const h = n.h || 72;
+  const yRatio = exactCenter ? 0.5 : (state.layout === 'mindmap' ? 0.5 : 0.65);
   state.view.x = c.width / 2 - (n.x + w / 2) * k;
-  state.view.y = c.height * (state.layout === 'mindmap' ? 0.5 : 0.65) - (n.y + h / 2) * k;
-  applyView();
+  state.view.y = c.height * yRatio - (n.y + h / 2) * k;
+  if (smooth) {
+    if (smoothPanTimer) clearTimeout(smoothPanTimer);
+    elCanvas.classList.add('smooth-pan');
+    applyView();
+    smoothPanTimer = setTimeout(() => {
+      elCanvas.classList.remove('smooth-pan');
+      smoothPanTimer = null;
+    }, 240);
+  } else {
+    stopSmoothPan();
+    applyView();
+  }
+}
+
+function jumpAlongEdge(edgeKey, fromId, toId, { wx = null, wy = null, x1 = 0, y1 = 0, x2 = 0, y2 = 0 } = {}) {
+  const nodes = state.lastNodes || [];
+  const fromNode = nodes.find(n => n.id === fromId);
+  const toNode = nodes.find(n => n.id === toId);
+  if (!fromNode || !toNode) return null;
+
+  let originId = fromId;
+  let targetId = toId;
+  const prev = state.edgeJump;
+  if (prev && prev.key === edgeKey && prev.originId && prev.targetId) {
+    // 再點一次同一條 path：直接跳回上一次的出發原節點
+    originId = prev.targetId;
+    targetId = prev.originId;
+  } else if (state.selected === fromId) {
+    originId = fromId;
+    targetId = toId;
+  } else if (state.selected === toId) {
+    originId = toId;
+    targetId = fromId;
+  } else if (Number.isFinite(wx) && Number.isFinite(wy)) {
+    // 依點擊位置判斷：靠近 A 端代表要跳到 B 端，反之亦然
+    const dFrom = Math.hypot(wx - x1, wy - y1);
+    const dTo = Math.hypot(wx - x2, wy - y2);
+    if (dFrom <= dTo) {
+      originId = fromId;
+      targetId = toId;
+    } else {
+      originId = toId;
+      targetId = fromId;
+    }
+  }
+
+  const targetNode = targetId === fromId ? fromNode : toNode;
+  state.edgeJump = { key: edgeKey, originId, targetId };
+  state.followLive = false;
+  focusNode(targetNode, { exactCenter: true, smooth: true });
+  highlightNode(targetNode.id);
+  pulseTermActiveNode(targetNode.id);
+
+  // 若右側詳情面板已開啟，同步切換內容（不強迫開啟已關閉的面板）
+  if (!$('detail').classList.contains('hidden') && targetNode.id !== 'root' && targetNode.kind !== 'ghost' && findTurn(targetNode.id)) {
+    selectTurn(targetNode.id, { ensure: false, keepEdgeJump: true });
+  }
+  return targetNode;
 }
 
 function fitAll() {
@@ -2333,6 +2412,13 @@ async function openTerminalAt({ from, branch = false, auto = false } = {}) {
       toast(d.reason === 'external'
         ? '這個 session 正在外部終端機開著，為避免兩邊同時寫入，已自動分岔成新 session 並在下方開啟'
         : '已從這個節點複製出新分支，直接在下方終端機輸入即可', 4500);
+    } else if (!auto && !branch && from && d.term && d.term.engine === 'claude') {
+      const targetTurn = findTurn(from);
+      const tsMs = targetTurn && targetTurn.ts ? Date.parse(targetTurn.ts) : 0;
+      const idleMin = tsMs ? Math.floor((Date.now() - tsMs) / 60000) : 0;
+      if (idleMin >= 60 && !d.reused) {
+        toast(`提示：此分支已超過 ${idleMin} 分鐘（Prompt Cache 可能已過期）；若只需整理重點，直接點「AI 擷取暫存」可省下主模型快取重寫費用`, 5500);
+      }
     }
   } catch (err) {
     if (pendingKey) state.termPreviews.delete(pendingKey);
@@ -2456,16 +2542,49 @@ async function confirmDeleteTurn() {
   }
 }
 
-async function triggerSummary(turnId, { customPrompt = '' } = {}) {
+function countBranchSegmentTurns(turnId, maxTurns = 12) {
+  if (!state.tree || !Array.isArray(state.tree.turns) || !turnId) return 1;
+  const byId = state.turnById;
+  const isConv = (t) => !!(t && (t.kind === 'prompt' || t.kind === 'command'));
+  if (!byId.has(turnId)) return 1;
+  const childCount = new Map();
+  for (const t of state.tree.turns) {
+    if (!t || !t.parent || !isConv(t)) continue;
+    childCount.set(t.parent, (childCount.get(t.parent) || 0) + 1);
+  }
+  let count = 0;
+  const seen = new Set();
+  let curId = turnId;
+  while (curId && !seen.has(curId) && count < maxTurns) {
+    const cur = byId.get(curId);
+    if (!cur) break;
+    seen.add(curId);
+    count++;
+    const pid = cur.parent;
+    if (!pid || pid === 'root') break;
+    const pTurn = byId.get(pid);
+    if (!isConv(pTurn)) break;
+    if ((childCount.get(pid) || 0) >= 2) break;
+    curId = pid;
+  }
+  return Math.max(1, count);
+}
+
+async function triggerSummary(turnId, { customPrompt = '', scope = 'branch' } = {}) {
   if (!state.current || !turnId) return;
   const sumId = `sum-${turnId}`;
   // 確保父節點未摺疊，且新摘要卡預設展開呈現
   if (state.collapsed.delete(turnId)) { state.lastTreeVisualSig = ''; }
   if (state.minCards.delete(sumId)) { saveMinCards(); state.lastTreeVisualSig = ''; }
-  toast(`正在透過 ${state.current.source === 'agy' ? 'agy' : 'Claude'} 歸納重點…`, 4000);
+  const segCount = scope === 'branch' ? countBranchSegmentTurns(turnId) : 1;
+  const srcName = state.current.source === 'agy' ? 'agy' : 'Claude';
+  toast(segCount > 1
+    ? `正在透過 ${srcName} 歸納整條支線（${segCount} 回合）重點…`
+    : `正在透過 ${srcName} 歸納重點…`, 4000);
   try {
-    const res = await post(groupUrl('summarize'), { turnId, customPrompt });
-    toast('已生成 AI 摘要圖卡', 2500);
+    const res = await post(groupUrl('summarize'), { turnId, customPrompt, scope });
+    const usedCount = (res && Number(res.turnCount)) || segCount;
+    toast(usedCount > 1 ? `已生成分支 AI 摘要圖卡（涵蓋 ${usedCount} 回合）` : '已生成 AI 摘要圖卡', 2600);
     if (res && res.summary && res.summary.id) {
       setTimeout(() => {
         const node = state.lastNodes.find(n => n.id === res.summary.id);
@@ -2820,6 +2939,7 @@ function scheduleView() {
 let drag = null, dragMoved = false;
 elCanvas.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .new-session-overlay, .know-hud, .mem-hud, .know-focus-pill, .know-link-hit, .know-link-dot, button')) return;
+  stopSmoothPan();
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
 });
@@ -2846,6 +2966,7 @@ window.addEventListener('pointerup', () => {
 elCanvas.addEventListener('wheel', (e) => {
   if (state.pendingNew || e.target.closest('.know-hud-card, .mem-hud-card')) return;
   e.preventDefault();
+  stopSmoothPan();
   state.followLive = false;
   if (e.ctrlKey || e.metaKey) {
     const r = elCanvas.getBoundingClientRect();
@@ -2930,7 +3051,10 @@ function followSelectionTo(id) {
   else highlightNode(id);
 }
 
-async function selectTurn(id, { ensure = true } = {}) {
+async function selectTurn(id, { ensure = true, keepEdgeJump = false } = {}) {
+  if (!keepEdgeJump) {
+    state.edgeJump = { key: null, originId: null, targetId: null };
+  }
   state.selectedKnowledgeId = null;
   state.selectedKnowledgeRelFile = '';
   if (state.knowledgeFocus.active) {
@@ -4426,8 +4550,30 @@ function openMemTargetMenu(anchorEl, intent) {
   if (!menu || !listEl || !intent) return;
   pendingMemTargetIntent = intent;
   const isMove = intent.kind === 'move';
+  const isExtract = intent.kind === 'extract';
   const { slots, activeSlotId } = getMemoryState();
   const currentId = isMove ? (intent.fromSlotId || activeSlotId) : activeSlotId;
+
+  const scopeBar = $('memTargetScopeBar');
+  const segCount = isExtract ? countBranchSegmentTurns(intent.turnId) : 1;
+  if (isExtract && !intent.scope) intent.scope = 'branch';
+  if (scopeBar) {
+    const showScope = isExtract && segCount > 1;
+    scopeBar.classList.toggle('hidden', !showScope);
+    if (showScope) {
+      const brBtn = scopeBar.querySelector('[data-extract-scope="branch"]');
+      const trBtn = scopeBar.querySelector('[data-extract-scope="turn"]');
+      if (brBtn) {
+        brBtn.textContent = `整條支線 (${segCount} 回合)`;
+        brBtn.classList.toggle('is-active', intent.scope !== 'turn');
+        brBtn.setAttribute('aria-pressed', String(intent.scope !== 'turn'));
+      }
+      if (trBtn) {
+        trBtn.classList.toggle('is-active', intent.scope === 'turn');
+        trBtn.setAttribute('aria-pressed', String(intent.scope === 'turn'));
+      }
+    }
+  }
 
   $('memTargetMenuHead').textContent = isMove ? '移至哪個暫存區？' : '存入哪個暫存區？';
   $('memTargetNewBtn').textContent = isMove ? '＋ 新增暫存區並移入…' : '＋ 新增暫存區並存入…';
@@ -4467,7 +4613,7 @@ async function executeMemTargetIntent({ slotId = '', newSlotName = '' } = {}) {
   closeMemTargetMenu();
   if (!intent) return;
   if (intent.kind === 'extract') {
-    await triggerMemoryExtract(intent.turnId, { slotId, newSlotName });
+    await triggerMemoryExtract(intent.turnId, { slotId, newSlotName, scope: intent.scope || 'branch' });
   } else if (intent.kind === 'selection') {
     const cap = intent.cap;
     if (!cap) return;
@@ -4778,24 +4924,31 @@ async function addMemoryEntry({
   }
 }
 
-async function triggerMemoryExtract(turnId, { customPrompt = '', slotId = '', newSlotName = '' } = {}) {
+async function triggerMemoryExtract(turnId, { customPrompt = '', slotId = '', newSlotName = '', scope = 'branch' } = {}) {
   if (!state.current || !turnId) return;
   setMemOpen(true);
   const srcName = state.current.source === 'agy' ? 'agy' : 'Claude';
   const targetLabel = newSlotName || findSlotName(slotId);
-  toast(`正在透過 ${srcName} 擷取本節點重點至「${targetLabel}」…`, 3800);
+  const segCount = scope === 'branch' ? countBranchSegmentTurns(turnId) : 1;
+  toast(segCount > 1
+    ? `正在透過 ${srcName} 擷取整條支線（${segCount} 回合）重點至「${targetLabel}」…`
+    : `正在透過 ${srcName} 擷取本節點重點至「${targetLabel}」…`, 3800);
   try {
     const res = await post(groupUrl('memory-extract'), {
       turnId,
       customPrompt,
       slotId,
       newSlotName,
+      scope,
       activate: true,
     });
     if (res && res.memory) applyLocalMemory(res.memory);
     const cnt = (res && Array.isArray(res.entries)) ? res.entries.length : 1;
+    const usedCount = (res && Number(res.turnCount)) || segCount;
     const finalName = newSlotName || findSlotName(slotId || (res && res.memory && res.memory.activeSlotId));
-    toast(`AI 已擷取 ${cnt} 筆重點至「${finalName}」`, 2600);
+    toast(usedCount > 1
+      ? `AI 已從支線（${usedCount} 回合）擷取 ${cnt} 筆重點至「${finalName}」`
+      : `AI 已擷取 ${cnt} 筆重點至「${finalName}」`, 2800);
   } catch (err) {
     toast('AI 擷取暫存失敗：' + err.message, 5000);
   }
@@ -5033,6 +5186,20 @@ $('memSlotNameInput').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { e.preventDefault(); closeSlotEditor(); }
 });
 
+const scopeBarEl = $('memTargetScopeBar');
+if (scopeBarEl) {
+  scopeBarEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-extract-scope]');
+    if (!btn || !pendingMemTargetIntent) return;
+    const next = btn.dataset.extractScope === 'turn' ? 'turn' : 'branch';
+    pendingMemTargetIntent.scope = next;
+    scopeBarEl.querySelectorAll('[data-extract-scope]').forEach((el) => {
+      const on = el.dataset.extractScope === next;
+      el.classList.toggle('is-active', on);
+      el.setAttribute('aria-pressed', String(on));
+    });
+  });
+}
 $('memTargetList').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-pick-slot]');
   if (!btn || btn.disabled) return;
@@ -6507,6 +6674,53 @@ $('knowJumpSelect').addEventListener('change', (e) => {
   }
 });
 
+if (elEdges) {
+  let hoveredEdgeKey = null;
+  const setEdgeHover = (key) => {
+    if (hoveredEdgeKey === key) return;
+    if (hoveredEdgeKey) {
+      elEdges.querySelectorAll(`path[data-edge-key="${CSS.escape(hoveredEdgeKey)}"]:not(.edge-hit)`).forEach(p => p.classList.remove('is-hover'));
+    }
+    hoveredEdgeKey = key || null;
+    if (hoveredEdgeKey) {
+      elEdges.querySelectorAll(`path[data-edge-key="${CSS.escape(hoveredEdgeKey)}"]:not(.edge-hit)`).forEach(p => p.classList.add('is-hover'));
+    }
+  };
+  elEdges.addEventListener('pointerover', (e) => {
+    const hit = e.target.closest('.edge-hit');
+    if (!hit) return;
+    setEdgeHover(hit.dataset.edgeKey || null);
+  });
+  elEdges.addEventListener('pointerout', (e) => {
+    const hit = e.target.closest('.edge-hit');
+    if (!hit) return;
+    const rel = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('.edge-hit') : null;
+    if (rel && rel.dataset.edgeKey === hit.dataset.edgeKey) return;
+    setEdgeHover(null);
+  });
+  elEdges.addEventListener('click', (e) => {
+    if (dragMoved) return;
+    const hit = e.target.closest('.edge-hit');
+    if (!hit) return;
+    e.stopPropagation();
+    const edgeKey = hit.dataset.edgeKey || '';
+    const fromId = hit.dataset.edgeFrom || '';
+    const toId = hit.dataset.edgeTo || '';
+    if (!edgeKey || !fromId || !toId) return;
+    const r = elCanvas.getBoundingClientRect();
+    const wx = (e.clientX - r.left - state.view.x) / state.view.k;
+    const wy = (e.clientY - r.top - state.view.y) / state.view.k;
+    jumpAlongEdge(edgeKey, fromId, toId, {
+      wx,
+      wy,
+      x1: Number(hit.dataset.x1 || 0),
+      y1: Number(hit.dataset.y1 || 0),
+      x2: Number(hit.dataset.x2 || 0),
+      y2: Number(hit.dataset.y2 || 0),
+    });
+  });
+}
+
 if (elKnowEdges) {
   elKnowEdges.addEventListener('pointerover', (e) => {
     const hit = e.target.closest('[data-know-edge-card]');
@@ -6542,12 +6756,21 @@ if (elKnowEdges) {
       jumpToReferencedNode(turnId, cardId);
       return;
     }
-    // 點擊路徑本體：若目前正在檢視／鎖定知識卡，或點擊點較靠近知識卡側 → 跳至引用節點；反之 → 跳至知識卡
+    // 點擊路徑本體：支援再次點擊同一條線往返原節點；否則依目前焦點或較近側決定跳往另一端
+    const kEdgeKey = `${cardId}->${turnId}`;
+    if (state.knowEdgeJump && state.knowEdgeJump.key === kEdgeKey && state.knowEdgeJump.side) {
+      const nextSide = state.knowEdgeJump.side === 'card' ? 'node' : 'card';
+      state.knowEdgeJump = { key: kEdgeKey, side: nextSide };
+      if (nextSide === 'node') jumpToReferencedNode(turnId, cardId);
+      else jumpToKnowledgeFromTurn(cardId, turnId);
+      return;
+    }
     const isOnCard = Boolean(
       (state.knowledgeFocus.active && state.knowledgeFocus.cardId === cardId)
       || state.selectedKnowledgeId === cardId
     );
     if (isOnCard) {
+      state.knowEdgeJump = { key: kEdgeKey, side: 'node' };
       jumpToReferencedNode(turnId, cardId);
       return;
     }
@@ -6559,8 +6782,10 @@ if (elKnowEdges) {
     const distToCard = Math.hypot(wx - x1, wy - y1);
     const distToNode = Math.hypot(wx - x2, wy - y2);
     if (distToCard < distToNode) {
+      state.knowEdgeJump = { key: kEdgeKey, side: 'node' };
       jumpToReferencedNode(turnId, cardId);
     } else {
+      state.knowEdgeJump = { key: kEdgeKey, side: 'card' };
       jumpToKnowledgeFromTurn(cardId, turnId);
     }
   });

@@ -1229,6 +1229,15 @@ async function openInGroup(key, body) {
       const existing = terminal.findBySession(s.id, true);
       if (existing) return { term: terminal.list().find(t => t.id === existing.id), reused: true, forked: false };
     }
+    if (!auto) {
+      for (const s of atLeaf) {
+        const hib = terminal.findBySession(s.id, false);
+        if (hib && !hib.alive && hib.hibernated) {
+          const woke = terminal.restart(hib.id, { resume: true });
+          if (woke) return { term: woke, reused: true, woke: true, forked: false };
+        }
+      }
+    }
   }
 
   const live = await liveElsewhere();
@@ -1445,6 +1454,11 @@ async function handleAction(req, res, action, key) {
         throw Object.assign(new Error('只能對對話回合節點生成 AI 摘要'), { code: 400 });
       }
       const detail = turnDetail(a.turns, turnId);
+      const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
+      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
+      const branchDetails = branchIds.length > 1
+        ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
+        : null;
       const latestSt = (a && a.latest) || (sts && sts[0]) || null;
       const cwd = (latestSt && latestSt.launchCwd) || '';
       const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
@@ -1453,6 +1467,7 @@ async function handleAction(req, res, action, key) {
         groupKey: key,
         source,
         detail,
+        branchDetails,
         customPrompt,
         cwd,
         wslDistro,
@@ -1461,7 +1476,7 @@ async function handleAction(req, res, action, key) {
           notifyGroupStreams(key);
         },
       });
-      return json(res, 200, { ok: true, summary });
+      return json(res, 200, { ok: true, summary, scope, turnCount: branchDetails ? branchDetails.length : 1 });
     }
     if (action === 'summary') {
       const turnId = String((body && body.turnId) || '').trim();
@@ -1564,6 +1579,11 @@ async function handleAction(req, res, action, key) {
         throw Object.assign(new Error('只能從對話回合節點擷取重點至暫存記憶區'), { code: 400 });
       }
       const detail = turnDetail(a.turns, turnId);
+      const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
+      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
+      const branchDetails = branchIds.length > 1
+        ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
+        : null;
       const ann = annotations.get(turnId);
       const turnLabel = (ann && ann.title) || target.text || '';
       const groupTitle = (a && a.title) || '';
@@ -1580,6 +1600,7 @@ async function handleAction(req, res, action, key) {
         turnLabel,
         source,
         detail,
+        branchDetails,
         customPrompt,
         cwd,
         wslDistro,
@@ -1588,7 +1609,7 @@ async function handleAction(req, res, action, key) {
           notifyGroupStreams();
         },
       });
-      return json(res, 200, { ok: true, entries, memory: memories.getGroupState(key) });
+      return json(res, 200, { ok: true, entries, scope, turnCount: branchDetails ? branchDetails.length : 1, memory: memories.getGroupState(key) });
     }
     if (action === 'memory-synthesize') {
       const anchorTurnId = String((body && body.anchorTurnId) || '').trim();
@@ -1677,6 +1698,25 @@ async function handleAction(req, res, action, key) {
     }
     if (action === 'term-close') {
       return json(res, 200, { ok: terminal.close(key) });
+    }
+    if (action === 'term-close-idle') {
+      const keepActiveId = typeof body.keepActiveId === 'string' ? body.keepActiveId.trim() : '';
+      const includeOthers = !!body.includeOthers;
+      const minIdleMs = Number.isFinite(Number(body.minIdleMs)) && Number(body.minIdleMs) >= 0
+        ? Number(body.minIdleMs)
+        : terminal.IDLE_WARN_MS;
+      const engines = Array.isArray(body.engines) && body.engines.length
+        ? body.engines.map(e => terminal.normalizeEngine(e))
+        : ['claude'];
+      const resIdle = terminal.closeIdle({ minIdleMs, keepActiveId, includeOthers, engines });
+      return json(res, 200, { ok: true, ...resIdle });
+    }
+    if (action === 'term-auto-hibernate') {
+      const patch = {};
+      if (body.enabled !== undefined) patch.enabled = !!body.enabled;
+      if (body.ms !== undefined && Number.isFinite(Number(body.ms))) patch.ms = Number(body.ms);
+      const cfg = terminal.setAutoHibernate(patch);
+      return json(res, 200, { ok: true, ...cfg });
     }
     if (action === 'term-restart') {
       const t = terminal.get(key);
@@ -1867,7 +1907,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/groups/batch') return await handleAction(req, res, 'groups-batch');
     if (p === '/api/terminals') {
       const list = terminal.list();
-      const rawSig = `${termRev}|` + list.map(t => `${t.id}:${t.alive ? 1 : 0}:${t.busy ? 1 : 0}:${t.groupKey || ''}:${t.label}`).join('|');
+      const hib = terminal.getAutoHibernateConfig();
+      const rawSig = `${termRev}|${hib.enabled ? 1 : 0}:${hib.ms}|` + list.map(t => `${t.id}:${t.alive ? 1 : 0}:${t.hibernated ? 1 : 0}:${t.busy ? 1 : 0}:${t.groupKey || ''}:${t.label}:${Math.floor((t.lastActivityAt || 0) / 60000)}`).join('|');
       const sig = crypto.createHash('sha1').update(rawSig).digest('base64url');
       return sendJsonWithEtag(req, res, sig, list);
     }
@@ -1895,6 +1936,8 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (p === '/api/terminals/new') return await handleAction(req, res, 'term-new');
+    if (p === '/api/terminals/close-idle') return await handleAction(req, res, 'term-close-idle');
+    if (p === '/api/terminals/auto-hibernate') return await handleAction(req, res, 'term-auto-hibernate');
     if (p === '/api/tags') return json(res, 200, annotations.allTags());
     if (p === '/api/find') { // 由 session id（Claude）或啟動時間（agy / shell）找新建立的群組
       const id = url.searchParams.get('session');

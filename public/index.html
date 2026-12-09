@@ -266,7 +266,7 @@
         <button type="button" id="nsoBackBtn" class="mini hidden">返回上一個對話</button>
       </div>
     </div>
-    <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點分支鈕摺疊</div>
+    <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點連線跳躍節點 · 點分支鈕摺疊</div>
     <div class="canvas-hud" role="group" aria-label="畫布檢視控制">
       <button id="zoomOutBtn" type="button" class="hud-btn" title="縮小畫布" aria-label="縮小畫布">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
@@ -290,9 +290,16 @@
     <div class="term-bar">
       <div id="termTabs" class="term-tabs" role="group" aria-label="終端機分頁"></div>
       <div class="term-actions">
+        <button type="button" id="termCloseIdleBtn" class="hidden btn-ico term-idle-btn" title="關閉閒置或非使用中的 Claude 終端機分頁，避免閒置 55 分鐘觸發背景自動壓縮與 1h Cache 重建">
+          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span class="btn-txt" id="termCloseIdleLbl">清理閒置</span>
+        </button>
         <button type="button" id="termRestartBtn" class="hidden btn-ico" title="重新啟動這個已結束的終端機分頁">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
-          <span class="btn-txt">重啟</span>
+          <span class="btn-txt" id="termRestartLbl">重啟</span>
+        </button>
+        <button type="button" id="termAutoHibBtn" class="icon-btn on" title="閒置自動休眠已開啟：Claude 分頁閒置滿 45 分鐘自動休眠（保留分頁與畫面、點一下喚醒），避免 55 分鐘集體背景壓縮" aria-label="切換閒置自動休眠保護" aria-pressed="true">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
         <button type="button" id="termWideBtn" class="icon-btn" title="終端機置底全寬展開（右拉欄與畫布並排）" aria-label="切換終端機置底全寬展開" aria-pressed="false">
           <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/></svg>
@@ -340,15 +347,15 @@
       <span id="detailKind" class="pill"></span>
       <span id="detailTime" class="muted detail-time"></span>
       <div id="detailMemGroup" class="detail-mem-split hidden">
-        <button type="button" id="detailMemExtractBtn" class="mini btn-ico" title="讓 AI 擷取這個節點的重點與暫時定義，加入目前暫存記憶區">
+        <button type="button" id="detailMemExtractBtn" class="mini btn-ico" title="在分支終點點擊即可自動涵蓋整條支線（分岔點→此節點），走輕量模型擷取重點加入暫存區、不重寫主模型快取">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>
           <span>AI 擷取暫存</span>
         </button>
-        <button type="button" id="detailMemPickBtn" class="mini detail-mem-pick" title="指定要存入哪個暫存區" aria-label="指定要存入哪個暫存區" aria-haspopup="menu">
+        <button type="button" id="detailMemPickBtn" class="mini detail-mem-pick" title="指定暫存區或切換擷取範圍（整條支線／僅本回合）" aria-label="指定暫存區或切換擷取範圍" aria-haspopup="menu">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
       </div>
-      <button type="button" id="detailSummarizeBtn" class="mini hidden btn-ico" title="讓 AI 總結這個節點並在畫布開出摘要圖卡支線">
+      <button type="button" id="detailSummarizeBtn" class="mini hidden btn-ico" title="以輕量無頭模型自動歸納整條支線（分岔點→此節點）重點並在畫布開出摘要圖卡">
         <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
         <span>AI 摘要</span>
       </button>
@@ -392,6 +399,10 @@
 
 <div id="memTargetMenu" class="mem-target-menu hidden" role="menu" aria-label="選擇目標暫存區">
   <div id="memTargetMenuHead" class="mem-target-head">存入哪個暫存區？</div>
+  <div id="memTargetScopeBar" class="mem-target-scope hidden" role="group" aria-label="AI 擷取範圍">
+    <button type="button" class="mem-scope-btn is-active" data-extract-scope="branch" aria-pressed="true">整條支線</button>
+    <button type="button" class="mem-scope-btn" data-extract-scope="turn" aria-pressed="false">僅本回合</button>
+  </div>
   <div id="memTargetList" class="mem-target-list"></div>
   <div class="mem-target-foot">
     <button type="button" id="memTargetNewBtn" class="mem-target-new-btn" role="menuitem">＋ 新增暫存區並存入…</button>

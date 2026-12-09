@@ -46,6 +46,8 @@ window.TermPanel = (() => {
   let lastTabsSig = '';
   let lastLiveSig = '';
   let lastTermsEtag = '';
+  let autoHibEnabled = true;
+  let autoHibMs = 45 * 60 * 1000;
 
   const ACK_BATCH_BYTES = 8192;
   const ACK_FLUSH_MS = 120;
@@ -133,31 +135,124 @@ window.TermPanel = (() => {
     onTermsChangeCb(map, active);
   }
 
+  const DEFAULT_IDLE_WARN_MS = 40 * 60 * 1000; // 40 分鐘（避開 Claude Code 55 分鐘背景自動壓縮）
+  const MULTI_CLAUDE_TAB_HINT = 3;             // 同時開啟 3 個以上 Claude 分頁即提供「關其他分頁」快捷鈕
+
+  function getIdleInfo(meta, now = Date.now()) {
+    const isClaude = meta && meta.alive && (!meta.engine || meta.engine === 'claude');
+    if (!isClaude || meta.busy) return { idleMs: 0, idleMin: 0, warn: false };
+    const lastAt = meta.lastActivityAt || meta.lastActiveAt || meta.startedAt || now;
+    const warnMs = Number(meta.idleWarnMs) > 0 ? Number(meta.idleWarnMs) : DEFAULT_IDLE_WARN_MS;
+    const idleMs = Math.max(0, now - lastAt);
+    return { idleMs, idleMin: Math.floor(idleMs / 60000), warn: idleMs >= warnMs };
+  }
+
+  function updateIdleActionBtn(list, now = Date.now()) {
+    const btn = $('termCloseIdleBtn');
+    const lbl = $('termCloseIdleLbl');
+    if (!btn || !lbl) return;
+    const liveClaude = list.filter(({ meta }) => meta && meta.alive && (!meta.engine || meta.engine === 'claude'));
+    const idleWarnTabs = liveClaude.filter(({ meta }) => getIdleInfo(meta, now).warn);
+    const otherLiveNonBusy = liveClaude.filter(({ meta }) => meta.id !== activeId && !meta.busy);
+    if (idleWarnTabs.length > 0) {
+      btn.classList.remove('hidden');
+      btn.classList.add('is-warn');
+      btn.dataset.mode = 'idle';
+      lbl.textContent = `清理閒置 (${idleWarnTabs.length})`;
+      btn.title = `有 ${idleWarnTabs.length} 個 Claude 分頁已閒置逾 40 分鐘；點擊一鍵關閉以避免滿 55 分鐘觸發背景 auto-compact 與 1h Cache 重建`;
+    } else if (liveClaude.length >= MULTI_CLAUDE_TAB_HINT && otherLiveNonBusy.length > 0) {
+      btn.classList.remove('hidden', 'is-warn');
+      btn.dataset.mode = 'others';
+      lbl.textContent = `關其他分頁 (${otherLiveNonBusy.length})`;
+      btn.title = `目前同時開啟 ${liveClaude.length} 個 Claude 分頁；探索完畢的分支建議隨手關閉，避免閒置 55 分鐘集體觸發背景壓縮`;
+    } else {
+      btn.classList.add('hidden');
+      btn.classList.remove('is-warn');
+      btn.dataset.mode = '';
+    }
+  }
+
+  function updateAutoHibBtn() {
+    const btn = $('termAutoHibBtn');
+    if (!btn) return;
+    const mins = Math.max(1, Math.round(autoHibMs / 60000));
+    btn.classList.toggle('on', autoHibEnabled);
+    btn.setAttribute('aria-pressed', String(autoHibEnabled));
+    btn.title = autoHibEnabled
+      ? `閒置自動休眠已開啟：Claude 分頁閒置滿 ${mins} 分鐘自動休眠（保留分頁與畫面、點一下喚醒），避免 55 分鐘集體背景壓縮`
+      : `閒置自動休眠已關閉：點擊開啟（滿 ${mins} 分鐘自動休眠防集體背景壓縮）`;
+  }
+
+  async function toggleAutoHibernate() {
+    if (!postFn) return;
+    const next = !autoHibEnabled;
+    try {
+      const res = await postFn('/api/terminals/auto-hibernate', { enabled: next });
+      if (res) {
+        autoHibEnabled = !!res.enabled;
+        if (Number(res.ms) > 0) autoHibMs = Number(res.ms);
+      } else {
+        autoHibEnabled = next;
+      }
+      updateAutoHibBtn();
+      const mins = Math.max(1, Math.round(autoHibMs / 60000));
+      notify(autoHibEnabled
+        ? `已開啟閒置自動休眠（Claude 分頁閒置滿 ${mins} 分鐘自動休眠，避開 55 分鐘背景壓縮）`
+        : '已關閉閒置自動休眠（改由手動關閉分頁）', 3600);
+    } catch (err) {
+      notify('切換自動休眠失敗：' + err.message, 4000);
+    }
+  }
+
   function renderTabs(force = false) {
+    const now = Date.now();
     const list = [...tabs.values()];
     $('termEmpty').classList.toggle('hidden', list.length > 0);
     const active = activeId ? tabs.get(activeId) : null;
-    $('termRestartBtn').classList.toggle('hidden', !active || active.meta.alive);
-    const sig = activeId + '|' + list.map(({ meta, disconnected }) =>
-      `${meta.id}:${meta.alive ? 1 : 0}:${meta.busy ? 1 : 0}:${disconnected ? 1 : 0}:${meta.engine}:${meta.label}:${meta.exitCode ?? ''}`
-    ).join('|');
+    const restartBtn = $('termRestartBtn');
+    const restartLbl = $('termRestartLbl');
+    const isActiveHib = !!(active && !active.meta.alive && active.meta.hibernated);
+    restartBtn.classList.toggle('hidden', !active || active.meta.alive);
+    restartBtn.classList.toggle('is-wake', isActiveHib);
+    if (restartLbl) restartLbl.textContent = isActiveHib ? '喚醒續聊' : '重啟';
+    restartBtn.title = isActiveHib
+      ? '從自動休眠狀態喚醒並以 --resume 無縫接續對話'
+      : '重新啟動這個已結束的終端機分頁';
+    updateIdleActionBtn(list, now);
+    updateAutoHibBtn();
+    const sig = activeId + '|' + (autoHibEnabled ? 1 : 0) + '|' + list.map(({ meta, disconnected }) => {
+      const idle = getIdleInfo(meta, now);
+      return `${meta.id}:${meta.alive ? 1 : 0}:${meta.hibernated ? 1 : 0}:${meta.busy ? 1 : 0}:${disconnected ? 1 : 0}:${meta.engine}:${meta.label}:${meta.exitCode ?? ''}:${idle.warn ? idle.idleMin : 0}`;
+    }).join('|');
     notifyLiveChange();
     if (!force && sig === lastTabsSig) return;
     lastTabsSig = sig;
     const closeIco = window.Icons ? window.Icons.svg('x', 'ico-xs') : '✕';
     $('termTabs').innerHTML = list.map(({ meta, disconnected }) => {
-      const dotCls = !meta.alive ? 'dead' : (meta.busy ? 'busy' : '');
+      const idle = getIdleInfo(meta, now);
+      const isHib = !meta.alive && !!meta.hibernated;
+      const dotCls = isHib ? 'hibernated' : (!meta.alive ? 'dead' : (meta.busy ? 'busy' : (idle.warn ? 'idle-warn' : '')));
       const eng = meta.engine === 'agy' ? 'agy' : (meta.engine === 'shell' ? 'shell' : 'claude');
       const badgeText = eng === 'agy' ? 'agy' : (eng === 'shell' ? 'CLI' : 'C');
       const engLabel = eng === 'agy' ? 'agy' : (eng === 'shell' ? 'CLI' : 'claude');
       const isOn = meta.id === activeId;
       const connHint = disconnected ? '（重新連線中…）' : '';
-      const title = `[${engLabel}] ${meta.label}${connHint}\n${meta.cwd}${meta.alive ? '' : `（已結束，代碼 ${meta.exitCode ?? '?'}）`}`;
-      return `<div class="term-tab-wrap ${isOn ? 'on' : ''}" title="${esc(title)}">
+      const idleHint = isHib
+        ? '\n已自動休眠（防止 55 分鐘背景自動壓縮）；點「喚醒續聊」即可無縫接續'
+        : (idle.warn
+          ? `\n⚠ 已閒置 ${idle.idleMin} 分鐘：Claude Code 閒置達 55 分鐘將觸發背景 auto-compact 與後續 1h Cache 重建，若不再續聊建議關閉此分頁`
+          : '');
+      const statusSuffix = meta.alive ? '' : (isHib ? '（已休眠）' : `（已結束，代碼 ${meta.exitCode ?? '?'}）`);
+      const title = `[${engLabel}] ${meta.label}${connHint}\n${meta.cwd}${statusSuffix}${idleHint}`;
+      const stateBadge = isHib
+        ? '<span class="hib-badge" title="已自動休眠，點喚醒即可無縫續聊">休眠</span>'
+        : (idle.warn ? `<span class="idle-badge" title="已閒置 ${idle.idleMin} 分鐘，接近 55 分鐘自動壓縮門檻">${idle.idleMin}m</span>` : '');
+      return `<div class="term-tab-wrap ${isOn ? 'on' : ''}${isHib ? ' is-hibernated' : (idle.warn ? ' is-idle-warn' : '')}" title="${esc(title)}">
         <button type="button" class="term-tab" aria-pressed="${isOn}" data-id="${esc(meta.id)}">
           <span class="dot ${dotCls}" aria-hidden="true"></span>
           <span class="src-badge ${eng}">${badgeText}</span>
           <span class="lbl">${esc(meta.label)}${disconnected ? ' ⟳' : ''}</span>
+          ${stateBadge}
         </button>
         <button type="button" class="term-tab-x" data-close="${esc(meta.id)}" aria-label="關閉分頁 ${esc(meta.label)}" title="關閉終端機分頁">${closeIco}</button>
       </div>`;
@@ -320,6 +415,12 @@ window.TermPanel = (() => {
     entry.mounted = true;
 
     term.onData((data) => {
+      entry.meta.lastActivityAt = Date.now();
+      if (!entry.meta.alive && entry.meta.hibernated && !entry.waking) {
+        entry.waking = true;
+        restartTab(entry.meta.id).finally(() => { entry.waking = false; });
+        return;
+      }
       if (entry.ws && entry.ws.readyState === 1) {
         entry.ws.send(JSON.stringify({ type: 'input', data }));
       } else if (!entry.disposed && (!entry.ws || entry.ws.readyState >= 2)) {
@@ -396,6 +497,7 @@ window.TermPanel = (() => {
     });
     if (entry.meta.alive) {
       const now = Date.now();
+      if (now - (entry.meta.startedAt || 0) > 2000) entry.meta.lastActivityAt = now;
       if (!entry.meta.busy) {
         entry.meta.busy = true;
         entry.lastBusyBumpAt = now;
@@ -451,8 +553,16 @@ window.TermPanel = (() => {
         if (entry.meta.id === activeId) fitActive();
       } else if (msg.type === 'data') {
         handlePtyData(entry, ws, msg.data);
+      } else if (msg.type === 'hibernate') {
+        entry.meta.alive = false;
+        entry.meta.hibernated = true;
+        entry.meta.hibernatedAt = msg.hibernatedAt || Date.now();
+        entry.meta.busy = false;
+        clearTimeout(entry.busyTimer);
+        renderTabs();
       } else if (msg.type === 'exit') {
         entry.meta.alive = false;
+        entry.meta.hibernated = false;
         entry.meta.busy = false;
         entry.meta.exitCode = msg.exitCode;
         clearTimeout(entry.busyTimer);
@@ -504,19 +614,66 @@ window.TermPanel = (() => {
     return closeTab(id).then(() => true);
   }
 
-  async function restartActive() {
-    if (!activeId || !postFn) return;
-    const entry = tabs.get(activeId);
-    if (!entry || entry.meta.alive) return;
+  async function closeIdleTabs() {
+    if (!postFn) return;
+    const btn = $('termCloseIdleBtn');
+    const mode = (btn && btn.dataset.mode) || 'idle';
+    const now = Date.now();
+    const list = [...tabs.values()];
+    const idleNonActive = list.filter(({ meta }) => meta && meta.id !== activeId && getIdleInfo(meta, now).warn);
+    const payload = mode === 'others'
+      ? { keepActiveId: activeId || '', includeOthers: true, engines: ['claude'] }
+      : { keepActiveId: idleNonActive.length > 0 ? (activeId || '') : '', includeOthers: false, engines: ['claude'] };
     try {
-      const d = await postFn(`/api/terminals/${encodeURIComponent(activeId)}/restart`, {});
-      if (d.term) Object.assign(entry.meta, d.term);
-      renderTabs();
-      fitActive();
-      if (entry.term) entry.term.focus();
+      const res = await postFn('/api/terminals/close-idle', payload);
+      const closedIds = Array.isArray(res && res.closedIds) ? res.closedIds : [];
+      for (const id of closedIds) {
+        const entry = tabs.get(id);
+        if (!entry) continue;
+        const closedMeta = { ...entry.meta };
+        disposeEntry(entry);
+        tabs.delete(id);
+        if (activeId === id) activeId = null;
+        if (onCloseTabCb) onCloseTabCb(closedMeta);
+      }
+      if (!activeId && tabs.size) {
+        const next = [...tabs.keys()].pop();
+        if (next) selectTab(next, { focus: false, notifyParent: true });
+      } else {
+        renderTabs(true);
+      }
+      if (closedIds.length > 0) {
+        notify(`已關閉 ${closedIds.length} 個${mode === 'others' ? '其他' : '閒置'} Claude 分頁，避免背景自動壓縮消耗額外 Token`, 4200);
+      } else {
+        notify('目前沒有需要清理的閒置分頁', 2400);
+      }
     } catch (err) {
-      notify('重啟失敗：' + err.message, 5000);
+      notify('清理閒置分頁失敗：' + err.message, 4500);
     }
+  }
+
+  async function restartTab(id) {
+    if (!id || !postFn) return false;
+    const entry = tabs.get(id);
+    if (!entry || entry.meta.alive) return false;
+    try {
+      const d = await postFn(`/api/terminals/${encodeURIComponent(id)}/restart`, {});
+      if (d.term) Object.assign(entry.meta, d.term);
+      renderTabs(true);
+      if (id === activeId) {
+        fitActive();
+        if (entry.term) entry.term.focus();
+      }
+      return true;
+    } catch (err) {
+      notify('喚醒／重啟失敗：' + err.message, 5000);
+      return false;
+    }
+  }
+
+  async function restartActive() {
+    if (!activeId) return;
+    await restartTab(activeId);
   }
 
   // 估算目前面板能放幾欄幾列（新開 PTY 時一起送給後端）
@@ -585,6 +742,11 @@ window.TermPanel = (() => {
       list = await r.json();
     } catch { return; }
     const ids = new Set(list.map(t => t.id));
+    if (list.length) {
+      const sample = list[0];
+      if (typeof sample.autoHibernateEnabled === 'boolean') autoHibEnabled = sample.autoHibernateEnabled;
+      if (Number(sample.autoHibernateMs) > 0) autoHibMs = Number(sample.autoHibernateMs);
+    }
     for (const meta of list) {
       if (tabs.has(meta.id)) Object.assign(tabs.get(meta.id).meta, meta);
       // 隱藏分頁延遲到真正切過去才建立 xterm 與 WebSocket，節省背景 DOM 與記憶體
@@ -649,6 +811,11 @@ window.TermPanel = (() => {
     const wideBtn = $('termWideBtn');
     if (wideBtn) wideBtn.addEventListener('click', () => setTermWide(!termWide));
     $('termRestartBtn').addEventListener('click', restartActive);
+    const closeIdleBtn = $('termCloseIdleBtn');
+    if (closeIdleBtn) closeIdleBtn.addEventListener('click', closeIdleTabs);
+    const autoHibBtn = $('termAutoHibBtn');
+    if (autoHibBtn) autoHibBtn.addEventListener('click', toggleAutoHibernate);
+    updateAutoHibBtn();
     $('termTabs').addEventListener('click', (e) => {
       const x = e.target.closest('[data-close]');
       if (x) { e.stopPropagation(); closeTab(x.dataset.close); return; }
@@ -685,6 +852,7 @@ window.TermPanel = (() => {
 
     syncFromServer();
     setInterval(() => { if (!document.hidden) syncFromServer(); }, 5000);
+    setInterval(() => { if (!document.hidden && tabs.size) renderTabs(); }, 30000);
   }
 
   function pasteText(text, { groupKey = '' } = {}) {
@@ -724,5 +892,5 @@ window.TermPanel = (() => {
     return { ok: true, tabId: target.meta.id, label: target.meta.label || '' };
   }
 
-  return { init, openOrFocus, focusById, closeById, hasLiveTerm, focusBySession, focusByGroup, pasteText, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
+  return { init, openOrFocus, focusById, closeById, closeIdleTabs, hasLiveTerm, focusBySession, focusByGroup, pasteText, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
 })();

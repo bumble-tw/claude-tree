@@ -117,4 +117,40 @@ describe('summaries: AI 輸出解析、CLI 組裝與持久化儲存', () => {
     assert.equal(summaries.remove('turn-uuid-1001'), true);
     assert.equal(summaries.get('turn-uuid-1001'), null);
   });
+
+  it('collectBranchTurnIds 應從目標節點自動回溯至最近分岔點或壓縮點，並產出分支脈絡 Prompt', () => {
+    const turns = new Map([
+      ['root', { id: 'root', parent: null, kind: 'root' }],
+      ['t1', { id: 't1', parent: 'root', kind: 'prompt' }],
+      ['t2', { id: 't2', parent: 't1', kind: 'prompt' }], // 分岔點：有 b1, b2 兩條支線
+      ['b1-1', { id: 'b1-1', parent: 't2', kind: 'prompt' }],
+      ['b1-2', { id: 'b1-2', parent: 'b1-1', kind: 'prompt' }],
+      ['b1-3', { id: 'b1-3', parent: 'b1-2', kind: 'prompt' }],
+      ['b2-1', { id: 'b2-1', parent: 't2', kind: 'prompt' }],
+      ['c1', { id: 'c1', parent: 'b2-1', kind: 'compact' }],
+      ['b2-2', { id: 'b2-2', parent: 'c1', kind: 'prompt' }],
+      ['b2-3', { id: 'b2-3', parent: 'b2-2', kind: 'prompt' }],
+    ]);
+
+    // 停在分岔點 t2 之後（不含 t2），涵蓋整條分支 b1-1 -> b1-2 -> b1-3
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3'), ['b1-1', 'b1-2', 'b1-3']);
+    // 單回合分支僅回傳自己
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-1'), ['b2-1']);
+    // 遇到 compact 邊界即停止回溯
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-3'), ['b2-2', 'b2-3']);
+    // 受 maxTurns 上限限制
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3', { maxTurns: 2 }), ['b1-2', 'b1-3']);
+
+    // buildBranchTranscriptText 與 buildSummaryPrompt 應包含連續分支回合脈絡
+    const branchDetails = [
+      { id: 'b1-1', text: '問題一', items: [{ t: 'text', text: '草案 A' }] },
+      { id: 'b1-2', text: '改一下', items: [{ t: 'text', text: '修正為方案 B' }] },
+      { id: 'b1-3', text: '好，就這樣', items: [{ t: 'text', text: '已依方案 B 定案' }] },
+    ];
+    const prompt = summaries.buildSummaryPrompt(branchDetails[2], '', branchDetails);
+    assert.ok(prompt.includes('連續 3 個對話回合'));
+    assert.ok(prompt.includes('支線第 1/3 回合'));
+    assert.ok(prompt.includes('支線第 3/3 回合'));
+    assert.ok(prompt.includes('修正為方案 B'));
+  });
 });

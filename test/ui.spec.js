@@ -1564,3 +1564,96 @@ test('知識卡：支援 URL／MD／純文字／Obsidian CLAUDE.md 自動偵測�
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('畫布所有節點連線支援點擊快速跳躍並置中，再點一次跳回原節點', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+  });
+
+  await waitForDemoTree(page);
+  // 6 條主樹連線都應配有互動點擊命中層 .edge-hit
+  await expect(page.locator('#edges path.edge-hit')).toHaveCount(6);
+
+  // 先選取父節點「幫我設計一個待辦清單 app」並取得其與子節點「改用 CLI，Python」的 id
+  const parentNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
+  const childNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
+  const parentId = await parentNode.getAttribute('data-id');
+  const childId = await childNode.getAttribute('data-id');
+  expect(parentId).toBeTruthy();
+  expect(childId).toBeTruthy();
+
+  await parentNode.click();
+  await expect(parentNode).toHaveClass(/\bsel\b/);
+
+  const edgeHit = page.locator(`#edges path.edge-hit[data-edge-from="${parentId}"][data-edge-to="${childId}"]`);
+  await expect(edgeHit).toHaveCount(1);
+
+  const assertCentered = async (nodeLocator) => {
+    await page.waitForTimeout(280);
+    const canvasBox = await page.locator('#canvas').boundingBox();
+    const nodeBox = await nodeLocator.boundingBox();
+    expect(canvasBox).toBeTruthy();
+    expect(nodeBox).toBeTruthy();
+    const cx = canvasBox.x + canvasBox.width / 2;
+    const cy = canvasBox.y + canvasBox.height / 2;
+    const nx = nodeBox.x + nodeBox.width / 2;
+    const ny = nodeBox.y + nodeBox.height / 2;
+    expect(Math.abs(nx - cx)).toBeLessThan(12);
+    expect(Math.abs(ny - cy)).toBeLessThan(12);
+  };
+
+  // 第 1 次點擊連線：從已選取的父節點跳躍至子節點並置中
+  await edgeHit.dispatchEvent('click');
+  await expect(childNode).toHaveClass(/\bsel\b/);
+  await assertCentered(childNode);
+
+  // 第 2 次點擊同一條連線：立即跳回原節點（父節點）並置中
+  await edgeHit.dispatchEvent('click');
+  await expect(parentNode).toHaveClass(/\bsel\b/);
+  await assertCentered(parentNode);
+
+  // 切換至直向樹狀圖模式後仍可點擊連線精準置中並往返
+  await page.locator('#layoutSwitch button[data-layout="tree"]').click();
+  await expect(page.locator('#canvas')).toHaveAttribute('data-layout', 'tree');
+  const treeEdgeHit = page.locator(`#edges path.edge-hit[data-edge-from="${parentId}"][data-edge-to="${childId}"]`);
+  await treeEdgeHit.dispatchEvent('click');
+  await expect(childNode).toHaveClass(/\bsel\b/);
+  await assertCentered(childNode);
+  await treeEdgeHit.dispatchEvent('click');
+  await expect(parentNode).toHaveClass(/\bsel\b/);
+  await assertCentered(parentNode);
+
+  // 驗證 /api/terminals/close-idle 與 /api/terminals/auto-hibernate API 與 UI 開關
+  const idleRes = await page.request.post('/api/terminals/close-idle', {
+    headers: { 'X-Session-Mind': '1' },
+    data: { minIdleMs: 2400000 },
+  });
+  expect(idleRes.ok()).toBeTruthy();
+  const idleJson = await idleRes.json();
+  expect(idleJson.ok).toBe(true);
+  expect(typeof idleJson.count).toBe('number');
+
+  const autoHibBtn = page.locator('#termAutoHibBtn');
+  await expect(autoHibBtn).toHaveAttribute('aria-pressed', 'true');
+  await autoHibBtn.click();
+  await expect(autoHibBtn).toHaveAttribute('aria-pressed', 'false');
+  await autoHibBtn.click();
+  await expect(autoHibBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // 驗證多回合分支終點點擊 AI 擷取暫存下拉選單時顯示「整條支線 (N 回合)」／「僅本回合」切換，且預設回傳 scope='branch'
+  // 示範樹中「用網頁版，React → 加上拖曳排序」為分岔點（幫我設計一個待辦清單 app）後的 2 回合支線
+  const branchLeaf = page.locator('#nodes .node', { hasText: '加上拖曳排序' }).first();
+  await branchLeaf.click();
+  await page.locator('#detailMemPickBtn').click();
+  const scopeBar = page.locator('#memTargetScopeBar');
+  await expect(scopeBar).toBeVisible();
+  await expect(scopeBar.locator('[data-extract-scope="branch"]')).toContainText('整條支線 (2 回合)');
+  await expect(scopeBar.locator('[data-extract-scope="branch"]')).toHaveAttribute('aria-pressed', 'true');
+  await scopeBar.locator('[data-extract-scope="turn"]').click();
+  await expect(scopeBar.locator('[data-extract-scope="turn"]')).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
+
+  expect(errors).toEqual([]);
+});

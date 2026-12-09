@@ -468,11 +468,29 @@ button.mini { font-size: 12px; padding: 3px 9px; }
 }
 .canvas.drag { cursor: grabbing; }
 .canvas.drag .world { will-change: transform; }
+.canvas.smooth-pan .world { transition: transform .22s cubic-bezier(.22, 1, .36, 1); }
 .world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .edges path.edge {
   fill: none; stroke: var(--branch, var(--line)); stroke-linecap: round;
-  transition: stroke-opacity .15s;
+  transition: stroke-opacity .15s, stroke-width .15s;
+}
+.edges path.edge.is-hover {
+  stroke-width: 3.4 !important;
+  stroke-opacity: 1 !important;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--branch, var(--accent)) 45%, transparent));
+}
+.edges path.mem-trace-edge.is-hover {
+  stroke-width: 3.2 !important;
+  stroke-opacity: 1 !important;
+}
+.edges path.edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  stroke-linecap: round;
+  pointer-events: stroke;
+  cursor: pointer;
 }
 .edges path.edge.active { stroke-width: 2.4; stroke-opacity: .92; }
 .edges path.edge.dim { stroke-width: 1.8; stroke-opacity: .42; }
@@ -1492,8 +1510,44 @@ button.mini { font-size: 12px; padding: 3px 9px; }
 .term-tab-wrap.on .term-tab { color: var(--text); font-weight: 600; }
 .term-tab .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
 .term-tab .dot.busy { background: var(--accent); animation: pulse 1.4s ease-out infinite; }
+.term-tab .dot.idle-warn { background: var(--mem-fg); }
+.term-tab .dot.hibernated { background: var(--cmd); }
 .term-tab .dot.dead { background: var(--muted); }
 .term-tab .lbl { overflow: hidden; text-overflow: ellipsis; }
+.term-tab .idle-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  color: var(--mem-fg);
+  background: var(--mem-soft);
+  border: 1px solid var(--mem-border);
+}
+.term-tab .hib-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  color: var(--cmd);
+  background: var(--cmd-soft);
+  border: 1px solid color-mix(in srgb, var(--cmd) 35%, transparent);
+}
+.term-tab-wrap.is-idle-warn {
+  border-color: color-mix(in srgb, var(--mem-border) 75%, transparent);
+}
+.term-tab-wrap.is-hibernated {
+  opacity: .88;
+}
+#termRestartBtn.is-wake {
+  color: var(--cmd);
+  background: var(--cmd-soft);
+  border-color: color-mix(in srgb, var(--cmd) 40%, transparent);
+  font-weight: 600;
+}
 .term-tab-x {
   display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; padding: 0; margin-right: 3px;
@@ -1502,6 +1556,23 @@ button.mini { font-size: 12px; padding: 3px 9px; }
 .term-tab-x:hover { color: var(--err); background: var(--err-soft); border: none; }
 
 .term-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.term-idle-btn {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel2);
+  color: var(--text);
+}
+.term-idle-btn.is-warn {
+  color: var(--mem-fg);
+  background: var(--mem-soft);
+  border-color: var(--mem-border);
+  font-weight: 600;
+}
+.term-idle-btn.is-warn:hover {
+  background: color-mix(in srgb, var(--mem-soft) 72%, var(--mem-border));
+}
 .term-body { flex: 1; min-height: 0; position: relative; background: var(--term-bg); overflow: hidden; }
 .term-stage { position: absolute; inset: 0; padding: 6px 8px 6px 10px; overflow: hidden; }
 .term-slot { width: 100%; height: 100%; overflow: hidden; }
@@ -2258,6 +2329,31 @@ dialog.new-dialog form { display: flex; flex-direction: column; gap: 9px; }
   color: var(--muted);
   border-bottom: 1px solid var(--line-soft);
   background: var(--panel);
+}
+.mem-target-scope {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel2);
+}
+.mem-target-scope.hidden { display: none; }
+.mem-scope-btn {
+  flex: 1 1 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mem-scope-btn:hover { color: var(--text); background: var(--panel); }
+.mem-scope-btn.is-active {
+  color: var(--mem-fg);
+  background: var(--mem-soft);
+  border-color: var(--mem-border);
 }
 .mem-target-list {
   max-height: 220px;
