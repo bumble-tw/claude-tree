@@ -1094,13 +1094,6 @@ button.mini { font-size: 12px; padding: 3px 9px; }
 .node.artifact.art-html .art-expand-btn { color: var(--b2); border-color: color-mix(in srgb, var(--b2) 45%, var(--line)); }
 .node.artifact.art-html .art-expand-btn:hover { background: var(--b2); color: var(--bg); border-color: var(--b2); }
 
-.acts button.act-summarize {
-  color: var(--mem-fg); border-color: var(--mem-border);
-}
-.acts button.act-summarize:hover {
-  background: var(--b3); color: #fff; border-color: var(--b3);
-}
-
 .sub-meta {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   margin-top: 5px; padding-left: 29px; font-size: 11px; color: var(--muted);
@@ -1691,6 +1684,8 @@ body.floating-drag { cursor: grabbing; user-select: none; }
 .detail-diag-chip:hover {
   border-color: var(--b4); color: var(--b4); background: color-mix(in srgb, var(--b4) 10%, var(--panel));
 }
+/* 詳情頁圖卡快捷 chip 底色較深，摘要徽章改用高對比文字色以符合 WCAG AA */
+.detail-diag-chip .sum-badge { color: var(--mem-fg); }
 .detail-diag-chip .diag-chip-title {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px;
 }
@@ -2436,6 +2431,20 @@ dialog.new-dialog form { display: flex; flex-direction: column; gap: 9px; }
   color: var(--mem-fg);
 }
 .mem-target-new-btn.hidden { display: none; }
+.mem-target-card-only { margin-bottom: 5px; }
+.sum-mem-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--mem-border);
+  background: var(--mem-soft);
+  color: var(--mem-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .mem-target-new-form {
   display: flex;
   align-items: center;

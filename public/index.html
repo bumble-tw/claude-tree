@@ -347,18 +347,14 @@
       <span id="detailKind" class="pill"></span>
       <span id="detailTime" class="muted detail-time"></span>
       <div id="detailMemGroup" class="detail-mem-split hidden">
-        <button type="button" id="detailMemExtractBtn" class="mini btn-ico" title="在分支終點點擊即可自動涵蓋整條支線（分岔點→此節點），走輕量模型擷取重點加入暫存區、不重寫主模型快取">
-          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>
-          <span>AI 擷取暫存</span>
+        <button type="button" id="detailMemExtractBtn" class="mini btn-ico" title="AI 整理：以輕量模型一次產出畫布摘要圖卡並把重點收入暫存區；在分支終點點擊會涵蓋整條支線（分岔點→此節點），不重寫主模型快取">
+          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
+          <span>AI 整理</span>
         </button>
-        <button type="button" id="detailMemPickBtn" class="mini detail-mem-pick" title="指定暫存區或切換擷取範圍（整條支線／僅本回合）" aria-label="指定暫存區或切換擷取範圍" aria-haspopup="menu">
+        <button type="button" id="detailMemPickBtn" class="mini detail-mem-pick" title="AI 整理選項：指定暫存區、切換擷取範圍（整條支線／僅本回合），或只產生圖卡" aria-label="AI 整理選項：指定暫存區、擷取範圍或只產生圖卡" aria-haspopup="menu">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
       </div>
-      <button type="button" id="detailSummarizeBtn" class="mini hidden btn-ico" title="以輕量無頭模型自動歸納整條支線（分岔點→此節點）重點並在畫布開出摘要圖卡">
-        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
-        <span>AI 摘要</span>
-      </button>
       <button type="button" id="detailBranchBtn" class="mini hidden btn-ico" title="從這個節點開新分支並在終端機接續">
         <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
         <span>開新分支</span>
@@ -405,6 +401,7 @@
   </div>
   <div id="memTargetList" class="mem-target-list"></div>
   <div class="mem-target-foot">
+    <button type="button" id="memTargetCardOnlyBtn" class="mem-target-new-btn mem-target-card-only hidden" role="menuitem">只產生摘要圖卡（不收入暫存）</button>
     <button type="button" id="memTargetNewBtn" class="mem-target-new-btn" role="menuitem">＋ 新增暫存區並存入…</button>
     <form id="memTargetNewForm" class="mem-target-new-form hidden" autocomplete="off">
       <input id="memTargetNewInput" type="text" class="mem-slot-name-input" aria-label="新暫存區名稱" maxlength="40" placeholder="輸入新暫存區名稱…">

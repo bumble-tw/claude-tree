@@ -1706,7 +1706,8 @@ function renderTree() {
       : '';
     const nodeMemBadges = badgesByTurn.get(n.id) || [];
     const nodeMemBusy = extractingTurns.has(n.id);
-    const memBadgeSig = `${nodeMemBadges.join(',')}:${nodeMemBusy ? 1 : 0}`;
+    const sumMemSig = isSum ? (badgesByTurn.get(n.parent) || []).join(',') : '';
+    const memBadgeSig = `${nodeMemBadges.join(',')}:${nodeMemBusy ? 1 : 0}:${sumMemSig}`;
     const nodeKnowBadges = knowCardsByTurn.get(n.id) || [];
     const knowBadgeSig = nodeKnowBadges.map(k => `${k.badge}:${k.cardId}:${k.title}`).join(',');
     const branchMetaSig = `${n.isBranchRoot ? n.branchChildColors.join(',') : ''}:${n.isBranchStart ? n.branchIndex : 0}`;
@@ -1834,11 +1835,10 @@ function renderTree() {
           ${isLeaf ? `<button type="button" class="act-resume" data-act="resume" title="${isTermActive ? '聚焦下方正在接續這個節點的終端機' : '在下方終端機接續這條分支'}">${ico(isTermActive ? 'terminal' : 'play', 'ico-xs')}<span>${isTermActive ? '聚焦終端' : '接續'}</span></button>` : ''}
           ${canBranch ? `<button type="button" class="${isLeaf ? '' : 'act-resume'}" data-act="branch" title="從這個節點複製出新分支，並在下方終端機接續">${ico('git-branch', 'ico-xs')}<span>新分支</span></button>` : ''}
           <span class="act-mem-split">
-            <button type="button" class="act-mem-extract" data-act="mem-extract" title="讓 AI 擷取這個節點的重點與暫時定義，加入目前暫存區">${ico('bookmark-plus', 'ico-xs')}<span>AI 暫存</span></button>
-            <button type="button" class="act-mem-pick" data-act="mem-extract-pick" title="指定要存入哪個暫存區" aria-label="指定要存入哪個暫存區" aria-haspopup="menu">${ico('chevron-down', 'ico-xs')}</button>
+            <button type="button" class="act-mem-extract act-digest" data-act="digest" title="AI 一次整理：在畫布開出摘要圖卡，並把重點收入目前暫存區">${ico('sparkles', 'ico-xs')}<span>AI 整理</span></button>
+            <button type="button" class="act-mem-pick" data-act="digest-pick" title="指定暫存區、擷取範圍，或只產生圖卡" aria-label="AI 整理選項：指定暫存區、擷取範圍或只產生圖卡" aria-haspopup="menu">${ico('chevron-down', 'ico-xs')}</button>
           </span>
           <button type="button" class="act-knowledge" data-act="know-link" title="為此節點新增或連結知識卡" aria-haspopup="dialog">${ico('book-open', 'ico-xs')}<span>知識卡</span></button>
-          <button type="button" class="act-summarize" data-act="summarize" title="讓 AI 總結這個節點並開出精簡圖卡支線">${ico('sparkles', 'ico-xs')}<span>摘要</span></button>
           ${canDelete ? `<button type="button" class="act-delete-turn" data-act="delete-turn" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除此節點與記憶">${ico('trash-2', 'ico-xs')}</button>` : ''}
         </div>`;
       }
@@ -1928,9 +1928,13 @@ function renderTree() {
             </div>
           </div>`;
         } else {
+          const linkedMem = badgesByTurn.get(n.parent) || [];
+          const linkedMemHtml = linkedMem.length
+            ? `<span class="sum-mem-link" title="同一次 AI 整理已收入暫存記憶：${esc(linkedMem.join(', '))}">${ico('bookmark', 'ico-xs')}<span>${esc(linkedMem.slice(0, 3).join(' '))}${linkedMem.length > 3 ? ` +${linkedMem.length - 3}` : ''}</span></span>`
+            : '';
           cardBodyHtml = `${renderSummaryCardItems(n.summaryItems, n.summaryLayout)}
             <div class="diag-meta sum-meta">
-              <span class="sum-badge">AI 摘要 · ${cnt} 重點</span>
+              <span class="sum-badge">AI 摘要 · ${cnt} 重點</span>${linkedMemHtml}
               <span class="sum-src">${srcTag}</span>
             </div>`;
         }
@@ -2417,7 +2421,7 @@ async function openTerminalAt({ from, branch = false, auto = false } = {}) {
       const tsMs = targetTurn && targetTurn.ts ? Date.parse(targetTurn.ts) : 0;
       const idleMin = tsMs ? Math.floor((Date.now() - tsMs) / 60000) : 0;
       if (idleMin >= 60 && !d.reused) {
-        toast(`提示：此分支已超過 ${idleMin} 分鐘（Prompt Cache 可能已過期）；若只需整理重點，直接點「AI 擷取暫存」可省下主模型快取重寫費用`, 5500);
+        toast(`提示：此分支已超過 ${idleMin} 分鐘（Prompt Cache 可能已過期）；若只需整理重點，直接點「AI 整理」可省下主模型快取重寫費用`, 5500);
       }
     }
   } catch (err) {
@@ -2742,19 +2746,14 @@ $('nodes').addEventListener('click', (e) => {
     openDeleteTurnDialog(id);
     return;
   }
-  if (act && act.dataset.act === 'summarize') {
+  if (act && act.dataset.act === 'digest') {
     e.stopPropagation();
-    triggerSummary(id);
+    triggerDigest(id);
     return;
   }
-  if (act && act.dataset.act === 'mem-extract') {
+  if (act && act.dataset.act === 'digest-pick') {
     e.stopPropagation();
-    triggerMemoryExtract(id);
-    return;
-  }
-  if (act && act.dataset.act === 'mem-extract-pick') {
-    e.stopPropagation();
-    openMemTargetMenu(act, { kind: 'extract', turnId: id });
+    openMemTargetMenu(act, { kind: 'digest', turnId: id });
     return;
   }
   if (act && act.dataset.act === 'know-link') {
@@ -2861,16 +2860,13 @@ $('deleteTurnForm').addEventListener('submit', (e) => {
   e.preventDefault();
   confirmDeleteTurn();
 });
-$('detailSummarizeBtn').addEventListener('click', () => {
-  if (state.selected && state.selected !== 'root') triggerSummary(state.selected);
-});
 $('detailMemExtractBtn').addEventListener('click', () => {
-  if (state.selected && state.selected !== 'root') triggerMemoryExtract(state.selected);
+  if (state.selected && state.selected !== 'root') triggerDigest(state.selected);
 });
 $('detailMemPickBtn').addEventListener('click', (e) => {
   e.stopPropagation();
   if (state.selected && state.selected !== 'root') {
-    openMemTargetMenu($('detailMemPickBtn'), { kind: 'extract', turnId: state.selected });
+    openMemTargetMenu($('detailMemPickBtn'), { kind: 'digest', turnId: state.selected });
   }
 });
 $('toggleMinCardsBtn').addEventListener('click', () => {
@@ -3077,7 +3073,6 @@ async function selectTurn(id, { ensure = true, keepEdgeJump = false } = {}) {
   const isSideOnly = isSub || isDiag || isArt || isSum || isSyn;
   $('detailBranchBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canBranch);
   $('detailDeleteTurnBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canDeleteTurn(id));
-  $('detailSummarizeBtn').classList.toggle('hidden', id === 'root' || isSideOnly);
   $('detailMemGroup').classList.toggle('hidden', id === 'root' || isSideOnly);
   hideSelMemPopup();
   renderTermContextBar();
@@ -4339,7 +4334,7 @@ const MEM_STATUS_META = {
 };
 const MEM_ORIGIN_LABEL = { ai: 'AI', selection: '反白', manual: '手記' };
 let pendingSelCapture = null; // { groupKey, groupTitle, turnId, turnLabel, text }
-let pendingMemTargetIntent = null; // { kind: 'extract'|'selection'|'move', ... }
+let pendingMemTargetIntent = null; // { kind: 'digest'|'selection'|'move', ... }
 
 const memoryApiUrl = () => (state.current ? groupUrl('memory') : '/api/memory');
 
@@ -4550,7 +4545,7 @@ function openMemTargetMenu(anchorEl, intent) {
   if (!menu || !listEl || !intent) return;
   pendingMemTargetIntent = intent;
   const isMove = intent.kind === 'move';
-  const isExtract = intent.kind === 'extract';
+  const isExtract = intent.kind === 'digest';
   const { slots, activeSlotId } = getMemoryState();
   const currentId = isMove ? (intent.fromSlotId || activeSlotId) : activeSlotId;
 
@@ -4575,7 +4570,9 @@ function openMemTargetMenu(anchorEl, intent) {
     }
   }
 
-  $('memTargetMenuHead').textContent = isMove ? '移至哪個暫存區？' : '存入哪個暫存區？';
+  $('memTargetMenuHead').textContent = isMove ? '移至哪個暫存區？' : (isExtract ? 'AI 整理：重點收入哪個暫存區？' : '存入哪個暫存區？');
+  const cardOnlyBtn = $('memTargetCardOnlyBtn');
+  if (cardOnlyBtn) cardOnlyBtn.classList.toggle('hidden', !isExtract);
   $('memTargetNewBtn').textContent = isMove ? '＋ 新增暫存區並移入…' : '＋ 新增暫存區並存入…';
   $('memTargetNewSubmit').textContent = isMove ? '移入' : '存入';
   $('memTargetNewBtn').classList.remove('hidden');
@@ -4608,12 +4605,12 @@ function openMemTargetMenu(anchorEl, intent) {
   menu.style.top = `${top}px`;
 }
 
-async function executeMemTargetIntent({ slotId = '', newSlotName = '' } = {}) {
+async function executeMemTargetIntent({ slotId = '', newSlotName = '', cardOnly = false } = {}) {
   const intent = pendingMemTargetIntent;
   closeMemTargetMenu();
   if (!intent) return;
-  if (intent.kind === 'extract') {
-    await triggerMemoryExtract(intent.turnId, { slotId, newSlotName, scope: intent.scope || 'branch' });
+  if (intent.kind === 'digest') {
+    await triggerDigest(intent.turnId, { slotId, newSlotName, scope: intent.scope || 'branch', memory: !cardOnly });
   } else if (intent.kind === 'selection') {
     const cap = intent.cap;
     if (!cap) return;
@@ -4754,7 +4751,7 @@ function renderMemoryHud() {
   if (!working.length && !extracting.length) {
     listEl.innerHTML = `<div class="mem-empty">
       暫存區「<b>${esc(activeSlot.name)}</b>」尚無條目。<br>
-      可跨對話點節點的 <b>AI 暫存</b>、在右側<b>反白文字</b>收錄，或在下方直接輸入。
+      可跨對話點節點的 <b>AI 整理</b>、在右側<b>反白文字</b>收錄，或在下方直接輸入。
     </div>`;
     return;
   }
@@ -4924,33 +4921,50 @@ async function addMemoryEntry({
   }
 }
 
-async function triggerMemoryExtract(turnId, { customPrompt = '', slotId = '', newSlotName = '', scope = 'branch' } = {}) {
+// 「AI 整理」：一次 AI 呼叫在畫布開出摘要圖卡，並（預設）把重點收入指定暫存區。
+// memory=false 時只產生圖卡，不寫入暫存區。
+async function triggerDigest(turnId, { customPrompt = '', slotId = '', newSlotName = '', scope = 'branch', memory = true } = {}) {
   if (!state.current || !turnId) return;
+  if (!memory) return triggerSummary(turnId, { customPrompt, scope });
+  const sumId = `sum-${turnId}`;
+  if (state.collapsed.delete(turnId)) { state.lastTreeVisualSig = ''; }
+  if (state.minCards.delete(sumId)) { saveMinCards(); state.lastTreeVisualSig = ''; }
   setMemOpen(true);
   const srcName = state.current.source === 'agy' ? 'agy' : 'Claude';
   const targetLabel = newSlotName || findSlotName(slotId);
   const segCount = scope === 'branch' ? countBranchSegmentTurns(turnId) : 1;
   toast(segCount > 1
-    ? `正在透過 ${srcName} 擷取整條支線（${segCount} 回合）重點至「${targetLabel}」…`
-    : `正在透過 ${srcName} 擷取本節點重點至「${targetLabel}」…`, 3800);
+    ? `正在透過 ${srcName} 整理整條支線（${segCount} 回合），重點將收入「${targetLabel}」…`
+    : `正在透過 ${srcName} 整理本節點，重點將收入「${targetLabel}」…`, 3800);
   try {
-    const res = await post(groupUrl('memory-extract'), {
+    const res = await post(groupUrl('digest'), {
       turnId,
       customPrompt,
       slotId,
       newSlotName,
       scope,
+      memory: true,
       activate: true,
     });
     if (res && res.memory) applyLocalMemory(res.memory);
-    const cnt = (res && Array.isArray(res.entries)) ? res.entries.length : 1;
+    const cnt = (res && Array.isArray(res.entries)) ? res.entries.length : 0;
     const usedCount = (res && Number(res.turnCount)) || segCount;
-    const finalName = newSlotName || findSlotName(slotId || (res && res.memory && res.memory.activeSlotId));
-    toast(usedCount > 1
-      ? `AI 已從支線（${usedCount} 回合）擷取 ${cnt} 筆重點至「${finalName}」`
-      : `AI 已擷取 ${cnt} 筆重點至「${finalName}」`, 2800);
+    const finalName = (res && res.slotName) || newSlotName || findSlotName(slotId || (res && res.memory && res.memory.activeSlotId));
+    const scopeLbl = usedCount > 1 ? `支線（${usedCount} 回合）` : '本節點';
+    toast(cnt
+      ? `已整理${scopeLbl}：生成摘要圖卡並收入 ${cnt} 筆重點至「${finalName}」`
+      : `已整理${scopeLbl}：生成摘要圖卡（暫存區無新增重點）`, 3000);
+    if (res && res.summary && res.summary.id) {
+      setTimeout(() => {
+        const node = state.lastNodes.find(n => n.id === res.summary.id);
+        if (node) focusNode(node);
+        if (!$('detail').classList.contains('hidden') && (state.selected === turnId || state.selected === res.summary.id)) {
+          selectTurn(res.summary.id, { ensure: false });
+        }
+      }, 150);
+    }
   } catch (err) {
-    toast('AI 擷取暫存失敗：' + err.message, 5000);
+    toast('AI 整理失敗：' + err.message, 5000);
   }
 }
 
@@ -5205,6 +5219,9 @@ $('memTargetList').addEventListener('click', (e) => {
   if (!btn || btn.disabled) return;
   executeMemTargetIntent({ slotId: btn.dataset.pickSlot });
 });
+$('memTargetCardOnlyBtn').addEventListener('click', () => {
+  executeMemTargetIntent({ cardOnly: true });
+});
 $('memTargetNewBtn').addEventListener('click', () => {
   $('memTargetNewBtn').classList.add('hidden');
   $('memTargetNewForm').classList.remove('hidden');
@@ -5343,7 +5360,7 @@ document.addEventListener('mousedown', (e) => {
   }
   const menu = $('memTargetMenu');
   if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target)
-    && !e.target.closest('[data-act="mem-extract-pick"], #detailMemPickBtn, #selMemPickBtn, [data-mem-move]')) {
+    && !e.target.closest('[data-act="digest-pick"], #detailMemPickBtn, #selMemPickBtn, [data-mem-move]')) {
     closeMemTargetMenu();
   }
   const knowMenu = $('knowNodeMenu');
@@ -6222,7 +6239,6 @@ async function selectKnowledgeCard(cardId, { relFile = '' } = {}) {
   $('annot').classList.add('hidden');
   $('detailBranchBtn').classList.add('hidden');
   $('detailDeleteTurnBtn').classList.add('hidden');
-  $('detailSummarizeBtn').classList.add('hidden');
   $('detailMemGroup').classList.add('hidden');
   hideSelMemPopup();
   syncDrawerBackdrop();

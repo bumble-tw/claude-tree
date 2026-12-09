@@ -1611,6 +1611,62 @@ async function handleAction(req, res, action, key) {
       });
       return json(res, 200, { ok: true, entries, scope, turnCount: branchDetails ? branchDetails.length : 1, memory: memories.getGroupState(key) });
     }
+    if (action === 'digest') {
+      // 「AI 整理」：一次 AI 呼叫產出畫布摘要圖卡，並（預設）同時收入暫存記憶區。
+      const turnId = String((body && body.turnId) || '').trim();
+      const customPrompt = String((body && body.customPrompt) || '').trim();
+      const withMemory = !(body && body.memory === false);
+      const slotId = String((body && body.slotId) || '').trim();
+      const newSlotName = String((body && body.newSlotName) || '').trim();
+      const activate = body && body.activate !== undefined ? !!body.activate : true;
+      const { source, a, sts } = await buildGroup(key, { includePayload: false });
+      const target = a.turns.get(turnId);
+      if (!target) throw Object.assign(new Error('找不到要整理的對話節點'), { code: 404 });
+      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
+        throw Object.assign(new Error('只能對對話回合節點執行 AI 整理'), { code: 400 });
+      }
+      const detail = turnDetail(a.turns, turnId);
+      const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
+      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
+      const branchDetails = branchIds.length > 1
+        ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
+        : null;
+      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
+      const cwd = (latestSt && latestSt.launchCwd) || '';
+      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
+      const turnCount = branchDetails ? branchDetails.length : 1;
+      if (!withMemory) {
+        const summary = await summaries.generate({
+          parentTurnId: turnId, groupKey: key, source, detail, branchDetails, customPrompt, cwd, wslDistro,
+          onStateChange: () => {
+            groupPayloadCache.delete(key);
+            notifyGroupStreams(key);
+          },
+        });
+        return json(res, 200, { ok: true, summary, entries: [], scope, turnCount });
+      }
+      const ann = annotations.get(turnId);
+      const out = await memories.digestTurn({
+        groupKey: key,
+        groupTitle: (a && a.title) || '',
+        slotId,
+        newSlotName,
+        activate,
+        turnId,
+        turnLabel: (ann && ann.title) || target.text || '',
+        source,
+        detail,
+        branchDetails,
+        customPrompt,
+        cwd,
+        wslDistro,
+        onStateChange: () => {
+          groupPayloadCache.clear();
+          notifyGroupStreams();
+        },
+      });
+      return json(res, 200, { ok: true, summary: out.summary, entries: out.entries, slotId: out.slotId, slotName: out.slotName, scope, turnCount, memory: memories.getGroupState(key) });
+    }
     if (action === 'memory-synthesize') {
       const anchorTurnId = String((body && body.anchorTurnId) || '').trim();
       const synthesisId = String((body && body.synthesisId) || '').trim();
@@ -1988,7 +2044,7 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|memory|memory-extract|memory-synthesize|knowledge|delete-turn)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|memory|memory-extract|memory-synthesize|digest|knowledge|delete-turn)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
@@ -2001,6 +2057,7 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'memory') return await handleAction(req, res, 'memory', key);
       if (m[2] === 'memory-extract') return await handleAction(req, res, 'memory-extract', key);
       if (m[2] === 'memory-synthesize') return await handleAction(req, res, 'memory-synthesize', key);
+      if (m[2] === 'digest') return await handleAction(req, res, 'digest', key);
       if (m[2] === 'knowledge') return await handleAction(req, res, 'knowledge', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       if (m[2] === 'artifact') {

@@ -917,10 +917,12 @@ test('節點觸發 AI 摘要圖卡支線、自動偵測 MD/HTML 產出卡片與�
     await expect(page.locator('#detailBody .detail-art-md')).toContainText('本週已完成三項功能上線', { timeout: 5000 });
     await expect(page.locator('#detailBody [data-art-copy-rich]')).toBeVisible();
 
-    // 2. 從畫布節點上的「摘要」按鈕觸發 AI 摘要，開出獨立摘要圖卡支線
+    // 2. 從畫布節點「AI 整理 ▾」選單選「只產生摘要圖卡」，開出獨立摘要圖卡支線且不寫入暫存區
     const targetNode = page.locator('#nodes .node', { hasText: '把今天討論的三個寄信重點整理成 md 與 html' });
     await targetNode.hover();
-    await targetNode.locator('[data-act="summarize"]').click();
+    await targetNode.locator('[data-act="digest-pick"]').click();
+    await expect(page.locator('#memTargetCardOnlyBtn')).toBeVisible();
+    await page.locator('#memTargetCardOnlyBtn').click();
 
     const sumCard = page.locator('#nodes .node.summary');
     await expect(sumCard).toHaveCount(1, { timeout: 6000 });
@@ -960,6 +962,23 @@ test('節點觸發 AI 摘要圖卡支線、自動偵測 MD/HTML 產出卡片與�
   }
 });
 
+async function removeSummaryCards(page) {
+  const headers = { origin: 'http://127.0.0.1:4399', 'x-session-mind': '1' };
+  const ids = await page.locator('#nodes .node.summary').evaluateAll(els => els.map(e => e.dataset.id)).catch(() => []);
+  if (!ids.length) return;
+  const r = await page.request.get('/api/groups');
+  const list = r.ok() ? await r.json() : [];
+  const key = list[0] && list[0].key;
+  if (!key) return;
+  for (const id of ids) {
+    await page.request.post(`/api/group/${encodeURIComponent(key)}/summary`, {
+      headers,
+      data: { turnId: String(id).replace(/^sum-/, ''), delete: true },
+    }).catch(() => {});
+  }
+  await expect(page.locator('#nodes .node.summary')).toHaveCount(0, { timeout: 5000 }).catch(() => {});
+}
+
 async function resetMemoryStore(page) {
   const headers = { origin: 'http://127.0.0.1:4399', 'x-session-mind': '1' };
   const stRes = await page.request.get('/api/memory').catch(() => null);
@@ -985,25 +1004,30 @@ test('跨節點暫存記憶區：AI 暫存擷取、詳情反白收錄、脈絡�
   await expect(memHud).toBeVisible();
 
   try {
-    // 1. 畫布節點 hover 點擊「AI 暫存」→ 自動展開暫存記憶區、新增 M1、節點亮出 M1 徽章
+    // 1. 畫布節點 hover 點擊「AI 整理」→ 一次呼叫同時開出摘要圖卡、展開暫存記憶區新增 M1、節點亮出 M1 徽章
     const firstNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
     await firstNode.hover();
-    const aiStageBtn = firstNode.locator('[data-act="mem-extract"]');
-    await expect(aiStageBtn).toContainText('AI 暫存');
+    const aiStageBtn = firstNode.locator('[data-act="digest"]');
+    await expect(aiStageBtn).toContainText('AI 整理');
     await aiStageBtn.click();
 
     await expect(memCard).not.toHaveClass(/\bhidden\b/, { timeout: 5000 });
     await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(1, { timeout: 6000 });
     await expect(page.locator('#memHudCount')).toHaveText('1');
     await expect(firstNode.locator('.node-mem-badge')).toContainText('M1');
+    // 同一次整理產生的摘要圖卡應標示已收入的暫存條目
+    const firstId = await firstNode.getAttribute('data-id');
+    const firstSum = page.locator(`#nodes .node.summary[data-id="sum-${firstId}"]`);
+    await expect(firstSum).toHaveCount(1, { timeout: 6000 });
+    await expect(firstSum.locator('.sum-mem-link')).toContainText('M1', { timeout: 6000 });
 
-    // 2. 先收合暫存卡，點開第二個節點，從右側詳情頁按「AI 擷取暫存」→ 自動重新展開並新增 M2
+    // 2. 先收合暫存卡，點開第二個節點，從右側詳情頁按「AI 整理」→ 自動重新展開並新增 M2
     await page.locator('#memHudClose').click();
     await expect(memCard).toHaveClass(/\bhidden\b/);
     const secondNode = page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).first();
     await secondNode.click();
     await expect(page.locator('#detailMemExtractBtn')).toBeVisible();
-    await expect(page.locator('#detailMemExtractBtn')).toContainText('AI 擷取暫存');
+    await expect(page.locator('#detailMemExtractBtn')).toContainText('AI 整理');
     await page.locator('#detailMemExtractBtn').click();
     await expect(memCard).not.toHaveClass(/\bhidden\b/, { timeout: 5000 });
     await expect(page.locator('#memHudList .mem-item:not(.is-extracting)')).toHaveCount(2, { timeout: 6000 });
@@ -1071,6 +1095,7 @@ test('跨節點暫存記憶區：AI 暫存擷取、詳情反白收錄、脈絡�
       await page.locator('#memClearBtn').click().catch(() => {});
       await expect(page.locator('#memHudCount')).toHaveText('0', { timeout: 4000 }).catch(() => {});
     }
+    await removeSummaryCards(page);
   }
 });
 
@@ -1108,10 +1133,10 @@ test('跨對話多暫存記憶區：新增／改名／切換暫存區、各入�
     await page.locator('#memSlotEditorOk').click();
     await expect(page.locator('#memSlotTabs .mem-slot-tab.is-active')).toContainText('後端架構', { timeout: 4000 });
 
-    // 2. 在畫布節點 hover 點擊「指定暫存區」箭頭，指定把 AI 暫存存入「預設暫存區」（而非目前 active 的「後端架構」）
+    // 2. 在畫布節點 hover 點擊「AI 整理 ▾」箭頭，指定把重點存入「預設暫存區」（而非目前 active 的「後端架構」）
     const firstNode = page.locator('#nodes .node', { hasText: '幫我設計一個待辦清單 app' }).first();
     await firstNode.hover();
-    await firstNode.locator('[data-act="mem-extract-pick"]').click();
+    await firstNode.locator('[data-act="digest-pick"]').click();
     const targetMenu = page.locator('#memTargetMenu');
     await expect(targetMenu).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
     await expect(targetMenu.locator('.mem-target-item')).toHaveCount(2);
@@ -1161,7 +1186,7 @@ test('跨對話多暫存記憶區：新增／改名／切換暫存區、各入�
     await expect(page.locator('#memHudList .mem-item')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('#memHudList .mem-item').first()).toContainText('反白');
 
-    // 4. 在詳情頁「AI 擷取暫存 ▾」直接新建第三暫存區「UI 清單」並存入
+    // 4. 在詳情頁「AI 整理 ▾」直接新建第三暫存區「UI 清單」並存入
     await page.locator('#detailMemPickBtn').click();
     await expect(targetMenu).not.toHaveClass(/\bhidden\b/, { timeout: 3000 });
     await page.locator('#memTargetNewBtn').click();
@@ -1185,6 +1210,7 @@ test('跨對話多暫存記憶區：新增／改名／切換暫存區、各入�
       },
     });
     expect(crossRes.ok()).toBeTruthy();
+    await removeSummaryCards(page);
     await page.reload();
     await waitForDemoTree(page);
     await page.locator('#memHudToggle').click();
@@ -1192,6 +1218,7 @@ test('跨對話多暫存記憶區：新增／改名／切換暫存區、各入�
     await expect(page.locator('#memHudList .mem-sess-badge')).toContainText('另一個對話', { timeout: 5000 });
     await expect(page.locator('#memHudList')).toContainText('這是來自另一個 session 的共享定義');
   } finally {
+    await removeSummaryCards(page);
     await resetMemoryStore(page);
     void createdSlots;
   }
@@ -1380,11 +1407,12 @@ test('刪除節點與記憶：確認彈窗顯示影響範圍、移除節點與�
 
     // 先對該錯誤節點收錄一筆暫存記憶
     await wrongNode.hover();
-    await wrongNode.locator('[data-act="mem-extract"]').click();
+    await wrongNode.locator('[data-act="digest"]').click();
     await expect(page.locator('#memHudCount')).toHaveText('1', { timeout: 6000 });
     await page.locator('#memHudClose').click();
 
-    // 點擊節點上的刪除鈕 → 開啟確認彈窗
+    // AI 整理會自動聚焦新摘要圖卡；先點回原節點讓它置中，再點擊節點上的刪除鈕 → 開啟確認彈窗
+    await wrongNode.click();
     await wrongNode.hover();
     await wrongNode.locator('[data-act="delete-turn"]').click();
     const dlg = page.locator('#deleteTurnDialog');
@@ -1474,7 +1502,8 @@ test('知識卡：支援 URL／MD／純文字／Obsidian CLAUDE.md 自動偵測�
       const r = el.getBoundingClientRect();
       return { h: r.height, cy: r.top + r.height / 2 };
     }));
-    expect(actsMetrics.length).toBeGreaterThanOrEqual(4);
+    // 「摘要」與「AI 暫存」已合併為「AI 整理 ▾」，至少含新分支、AI 整理、知識卡三組
+    expect(actsMetrics.length).toBeGreaterThanOrEqual(3);
     for (const m of actsMetrics) {
       expect(Math.abs(m.h - actsMetrics[0].h)).toBeLessThanOrEqual(1.2);
       expect(Math.abs(m.cy - actsMetrics[0].cy)).toBeLessThanOrEqual(1.2);
@@ -1642,7 +1671,7 @@ test('畫布所有節點連線支援點擊快速跳躍並置中，再點一次�
   await autoHibBtn.click();
   await expect(autoHibBtn).toHaveAttribute('aria-pressed', 'true');
 
-  // 驗證多回合分支終點點擊 AI 擷取暫存下拉選單時顯示「整條支線 (N 回合)」／「僅本回合」切換，且預設回傳 scope='branch'
+  // 驗證多回合分支終點點擊 AI 整理下拉選單時顯示「整條支線 (N 回合)」／「僅本回合」切換，且預設回傳 scope='branch'
   // 示範樹中「用網頁版，React → 加上拖曳排序」為分岔點（幫我設計一個待辦清單 app）後的 2 回合支線
   const branchLeaf = page.locator('#nodes .node', { hasText: '加上拖曳排序' }).first();
   await branchLeaf.click();

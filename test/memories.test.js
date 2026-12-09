@@ -171,6 +171,87 @@ describe('memories: 跨對話多暫存記憶區、AI 擷取與最終定案總結
     memories.deleteSlot(otherSlot.id);
   });
 
+  it('digestTurn 應以單次 AI 呼叫同時生成摘要圖卡並把重點收入指定暫存區', async () => {
+    const gk = 'g-mem-digest';
+    const slot = memories.createSlot({ name: '整理主題', activate: false });
+    memories.addEntry(gk, { slotId: slot.id, turnId: 'turn-d0', text: '既有條目：採用單次呼叫', status: 'tentative' });
+
+    let calls = 0;
+    const states = [];
+    memories.setRunner(async ({ kind, prompt, schema }) => {
+      calls++;
+      assert.equal(kind, 'digest');
+      assert.ok(prompt.includes(summaries.INTERNAL_MARKER));
+      assert.ok(prompt.includes('「整理主題」'));
+      assert.ok(prompt.includes('M1 [暫定] 既有條目：採用單次呼叫'));
+      assert.ok(prompt.includes('合併摘要與暫存'));
+      assert.deepEqual(schema.required, ['card', 'entries']);
+      return {
+        data: {
+          card: {
+            title: '合併整理定案',
+            layout: 'steps',
+            items: [
+              { icon: 'zap', label: '單次呼叫', detail: '一次產出圖卡與暫存條目' },
+              { icon: 'not-an-icon', label: '雙向對應', detail: '圖卡標示已收入的條目' },
+            ],
+          },
+          entries: [
+            { text: '「摘要」與「AI 暫存」合併為「AI 整理」，預設同時收入暫存區', status: 'decided' },
+          ],
+        },
+        conversationId: '',
+      };
+    });
+
+    const out = await memories.digestTurn({
+      groupKey: gk,
+      groupTitle: '合併討論',
+      slotId: slot.id,
+      turnId: 'turn-d1',
+      turnLabel: '合併按鈕',
+      source: 'claude',
+      detail: { id: 'turn-d1', text: '合併摘要與暫存', items: [{ t: 'text', text: '結論：合併摘要與暫存為單一按鈕。' }] },
+      onStateChange: () => {
+        const fl = summaries.getInFlight('turn-d1');
+        const st = memories.getGroupState(gk);
+        states.push({ sum: fl ? fl.status : 'ready', ext: st.extracting.length });
+      },
+    });
+
+    assert.equal(calls, 1);
+    assert.equal(out.summary.id, 'sum-turn-d1');
+    assert.equal(out.summary.layout, 'steps');
+    assert.equal(out.summary.items.length, 2);
+    assert.equal(out.summary.items[1].icon, summaries.normalizeIcon('not-an-icon'));
+    assert.equal(summaries.get('turn-d1').title, '合併整理定案');
+    assert.equal(out.entries.length, 1);
+    assert.equal(out.entries[0].status, 'decided');
+    assert.equal(out.entries[0].origin, 'ai');
+    assert.equal(out.entries[0].turnId, 'turn-d1');
+    assert.equal(out.slotId, slot.id);
+    assert.equal(memories.getGlobalState().activeSlotId, slot.id);
+    assert.equal(states[0].sum, 'generating');
+    assert.equal(states[0].ext, 1);
+    assert.deepEqual(states[states.length - 1], { sum: 'ready', ext: 0 });
+
+    // AI 失敗時：圖卡標記 error、暫存區不新增條目
+    memories.setRunner(async () => { throw new Error('模擬 CLI 失敗'); });
+    await assert.rejects(memories.digestTurn({
+      groupKey: gk,
+      slotId: slot.id,
+      turnId: 'turn-d2',
+      detail: { id: 'turn-d2', text: '失敗案例', items: [] },
+    }), /模擬 CLI 失敗/);
+    assert.equal(summaries.getInFlight('turn-d2').status, 'error');
+    assert.equal(memories.getGlobalState().slots.find(x => x.id === slot.id).working.length, 2);
+
+    memories.setRunner(null);
+    summaries.remove('turn-d1');
+    summaries.remove('turn-d2');
+    memories.deleteSlot(slot.id);
+  });
+
   it('synthesize 應整合跨 session 條目、只將本對話節點列入 sourceTurnIds，並支援手動微調、匯出與移除', async () => {
     const gk = 'g-mem-synth';
     const otherGk = 'g-mem-other';
