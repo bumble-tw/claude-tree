@@ -2441,11 +2441,18 @@ function countBranchSegmentTurns(turnId, maxTurns = 12) {
   const byId = state.turnById;
   const isConv = (t) => !!(t && (t.kind === 'prompt' || t.kind === 'command'));
   if (!byId.has(turnId)) return 1;
-  const childCount = new Map();
+  // 與 lib/summaries.js collectBranchTurnIds 相同：回溯到所在支線的分支起點為止（主幹會越過分岔點延伸）
+  const firstConvChildOf = new Map();
   for (const t of state.tree.turns) {
     if (!t || !t.parent || !isConv(t)) continue;
-    childCount.set(t.parent, (childCount.get(t.parent) || 0) + 1);
+    const prev = byId.get(firstConvChildOf.get(t.parent));
+    if (!prev
+      || ((t.forkedBranch ? 1 : 0) - (prev.forkedBranch ? 1 : 0)
+        || String(t.ts || '').localeCompare(String(prev.ts || ''))) < 0) {
+      firstConvChildOf.set(t.parent, t.id);
+    }
   }
+  const isBranchStart = (t) => isConv(t) && (Boolean(t.forkedBranch) || firstConvChildOf.get(t.parent) !== t.id);
   let count = 0;
   const seen = new Set();
   let curId = turnId;
@@ -2454,11 +2461,11 @@ function countBranchSegmentTurns(turnId, maxTurns = 12) {
     if (!cur) break;
     seen.add(curId);
     count++;
+    if (isBranchStart(cur)) break;
     const pid = cur.parent;
     if (!pid || pid === 'root') break;
     const pTurn = byId.get(pid);
     if (!isConv(pTurn)) break;
-    if ((childCount.get(pid) || 0) >= 2) break;
     curId = pid;
   }
   return Math.max(1, count);
@@ -2687,10 +2694,9 @@ $('nodes').addEventListener('click', (e) => {
   selectTurn(id);
   // 若這個葉節點已經有開啟中的終端機分頁，直接切換過去；不自動啟動新 CLI 子程序
   const turn = findTurn(id);
+  // 同一節點可能是多個 session 的葉節點，交給 focusBySessions 挑「目前／活著／最近用過」的分頁，避免切到別的分頁而看似輸入被清掉
   if (turn && turn.leaves && turn.leaves.length > 0 && window.TermPanel) {
-    for (const sid of turn.leaves) {
-      if (window.TermPanel.focusBySession(sid, { focus: false })) break;
-    }
+    window.TermPanel.focusBySessions(turn.leaves, { focus: false });
   }
 });
 $('nodes').addEventListener('dblclick', (e) => {
@@ -4490,8 +4496,22 @@ if (elEdges) {
     post,
     onNotify: toast,
     onTermsChange: (map, activeMeta) => {
+      const prevActive = state.activeTerm;
       state.termLiveGroups = map;
       state.activeTerm = activeMeta || null;
+      // 同一個終端機分頁的群組被伺服器改綁（例如在 Claude 內執行 /clear 產生新 session），
+      // 若畫布正顯示舊群組，就自動跟著切換到新群組，才能持續抓到新節點
+      if (activeMeta && prevActive && prevActive.id === activeMeta.id
+          && activeMeta.groupKey && prevActive.groupKey && activeMeta.groupKey !== prevActive.groupKey
+          && state.current && state.current.key === prevActive.groupKey) {
+        const newKey = activeMeta.groupKey;
+        loadGroups({ force: true }).catch(() => {}).then(() => {
+          if (!state.current || state.current.key !== prevActive.groupKey) return;
+          const g = state.groups.find(x => x.key === newKey)
+            || { key: newKey, source: 'claude', title: '新對話', cwd: activeMeta.cwd || '', sessions: activeMeta.sessionId ? [activeMeta.sessionId] : [] };
+          openGroup(g, { autoTerm: false });
+        });
+      }
       if (state.resumedTarget && !state.resumedTarget.pending) {
         if (!activeMeta || !activeMeta.alive || (state.resumedTarget.termId && activeMeta.id !== state.resumedTarget.termId)) {
           state.resumedTarget = null;

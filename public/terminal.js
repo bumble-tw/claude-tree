@@ -316,6 +316,7 @@ window.TermPanel = (() => {
     if (!tabs.has(id)) return;
     const target = tabs.get(id);
     activeId = id;
+    target.lastSelectedAt = Date.now();
     if (collapsed) setCollapsed(false);
     // 先隱藏其他分頁再掛載目標分頁，確保 term.open(slotEl) 在可見容器內執行，
     // 避免 xterm v6 DomRenderer 在 display:none 下量測字寬為 0 導致異常 letter-spacing 並裁切右側文字。
@@ -703,14 +704,35 @@ window.TermPanel = (() => {
     return !!(entry && entry.meta && entry.meta.alive);
   }
 
-  function focusBySession(sessionId, { focus = true } = {}) {
+  // 從多個候選 session 中挑出最適合切換的分頁：
+  // 目前分頁已符合就不切換（保留正在輸入的內容）；否則優先活著 > 休眠 > 已結束，再依最近使用時間。
+  // 同一節點可能同時是多個 session 的葉節點（例如先「接續」又開「新分支」），不可只取第一個符合的分頁。
+  function pickTabForSessions(sessionIds) {
+    const want = new Set((sessionIds || []).filter(Boolean));
+    if (!want.size) return null;
+    const active = activeId ? tabs.get(activeId) : null;
+    if (active && want.has(active.meta.sessionId)) return activeId;
+    const rank = (m) => (m.alive ? 2 : (m.hibernated ? 1 : 0));
+    let best = null;
     for (const [id, entry] of tabs) {
-      if (entry.meta.sessionId === sessionId) {
-        selectTab(id, { focus, notifyParent: false });
-        return true;
-      }
+      if (!want.has(entry.meta.sessionId)) continue;
+      const r = rank(entry.meta);
+      const used = Math.max(entry.lastSelectedAt || 0, entry.meta.lastActivityAt || 0);
+      if (!best || r > best.r || (r === best.r && used > best.used)) best = { id, r, used };
     }
-    return false;
+    return best ? best.id : null;
+  }
+
+  function focusBySessions(sessionIds, { focus = true } = {}) {
+    const id = pickTabForSessions(sessionIds);
+    if (!id) return false;
+    if (id !== activeId) selectTab(id, { focus, notifyParent: false });
+    else if (focus) { const e = tabs.get(id); if (e && e.term) e.term.focus(); }
+    return true;
+  }
+
+  function focusBySession(sessionId, { focus = true } = {}) {
+    return focusBySessions([sessionId], { focus });
   }
 
   function focusByGroup(groupKey, { focus = false } = {}) {
@@ -935,5 +957,5 @@ window.TermPanel = (() => {
     });
   }
 
-  return { init, openOrFocus, focusById, closeById, closeIdleTabs, hasLiveTerm, focusBySession, focusByGroup, pasteText, pasteWhenReady, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
+  return { init, openOrFocus, focusById, closeById, closeIdleTabs, hasLiveTerm, focusBySession, focusBySessions, focusByGroup, pasteText, pasteWhenReady, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
 })();

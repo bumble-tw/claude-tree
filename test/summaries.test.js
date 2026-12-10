@@ -148,28 +148,41 @@ describe('summaries: AI 輸出解析、CLI 組裝與持久化儲存', () => {
     assert.equal(summaries.get('turn-uuid-1001'), null);
   });
 
-  it('collectBranchTurnIds 應從目標節點自動回溯至最近分岔點或壓縮點，並產出分支脈絡 Prompt', () => {
+  it('collectBranchTurnIds 應回溯至所在支線的分支起點或壓縮點（主幹越過分岔點延伸），並產出分支脈絡 Prompt', () => {
     const turns = new Map([
       ['root', { id: 'root', parent: null, kind: 'root' }],
-      ['t1', { id: 't1', parent: 'root', kind: 'prompt' }],
-      ['t2', { id: 't2', parent: 't1', kind: 'prompt' }], // 分岔點：有 b1, b2 兩條支線
-      ['b1-1', { id: 'b1-1', parent: 't2', kind: 'prompt' }],
-      ['b1-2', { id: 'b1-2', parent: 'b1-1', kind: 'prompt' }],
-      ['b1-3', { id: 'b1-3', parent: 'b1-2', kind: 'prompt' }],
-      ['b2-1', { id: 'b2-1', parent: 't2', kind: 'prompt' }],
-      ['c1', { id: 'c1', parent: 'b2-1', kind: 'compact' }],
-      ['b2-2', { id: 'b2-2', parent: 'c1', kind: 'prompt' }],
-      ['b2-3', { id: 'b2-3', parent: 'b2-2', kind: 'prompt' }],
+      ['t1', { id: 't1', parent: 'root', kind: 'prompt', ts: '2026-01-01T00:00:01Z' }],
+      ['t2', { id: 't2', parent: 't1', kind: 'prompt', ts: '2026-01-01T00:00:02Z' }], // 分岔點：m 為主幹，b1/b2 為支線
+      ['m1', { id: 'm1', parent: 't2', kind: 'prompt', ts: '2026-01-01T00:00:03Z' }],
+      ['m2', { id: 'm2', parent: 'm1', kind: 'prompt', ts: '2026-01-01T00:00:04Z' }],
+      // b1 時間較早但為明確「新分支」，排序上仍在主幹之後
+      ['b1-1', { id: 'b1-1', parent: 't2', kind: 'prompt', ts: '2026-01-01T00:00:00Z', forkedBranch: true }],
+      ['b1-2', { id: 'b1-2', parent: 'b1-1', kind: 'prompt', ts: '2026-01-01T00:00:05Z' }],
+      ['b1-3', { id: 'b1-3', parent: 'b1-2', kind: 'prompt', ts: '2026-01-01T00:00:06Z' }],
+      ['b2-1', { id: 'b2-1', parent: 't2', kind: 'prompt', ts: '2026-01-01T00:00:07Z' }],
+      ['c1', { id: 'c1', parent: 'b2-1', kind: 'compact', ts: '2026-01-01T00:00:08Z' }],
+      ['b2-2', { id: 'b2-2', parent: 'c1', kind: 'prompt', ts: '2026-01-01T00:00:09Z' }],
+      ['b2-3', { id: 'b2-3', parent: 'b2-2', kind: 'prompt', ts: '2026-01-01T00:00:10Z' }],
+      // 從葉節點 m2 分岔：雖是唯一子節點，但 forkedBranch 應視為分支起點（僅以 forkedIds 提供）
+      ['f1', { id: 'f1', parent: 'm2', kind: 'prompt', ts: '2026-01-01T00:00:11Z' }],
+      ['f2', { id: 'f2', parent: 'f1', kind: 'prompt', ts: '2026-01-01T00:00:12Z' }],
     ]);
+    const forkedIds = new Set(['f1']);
 
-    // 停在分岔點 t2 之後（不含 t2），涵蓋整條分支 b1-1 -> b1-2 -> b1-3
-    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3'), ['b1-1', 'b1-2', 'b1-3']);
+    // 支線停在分支起點（不含分岔點 t2）
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3', { forkedIds }), ['b1-1', 'b1-2', 'b1-3']);
+    // 主幹節點越過分岔點 t2 一路延伸至根
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'm2', { forkedIds }), ['t1', 't2', 'm1', 'm2']);
     // 單回合分支僅回傳自己
-    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-1'), ['b2-1']);
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-1', { forkedIds }), ['b2-1']);
     // 遇到 compact 邊界即停止回溯
-    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-3'), ['b2-2', 'b2-3']);
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b2-3', { forkedIds }), ['b2-2', 'b2-3']);
+    // 從葉節點開出的唯一子分支也要停在分支起點，不可回溯進主幹
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'f2', { forkedIds }), ['f1', 'f2']);
+    // 未提供 forkedIds 時，f1 是 m2 唯一子節點，會視為主幹延續
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'f2'), ['t1', 't2', 'm1', 'm2', 'f1', 'f2']);
     // 受 maxTurns 上限限制
-    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3', { maxTurns: 2 }), ['b1-2', 'b1-3']);
+    assert.deepEqual(summaries.collectBranchTurnIds(turns, 'b1-3', { maxTurns: 2, forkedIds }), ['b1-2', 'b1-3']);
 
     // buildBranchTranscriptText 與 buildSummaryPrompt 應包含連續分支回合脈絡
     const branchDetails = [

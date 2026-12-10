@@ -1396,7 +1396,9 @@ async function handleAction(req, res, action, key) {
       }
       const detail = turnDetail(a.turns, turnId);
       const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
-      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
+      // a.turns 為內部 Map 不含 forkedBranch，需從輸出用的 a.out 補上，才能與畫布的分支起點判定一致
+      const forkedIds = new Set((a.out || []).filter(t => t && t.forkedBranch).map(t => t.id));
+      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId, { forkedIds }) : [turnId];
       const branchDetails = branchIds.length > 1
         ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
         : null;
@@ -1557,6 +1559,12 @@ function sendJsonWithEtag(req, res, etag, obj) {
 async function findClaudeSessionDirect(id) {
   const t = terminal.findBySession(id, false);
   if (!t || !t.cwd) return null;
+  return findClaudeSessionInCwd(id, t.cwd);
+}
+
+async function findClaudeSessionInCwd(id, cwd) {
+  if (!id || !cwd) return null;
+  const t = { cwd };
   const roots = await getClaudeRoots();
   const winSlug = slug(t.cwd);
   const wslCwd = wsl.winToWslPath(t.cwd);
@@ -1579,6 +1587,86 @@ async function findClaudeSessionDirect(id) {
   }
   return null;
 }
+
+// 內嵌 Claude 終端機內執行 /clear（或 /resume 切換）後，Claude Code 會改寫新的 sessionId 與 jsonl，
+// 但終端機仍綁著舊 session / 群組，畫布因此抓不到新節點。這裡比對 ~/.claude/sessions/<pid>.json 重新綁定。
+// 本機：先比 pid，再以「cwd 相同 + 程序啟動時間相近」補判（經由 cmd.exe 啟動 claude.cmd 時 pid 不同）。
+// WSL：Linux pid 無法由 Windows 比對或判斷存活，只用 cwd + 啟動時間（放寬到 60 秒容忍 VM 時鐘偏移）。
+function normRebindCwd(p, isWsl) {
+  let v = String(p || '').trim();
+  if (isWsl && /^[A-Za-z]:[\\/]/.test(v)) v = wsl.winToWslPath(v) || v;
+  v = v.replace(/[\\/]+$/, '');
+  return isWsl ? v : v.toLowerCase();
+}
+
+function pickRebindCandidate(t, entries, ownedByOthers) {
+  if (entries.some(j => j.sessionId === t.sessionId)) return null; // 仍是原 session，無需處理
+  const isWsl = !!t.wslDistro;
+  const tol = isWsl ? 60_000 : 20_000;
+  const cwd = normRebindCwd(t.cwd, isWsl);
+  const cands = entries.filter(j => {
+    if (!j.sessionId || ownedByOthers.has(j.sessionId)) return false;
+    if (!isWsl && t.pid && j.pid === t.pid) return true;
+    return normRebindCwd(j.cwd, isWsl) === cwd && Math.abs(Number(j.startedAt || 0) - Number(t.startedAt || 0)) < tol;
+  });
+  if (!isWsl) {
+    const byPid = cands.filter(j => t.pid && j.pid === t.pid);
+    if (byPid.length === 1) return byPid[0];
+  }
+  return cands.length === 1 ? cands[0] : null;
+}
+
+async function readLiveSessionEntries(dir, { checkPid }) {
+  let files = [];
+  try { files = (await fs.promises.readdir(dir)).filter(f => /^\d+\.json$/.test(f)); } catch { return []; }
+  const entries = [];
+  await mapLimit(files, 16, async (f) => {
+    try {
+      const j = JSON.parse(await fs.promises.readFile(path.join(dir, f), 'utf8'));
+      if (j && j.sessionId && j.pid && (!checkPid || pidAlive(j.pid))) entries.push(j);
+    } catch { /* 寫入中或格式錯誤，下次再試 */ }
+  });
+  return entries;
+}
+
+let rebindInFlight = false;
+async function syncClearedClaudeSessions() {
+  if (rebindInFlight) return;
+  const terms = terminal.list().filter(t => t.alive && t.engine === 'claude' && t.sessionId);
+  if (!terms.length) return;
+  rebindInFlight = true;
+  try {
+    // 依來源分組讀取 sessions 目錄：'' 為本機，其餘為 WSL 發行版名稱（同發行版可能有多個使用者 home）
+    const byDistro = new Map();
+    const needDistros = new Set(terms.map(t => t.wslDistro || ''));
+    if (needDistros.has('')) byDistro.set('', await readLiveSessionEntries(LIVE_DIR, { checkPid: true }));
+    const wslNeeded = [...needDistros].filter(Boolean);
+    if (wslNeeded.length) {
+      const roots = (await getClaudeRoots()).filter(r => r.wslDistro && needDistros.has(r.wslDistro));
+      for (const r of roots) {
+        const list = await readLiveSessionEntries(path.join(path.dirname(r.root), 'sessions'), { checkPid: false });
+        byDistro.set(r.wslDistro, (byDistro.get(r.wslDistro) || []).concat(list));
+      }
+    }
+    for (const summary of terms) {
+      const t = terminal.get(summary.id);
+      if (!t || !t.alive || !t.sessionId) continue;
+      const entries = byDistro.get(t.wslDistro || '') || [];
+      if (!entries.length) continue;
+      const ownedByOthers = new Set(terms.filter(x => x.id !== t.id).map(x => x.sessionId));
+      const j = pickRebindCandidate(t, entries, ownedByOthers);
+      if (!j) continue;
+      const s = await findClaudeSessionInCwd(j.sessionId, t.cwd);
+      if (!s || !s.group.startsWith('g-')) continue; // 新 session 尚未產生第一則提問，下次再綁
+      const prevGroup = t.groupKey;
+      t.sessionId = j.sessionId;
+      invalidateListCaches(s.group);
+      if (prevGroup) invalidateListCaches(prevGroup);
+      terminal.updateMeta(t.id, { groupKey: s.group, label: `S1 · ${(s.title || '').slice(0, 18)}` });
+    }
+  } finally { rebindInFlight = false; }
+}
+setInterval(() => { syncClearedClaudeSessions().catch(() => {}); }, 2000).unref();
 
 // 僅檢查不在 knownIds / ownedIds 中的新建 agy 對話目錄，避免每 1.5 秒輪詢時重掃全部歷史對話與呼叫 wsl.exe
 async function findNewAgySession({ minMtime = 0, knownIds = null, ownedIds = null } = {}) {
