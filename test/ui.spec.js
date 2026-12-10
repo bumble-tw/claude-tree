@@ -164,12 +164,69 @@ test('新對話可選擇「單純 CLI」啟動系統終端機，返回對話後�
   // 點擊「返回上一個對話」解除遮罩，再點 CLI 分頁不會重新遮住心智圖
   await page.locator('#nsoBackBtn').click();
   await expect(page.locator('#newSessionOverlay')).toHaveClass(/\bhidden\b/);
+  // 終端機分頁收進「切換終端機」下拉選單
+  await expect(page.locator('#termSwitchBtn')).toBeVisible();
+  await page.locator('#termSwitchBtn').click();
+  await expect(page.locator('#termSwitchMenu')).toBeVisible();
   await cliTab.locator('.term-tab').click();
+  await expect(page.locator('#termSwitchMenu')).toBeHidden();
   await expect(page.locator('#newSessionOverlay')).toHaveClass(/\bhidden\b/);
 
   // 關閉 CLI 分頁
+  await page.locator('#termSwitchBtn').click();
   await cliTab.locator('.term-tab-x').click();
   await expect(cliTab).toHaveCount(0);
+  await expect(page.locator('#termSwitchBtn')).toBeHidden();
+});
+
+test('節點釘選：釘選後出現在終端機上方釘選列，點擊可跳回並展開被摺疊的節點，重新整理後仍保留', async ({ page }) => {
+  await waitForDemoTree(page);
+  await expect(page.locator('#pinList .pin-empty')).toBeVisible();
+
+  const target = page.locator('#nodes .node', { hasText: '改用 CLI，Python' });
+  await target.hover();
+  await target.locator('[data-act="toggle-pin"]').click();
+  await expect(target).toHaveClass(/\bis-pinned\b/);
+  const chip = page.locator('#pinList .pin-chip');
+  await expect(chip).toHaveCount(1);
+  await expect(chip).toContainText('改用 CLI，Python');
+
+  // 重新整理後釘選仍在（存於伺服器標註）
+  await page.reload();
+  await expect(page.locator('#pinList .pin-chip')).toHaveCount(1);
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(1);
+
+  // 摺疊釘選節點所在的分支起點後，點擊釘選列應自動展開並選取該節點
+  const hub = page.locator('#nodes .node.hub').first();
+  await hub.hover();
+  await hub.locator('[data-toggle-collapse]').click();
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(0);
+  await page.locator('#pinList .pin-go').click();
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(1);
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveClass(/\bsel\b/);
+  await expect(page.locator('#pinList .pin-chip.on')).toHaveCount(1);
+
+  // 取消釘選
+  await page.locator('#pinList .pin-x').click();
+  await expect(page.locator('#pinList .pin-chip')).toHaveCount(0);
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(0);
+
+  // 卡片動作列：釘選鈕緊鄰在垃圾桶左側
+  await target.hover();
+  const order = await target.locator('.acts button').evaluateAll(btns => btns.map(b => b.dataset.act));
+  expect(order.indexOf('toggle-pin')).toBe(order.indexOf('delete-turn') - 1);
+
+  // 右滑窗「⋯」選單也能釘選／取消釘選
+  await target.click();
+  await page.locator('#detailMoreBtn').click();
+  await expect(page.locator('#detailPinBtn')).toBeVisible();
+  await expect(page.locator('#detailPinLbl')).toHaveText('釘選節點');
+  await page.locator('#detailPinBtn').click();
+  await expect(page.locator('#pinList .pin-chip')).toHaveCount(1);
+  await page.locator('#detailMoreBtn').click();
+  await expect(page.locator('#detailPinLbl')).toHaveText('取消釘選');
+  await page.locator('#detailPinBtn').click();
+  await expect(page.locator('#pinList .pin-chip')).toHaveCount(0);
 });
 
 test('內嵌終端機按 Ctrl+Enter 與 Shift+Enter 應送出換行（LF），按 Enter 才送出（CR）', async ({ page }) => {

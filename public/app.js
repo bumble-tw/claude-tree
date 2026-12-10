@@ -1595,10 +1595,121 @@ function computeTreeVisualSig(tree, onlyActive, isMM) {
       ? `${t.summaryStatus || ''}:${t.summaryLayout || ''}:${t.summarySource || ''}:${t.summaryError || ''}:${(t.summaryItems || []).map(x => `${x.icon}|${x.label}|${x.detail}`).join(';')}:${(t.summaryLinks || []).join(',')}`
       : '';
     const loadBadges = loadMap.get(t.id) ? loadMap.get(t.id).join(',') : '';
-    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.forkedBranch ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${loadBadges}\x1f${annTitle}\x1f${annTags}\x1f${t.text}`);
+    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.forkedBranch ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${loadBadges}\x1f${annTitle}\x1f${annTags}\x1f${t.ann && t.ann.pinned ? 1 : 0}\x1f${t.text}`);
   }
   return parts.join('\x1e');
 }
+
+// ---------- 釘選節點列（終端機面板上方）：點擊釘選的節點即可在畫布上快速跳轉 ----------
+let lastPinBarSig = null;
+function pinnedTurns() {
+  const tree = state.tree;
+  if (!tree || !Array.isArray(tree.turns)) return [];
+  return tree.turns.filter(t => t.kind !== 'root' && t.ann && t.ann.pinned);
+}
+
+function renderPinBar() {
+  const list = $('pinList');
+  if (!list) return;
+  const pins = pinnedTurns();
+  const colorOf = (id) => {
+    const n = state.lastNodes.find(x => x.id === id);
+    return n && n.kind !== 'subagent' && !isSideCardKind(n.kind) && n.branchColor !== undefined ? n.branchColor : '';
+  };
+  const sig = (state.current ? state.current.key : '') + '|' + (state.tree ? 1 : 0) + '|' + state.selected + '|'
+    + pins.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${t.active ? 1 : 0}:${colorOf(t.id)}`).join('|');
+  if (sig === lastPinBarSig) return;
+  lastPinBarSig = sig;
+  if (!pins.length) {
+    list.innerHTML = state.tree
+      ? `<span class="pin-empty">尚無釘選節點 · 在節點卡片按 ${ico('pin', 'ico-xs')} 釘選後，可在此一鍵跳回</span>`
+      : '';
+    return;
+  }
+  list.innerHTML = pins.map((t, i) => {
+    const title = turnDisplayTitle(t.id, '（未命名節點）');
+    const short = title.length > 22 ? title.slice(0, 22) + '…' : title;
+    const isSel = state.selected === t.id;
+    const color = colorOf(t.id);
+    const style = color !== '' ? ` style="--pin-c:var(--b${color})"` : '';
+    const keyHint = i < 9 ? `（Alt+${i + 1}）` : '';
+    return `<span class="pin-chip${isSel ? ' on' : ''}${t.active ? '' : ' off-branch'}"${style}>
+        <button type="button" class="pin-go" data-pin-go="${esc(t.id)}" aria-current="${isSel ? 'true' : 'false'}" title="跳至節點${keyHint}：${esc(title)}">
+          <span class="pin-dot" aria-hidden="true"></span><span class="pin-lbl">${esc(short)}</span>
+        </button>
+        <button type="button" class="pin-x" data-pin-off="${esc(t.id)}" aria-label="取消釘選 ${esc(short)}" title="取消釘選">${ico('x', 'ico-xs')}</button>
+      </span>`;
+  }).join('');
+}
+
+async function toggleNodePin(id, force) {
+  const t = findTurn(id);
+  if (!t || t.kind === 'root') return;
+  const next = typeof force === 'boolean' ? force : !(t.ann && t.ann.pinned);
+  const prevAnn = t.ann;
+  // 先樂觀更新畫面，失敗再還原
+  t.ann = { ...(t.ann || { title: '', note: '', tags: [] }), pinned: next };
+  state.lastTreeVisualSig = '';
+  renderTree();
+  try {
+    const d = await post('/api/annotate-pin', { id, pinned: next, groupKey: state.current ? state.current.key : '' });
+    const cur = findTurn(id);
+    if (cur) cur.ann = d.ann;
+    state.lastTreeVisualSig = '';
+    renderTree();
+    toast(next ? '已釘選，可從終端機上方的釘選列一鍵跳回' : '已取消釘選', 2200);
+  } catch (err) {
+    const cur = findTurn(id);
+    if (cur) cur.ann = prevAnn;
+    state.lastTreeVisualSig = '';
+    renderTree();
+    toast('釘選失敗：' + err.message, 3500);
+  }
+}
+
+function jumpToPinned(id) {
+  const t = findTurn(id);
+  if (!t) return;
+  // 展開被摺疊的祖先節點；若開了「只看目前分支」而目標不在其上，則暫時關閉，確保目標出現在畫布上
+  let changed = false;
+  let p = t.parent ? findTurn(t.parent) : null;
+  for (let guard = 0; p && guard < 5000; guard++) {
+    if (state.collapsed.delete(p.id)) changed = true;
+    p = p.parent ? findTurn(p.parent) : null;
+  }
+  if (!t.active && $('onlyActive').checked) {
+    $('onlyActive').checked = false;
+    syncOnlyActiveHud();
+    changed = true;
+  }
+  if (changed) { state.lastTreeVisualSig = ''; renderTree(); }
+  const node = state.lastNodes.find(n => n.id === id);
+  if (!node) { toast('找不到這個釘選節點（可能已被刪除）', 2600); return; }
+  state.followLive = false;
+  focusNode(node, { exactCenter: true, smooth: true });
+  highlightNode(id);
+  pulseTermActiveNode(id);
+  if (!$('detail').classList.contains('hidden')) selectTurn(id, { ensure: false });
+  renderPinBar();
+}
+
+$('pinList').addEventListener('click', (e) => {
+  const off = e.target.closest('[data-pin-off]');
+  if (off) { e.stopPropagation(); toggleNodePin(off.dataset.pinOff, false); return; }
+  const go = e.target.closest('[data-pin-go]');
+  if (go) jumpToPinned(go.dataset.pinGo);
+});
+// Alt+1~9：跳至第 N 個釘選節點（終端機或輸入框有焦點時不攔截）
+document.addEventListener('keydown', (e) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
+  if (!/^[1-9]$/.test(e.key)) return;
+  const el = document.activeElement;
+  if (el && (el.closest('.xterm') || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable)) return;
+  const t = pinnedTurns()[Number(e.key) - 1];
+  if (!t) return;
+  e.preventDefault();
+  jumpToPinned(t.id);
+});
 
 function renderTree() {
   syncDetailToggle();
@@ -1609,6 +1720,7 @@ function renderTree() {
   const isMM = state.layout === 'mindmap';
   const visualSig = computeTreeVisualSig(tree, onlyActive, isMM);
   if (visualSig === state.lastTreeVisualSig && state.lastNodes.length) {
+    renderPinBar();
     return;
   }
   state.lastTreeVisualSig = visualSig;
@@ -1659,6 +1771,7 @@ function renderTree() {
       n.active ? 'active' : 'dim',
       n.current ? 'current' : '',
       n.ann && n.ann.title ? 'named' : '',
+      n.ann && n.ann.pinned ? 'is-pinned' : '',
       n.branches > 1 ? 'hub' : '',
       n.isBranchRoot ? 'branch-root' : '',
       n.isBranchStart ? 'branch-start' : '',
@@ -1692,7 +1805,9 @@ function renderTree() {
     const branchMetaSig = `${n.isBranchRoot ? n.branchChildColors.join(',') : ''}:${n.isBranchStart ? n.branchIndex : 0}`;
     const termBadgeSig = isTermActive ? (termActiveBusy || isRunning ? 'busy' : 'on') : (isTermLive ? 'live' : '');
     const ghostInnerSig = isGhost ? `${n.ghostMode}:${n.ghostActive ? 1 : 0}:${n.ghostBusy ? 1 : 0}:${n.ghostTermId || ''}` : '';
-    const innerSig = `${n.kind}\x1f${ghostInnerSig}\x1f${isMin ? 1 : 0}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${branchMetaSig}\x1f${termBadgeSig}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${canDelete ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${loadBadgeSig}`;
+    const isPinned = !!(ann && ann.pinned);
+    const canPin = !isGhost && n.kind !== 'root';
+    const innerSig = `${n.kind}\x1f${ghostInnerSig}\x1f${isMin ? 1 : 0}\x1f${canPin ? (isPinned ? 'P' : 'p') : ''}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${branchMetaSig}\x1f${termBadgeSig}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${canDelete ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${loadBadgeSig}`;
 
     const tipParts = [ann && ann.title ? `${ann.title} — ${n.text.slice(0, 120)}` : n.text.slice(0, 160)];
     if (isSub) tipParts.push(`子代理：${n.subagentType || 'Subagent'}${isRunning ? '（執行中）' : ''}`);
@@ -1785,6 +1900,12 @@ function renderTree() {
       const minToggleBtn = isSideCard
         ? `<button type="button" class="card-min-btn" data-act="toggle-min" aria-label="${isMin ? '展開卡片' : '縮小卡片'}" aria-pressed="${isMin ? 'true' : 'false'}" title="${isMin ? '展開卡片內容' : '縮小為精簡單行'}">${ico(isMin ? 'maximize-2' : 'minimize-2', 'ico-xs')}</button>`
         : '';
+      const pinMark = (canPin && isPinned)
+        ? `<span class="node-pin-mark" title="已釘選" aria-label="已釘選">${ico('pin', 'ico-xs')}</span>`
+        : '';
+      const pinBtn = canPin
+        ? `<button type="button" class="node-pin-btn${isPinned ? ' on' : ''}" data-act="toggle-pin" aria-pressed="${isPinned ? 'true' : 'false'}" aria-label="${isPinned ? '取消釘選此節點' : '釘選此節點'}" title="${isPinned ? '取消釘選（從下方釘選列移除）' : '釘選到下方釘選列，之後可一鍵跳回此節點'}">${ico('pin', 'ico-xs')}</button>`
+        : '';
       let acts = '';
       if (isDiag) {
         acts = n.exists ? `<div class="acts">
@@ -1801,6 +1922,7 @@ function renderTree() {
         acts = n.summaryStatus === 'generating' ? '' : `<div class="acts">
           <button type="button" class="act-resume" data-act="summary-paste" title="將摘要貼入下方終端機輸入框（不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
           <button type="button" data-act="summary-regen" title="重新讓 AI 整理這個節點的重點">${ico('rotate-cw', 'ico-xs')}<span>重生成</span></button>
+          ${pinBtn}
           <button type="button" data-act="summary-delete" title="移除這個 AI 整理節點">${ico('trash-2', 'ico-xs')}<span>移除</span></button>
         </div>`;
       } else if (n.kind !== 'root' && !isSub) {
@@ -1811,6 +1933,7 @@ function renderTree() {
             <button type="button" class="act-mem-extract act-digest" data-act="digest" title="AI 整理：以分支方式新增一個摘要節點（可再拖曳 Path 載入到其他節點）">${ico('sparkles', 'ico-xs')}<span>AI 整理</span></button>
             <button type="button" class="act-mem-pick" data-act="digest-pick" title="輸入整理方向或切換擷取範圍" aria-label="AI 整理選項：輸入整理方向或切換擷取範圍" aria-haspopup="dialog">${ico('chevron-down', 'ico-xs')}</button>
           </span>
+          ${pinBtn}
           ${canDelete ? `<button type="button" class="act-delete-turn" data-act="delete-turn" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除此節點與記憶">${ico('trash-2', 'ico-xs')}</button>` : ''}
         </div>`;
       }
@@ -1924,6 +2047,7 @@ function renderTree() {
           <span class="node-ico ${n.kind}${isArt ? ` ${n.artifactType || 'md'}` : ''}">${nodeTypeIcon(n.kind, n.artifactType)}</span>
           ${titleHtml}
           ${loadBadgesHtml}
+          ${pinMark}
           ${minToggleBtn}
           ${branchStartPill}
           ${branchPill}
@@ -2080,6 +2204,7 @@ function renderTree() {
   }
   state.lastNodes = nodes;
   syncMinCardsToolbarBtn();
+  renderPinBar();
 
   const cur = nodes.find(n => n.current) || nodes[nodes.length - 1];
   if (cur && state.autoSelectLatest && cur.id !== 'root') {
@@ -2641,6 +2766,11 @@ $('nodes').addEventListener('click', (e) => {
     toggleCardMinimized(id);
     return;
   }
+  if (act && act.dataset.act === 'toggle-pin') {
+    e.stopPropagation();
+    toggleNodePin(id);
+    return;
+  }
   if (act && act.dataset.act === 'resume') { openTerminalAt({ from: id, branch: false }); return; }
   if (act && act.dataset.act === 'branch') { openTerminalAt({ from: id, branch: true }); return; }
   if (act && act.dataset.act === 'delete-turn') {
@@ -2720,6 +2850,9 @@ $('nodes').addEventListener('error', (e) => {
 
 $('detailBranchBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') openTerminalAt({ from: state.selected, branch: true });
+});
+$('detailPinBtn').addEventListener('click', () => {
+  if (state.selected && state.selected !== 'root') toggleNodePin(state.selected);
 });
 $('detailDeleteTurnBtn').addEventListener('click', () => {
   if (state.selected && state.selected !== 'root') openDeleteTurnDialog(state.selected);
@@ -2918,6 +3051,7 @@ function highlightNode(id) {
     el.classList.add('sel');
     if (rec) rec.cls = el.className;
   }
+  renderPinBar();
   return el;
 }
 
@@ -3467,6 +3601,18 @@ $('tagDialog').addEventListener('close', () => {
 $('noteDialog').addEventListener('close', () => { if (annState.dirty) saveAnnot(); });
 
 // ---------- 右欄「⋯」節點動作選單 ----------
+function syncDetailPinBtn() {
+  const btn = $('detailPinBtn');
+  if (!btn) return;
+  const t = state.selected && state.selected !== 'root' ? findTurn(state.selected) : null;
+  const canPin = !!(t && t.kind !== 'root' && t.kind !== 'ghost');
+  btn.classList.toggle('hidden', !canPin);
+  const pinned = !!(t && t.ann && t.ann.pinned);
+  btn.setAttribute('aria-pressed', String(pinned));
+  btn.classList.toggle('is-on', pinned);
+  $('detailPinLbl').textContent = pinned ? '取消釘選' : '釘選節點';
+  btn.title = pinned ? '從終端機上方的釘選列移除此節點' : '釘選到終端機上方的釘選列，之後可一鍵跳回此節點';
+}
 function detailMoreItems() {
   return [...$('detailMoreMenu').querySelectorAll('button')].filter(b => b.offsetParent !== null);
 }
@@ -3479,6 +3625,7 @@ function setDetailMoreOpen(open) {
     btn.setAttribute('aria-expanded', 'false');
     return;
   }
+  syncDetailPinBtn();
   // 危險區分隔線只在「刪除」可見時顯示
   $('detailDangerSep').classList.toggle('hidden', $('detailDeleteTurnBtn').classList.contains('hidden'));
   menu.classList.remove('hidden');

@@ -1463,6 +1463,11 @@ async function handleAction(req, res, action, key) {
       const result = annotations.setGroupsBatch(body.keys, patch);
       return json(res, 200, { ok: true, ...result });
     }
+    if (action === 'annotate-pin') {
+      const ann = annotations.setPinned(String(body.id || ''), body.pinned === true, body.groupKey);
+      notifyGroupStreams();
+      return json(res, 200, { ok: true, ann });
+    }
     if (action === 'annotate') {
       const ann = annotations.set(String(body.id || ''), body);
       notifyGroupStreams();
@@ -1812,6 +1817,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (VENDOR[p]) return serveFile(res, VENDOR[p].file, VENDOR[p].type);
     if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
+    if (p === '/api/annotate-pin') return await handleAction(req, res, 'annotate-pin');
     if (p === '/api/terminals/new') return await handleAction(req, res, 'term-new');
     if (p === '/api/terminals/close-idle') return await handleAction(req, res, 'term-close-idle');
     if (p === '/api/terminals/auto-hibernate') return await handleAction(req, res, 'term-auto-hibernate');

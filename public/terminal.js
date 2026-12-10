@@ -227,6 +227,7 @@ window.TermPanel = (() => {
     notifyLiveChange();
     if (!force && sig === lastTabsSig) return;
     lastTabsSig = sig;
+    renderSwitchBtn(list, active, now);
     const closeIco = window.Icons ? window.Icons.svg('x', 'ico-xs') : '✕';
     $('termTabs').innerHTML = list.map(({ meta, disconnected }) => {
       const idle = getIdleInfo(meta, now);
@@ -257,6 +258,38 @@ window.TermPanel = (() => {
         <button type="button" class="term-tab-x" data-close="${esc(meta.id)}" aria-label="關閉分頁 ${esc(meta.label)}" title="關閉終端機分頁">${closeIco}</button>
       </div>`;
     }).join('');
+  }
+
+  // 終端機切換鈕：顯示目前分頁名稱與分頁數，點開下拉選單才列出所有分頁（切換／關閉）
+  function renderSwitchBtn(list, active, now) {
+    const btn = $('termSwitchBtn');
+    if (!btn) return;
+    btn.classList.toggle('hidden', list.length === 0);
+    if (!list.length) setSwitchMenuOpen(false);
+    const meta = active ? active.meta : null;
+    const dot = $('termSwitchDot');
+    if (dot) {
+      const idle = meta ? getIdleInfo(meta, now) : { warn: false };
+      const isHib = !!(meta && !meta.alive && meta.hibernated);
+      dot.className = 'dot ' + (!meta ? 'dead' : (isHib ? 'hibernated' : (!meta.alive ? 'dead' : (meta.busy ? 'busy' : (idle.warn ? 'idle-warn' : '')))));
+    }
+    const lbl = $('termSwitchLbl');
+    if (lbl) lbl.textContent = meta ? meta.label : '終端機';
+    const cnt = $('termSwitchCnt');
+    if (cnt) cnt.textContent = list.length > 1 ? String(list.length) : '';
+    btn.title = meta
+      ? `目前終端機：${meta.label}
+${meta.cwd || ''}
+點擊切換或關閉終端機分頁（共 ${list.length} 個）`
+      : `切換或關閉終端機分頁（共 ${list.length} 個）`;
+  }
+
+  function setSwitchMenuOpen(open) {
+    const menu = $('termSwitchMenu');
+    const btn = $('termSwitchBtn');
+    if (!menu || !btn) return;
+    menu.classList.toggle('hidden', !open);
+    btn.setAttribute('aria-expanded', String(!!open));
   }
 
   function computeSafeDimensions(entry) {
@@ -843,8 +876,27 @@ window.TermPanel = (() => {
       const x = e.target.closest('[data-close]');
       if (x) { e.stopPropagation(); closeTab(x.dataset.close); return; }
       const tab = e.target.closest('.term-tab[data-id]');
-      if (tab) selectTab(tab.dataset.id, { focus: true, notifyParent: true });
+      if (tab) {
+        setSwitchMenuOpen(false);
+        selectTab(tab.dataset.id, { focus: true, notifyParent: true });
+      }
     });
+    const switchBtn = $('termSwitchBtn');
+    if (switchBtn) {
+      switchBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setSwitchMenuOpen($('termSwitchMenu').classList.contains('hidden'));
+      });
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest('.term-switch')) setSwitchMenuOpen(false);
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !$('termSwitchMenu').classList.contains('hidden')) {
+          setSwitchMenuOpen(false);
+          switchBtn.focus();
+        }
+      });
+    }
 
     // 容器尺寸變動或視窗縮放／字型載入完成時自動重新 fit 並同步 PTY 欄列數
     let fitTimer = null;

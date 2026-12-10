@@ -187,8 +187,22 @@
   <section id="termPanel" class="term-panel" aria-label="內嵌終端機">
     <div id="termResizer" class="hresizer" title="拖拉調整終端機高度（雙擊恢復預設）"></div>
     <div class="term-bar">
-      <div id="termTabs" class="term-tabs" role="group" aria-label="終端機分頁"></div>
+      <div id="pinBar" class="pin-bar" role="toolbar" aria-label="釘選節點：點擊跳至畫布上的節點">
+        <span class="pin-bar-lbl" aria-hidden="true"><svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg></span>
+        <div id="pinList" class="pin-list"></div>
+      </div>
       <div class="term-actions">
+        <div class="term-switch">
+          <button type="button" id="termSwitchBtn" class="btn-ico term-switch-btn hidden" aria-haspopup="true" aria-expanded="false" aria-controls="termSwitchMenu" title="切換或關閉終端機分頁">
+            <span id="termSwitchDot" class="dot" aria-hidden="true"></span>
+            <span id="termSwitchLbl" class="btn-txt term-switch-lbl">終端機</span>
+            <span id="termSwitchCnt" class="term-switch-cnt"></span>
+            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="termSwitchMenu" class="term-switch-menu hidden">
+            <div id="termTabs" class="term-tabs" role="group" aria-label="終端機分頁"></div>
+          </div>
+        </div>
         <button type="button" id="termCloseIdleBtn" class="hidden btn-ico term-idle-btn" title="關閉閒置或非使用中的 Claude 終端機分頁，避免閒置 55 分鐘觸發背景自動壓縮與 1h Cache 重建">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span class="btn-txt" id="termCloseIdleLbl">清理閒置</span>
@@ -276,6 +290,10 @@
     <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 9a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 15 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z"/><path d="M15 3v5a1 1 0 0 0 1 1h5"/></svg>
     <span>寫下備註</span>
     <span id="detailNoteCnt" class="dm-cnt"></span>
+  </button>
+  <button type="button" role="menuitem" id="detailPinBtn" class="dm-item hidden" title="釘選到終端機上方的釘選列，之後可一鍵跳回此節點" aria-pressed="false">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+    <span id="detailPinLbl">釘選節點</span>
   </button>
   <div id="detailDangerSep" class="dm-sep" role="separator"></div>
   <button type="button" role="menuitem" id="detailDeleteTurnBtn" class="dm-item dm-danger hidden" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除節點與記憶">
