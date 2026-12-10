@@ -1277,14 +1277,23 @@ test('畫布所有節點連線支援點擊快速跳躍並置中，再點一次�
   await expect(autoHibBtn).toHaveAttribute('aria-pressed', 'true');
 
   // 驗證多回合分支終點點擊 AI 整理下拉選單時顯示「整條支線 (N 回合)」／「僅本回合」切換，且預設回傳 scope='branch'
-  // 示範樹中「用網頁版，React → 加上拖曳排序」為分岔點（幫我設計一個待辦清單 app）後的 2 回合支線
-  const branchLeaf = page.locator('#nodes .node', { hasText: '加上拖曳排序' }).first();
-  await branchLeaf.click();
-  await page.locator('#detailMoreBtn').click();
-  await page.locator('#detailMemPickBtn').click();
+  // 與畫布分支起點判定一致：同父節點最早的對話子節點為主幹（沿用父色），會越過分岔點往上延伸。
+  // 示範樹中「用網頁版，React」(05:06) 早於「改用 CLI，Python」(05:13)，屬主幹，
+  // 因此「加上拖曳排序」的整條支線為「幫我設計一個待辦清單 app → 用網頁版，React → 加上拖曳排序」共 3 回合
   const scopeBar = page.locator('#digestScopeBar');
-  await expect(scopeBar).toBeVisible();
+  const openDigestMenu = async (text) => {
+    await page.locator('#nodes .node', { hasText: text }).first().click();
+    await page.locator('#detailMoreBtn').click();
+    await page.locator('#detailMemPickBtn').click();
+    await expect(scopeBar).toBeVisible();
+  };
+  // 分支上的節點則回溯到分支起點為止：「改用 CLI，Python → 加上顏色輸出」共 2 回合
+  await openDigestMenu('加上顏色輸出');
   await expect(scopeBar.locator('[data-extract-scope="branch"]')).toContainText('整條支線 (2 回合)');
+
+  // 點擊下一個節點（選單外）即會關閉選單，再對新節點重新開啟
+  await openDigestMenu('加上拖曳排序');
+  await expect(scopeBar.locator('[data-extract-scope="branch"]')).toContainText('整條支線 (3 回合)');
   await expect(scopeBar.locator('[data-extract-scope="branch"]')).toHaveAttribute('aria-pressed', 'true');
   await scopeBar.locator('[data-extract-scope="turn"]').click();
   await expect(scopeBar.locator('[data-extract-scope="turn"]')).toHaveAttribute('aria-pressed', 'true');
