@@ -2299,6 +2299,12 @@ button.node-load-badge:hover { background: var(--b3); color: var(--bg); }
 .detail-loaded-bar .detail-diagrams-label { display: flex; align-items: center; gap: 5px; }
 .detail-loaded-paste { margin-left: auto; }
 
+/* 右滑窗「載入全文」提示列 */
+.detail-full-bar .detail-diagrams-label { color: var(--muted, inherit); font-weight: 500; }
+.detail-full-bar .detail-diagrams-label > span { flex: 1; min-width: 0; }
+.detail-full-bar [data-detail-full] { margin-left: auto; flex: none; }
+.detail-full-bar.is-full .detail-diagrams-label { color: var(--b4); }
+
 /* AI 整理選項選單 */
 .digest-menu { width: 280px; }
 .digest-menu-foot {

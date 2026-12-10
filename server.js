@@ -922,37 +922,57 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
   return { source: 'claude', a, sts, sig, isActive, payload, json: jsonStr };
 }
 
-// 匯出完整未截斷的樹狀 JSON（使用獨立 full 模式非同步解析，不汙染常駐快取的記憶體上限）
-async function exportGroup(key) {
+// 以獨立 full 模式非同步解析整個群組（不汙染常駐快取的記憶體上限，用完即丟）。
+// fullTools=true 時連工具輸入／結果也不截斷，供右滑窗「載入全文」按需使用。
+async function assembleGroupFull(key, { fullTools = false } = {}) {
   if (key.startsWith('agy-')) {
     const convId = key.slice(4);
     const found = await statAgyTranscript(convId);
     if (!found) return null;
-    const s = new AgySessionState(convId, found.file, { full: true });
+    const s = new AgySessionState(convId, found.file, { full: true, fullTools });
     await s.updateAsync();
     const cachedTitle = agyTitleCache.get(convId);
     if (cachedTitle) s.title = cachedTitle;
-    const a = withOverlays(assembleAgy(s), key, 'agy');
-    return buildExportJson({
-      key, source: 'agy', title: a.title, cwd: s.launchCwd,
-      sessions: [{ id: s.id, leafId: s.leaf || 'root' }], turns: a.turns, getAnnotation: annotations.get,
-    });
+    return { source: 'agy', s, a: withOverlays(assembleAgy(s), key, 'agy') };
   }
 
   const files = await claudeGroupFiles(key);
   if (!files.length) return null;
   const sts = await mapLimit(files, 8, async (f) => {
-    const s = new SessionState(f, { full: true });
+    const s = new SessionState(f, { full: true, fullTools });
     await s.updateAsync();
     return s;
   });
   const subFiles = await discoverSubagentFilesForSessions(sts);
   const subagents = await mapLimit(subFiles, 12, async ({ file, sessionId }) => {
-    const s = new SubagentState(file, { sessionId, full: true });
+    const s = new SubagentState(file, { sessionId, full: true, fullTools });
     await s.updateAsync();
     return s;
   });
-  const a = withOverlays(assemble(sts, { subagents }), key, 'claude');
+  return { source: 'claude', sts, a: withOverlays(assemble(sts, { subagents }), key, 'claude') };
+}
+
+// 詳情內容是否帶有截斷標記（決定右滑窗是否顯示「載入全文」）
+const CLIP_MARK_RE = /…（已截斷，共 \d+ 字）|…（共 \d+ 項）/;
+function detailHasClip(d) {
+  if (!d || !Array.isArray(d.items)) return false;
+  if (CLIP_MARK_RE.test(d.text || '')) return true;
+  return d.items.some(it => CLIP_MARK_RE.test(it.text || '') || CLIP_MARK_RE.test(it.input || '')
+    || (it.result && CLIP_MARK_RE.test(it.result.text || '')));
+}
+
+// 匯出完整未截斷的樹狀 JSON
+async function exportGroup(key) {
+  const full = await assembleGroupFull(key);
+  if (!full) return null;
+  if (full.source === 'agy') {
+    const { s, a } = full;
+    return buildExportJson({
+      key, source: 'agy', title: a.title, cwd: s.launchCwd,
+      sessions: [{ id: s.id, leafId: s.leaf || 'root' }], turns: a.turns, getAnnotation: annotations.get,
+    });
+  }
+  const { sts, a } = full;
   const sessions = [...sts]
     .sort((x, y) => (x.mtimeMs || 0) - (y.mtimeMs || 0))
     .map(s => ({ id: s.id, leafId: s.leaf || 'root' }));
@@ -1895,8 +1915,18 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         return res.end(JSON.stringify(data, null, 2));
       }
+      const turnId = url.searchParams.get('id') || 'root';
+      if (url.searchParams.get('full') === '1') {
+        // 按需重新解析原始 JSONL（含工具輸入／結果全文），回應後即釋放，不寫入 LRU 快取
+        const full = await assembleGroupFull(key, { fullTools: true });
+        const fd = full && turnDetail(full.a.turns, turnId);
+        if (!fd) return json(res, 404, { error: 'turn not found' });
+        fd.full = true;
+        return json(res, 200, fd);
+      }
       const { a } = await buildGroup(key, { includePayload: false });
-      const d = turnDetail(a.turns, url.searchParams.get('id') || 'root');
+      const d = turnDetail(a.turns, turnId);
+      if (d) d.truncated = detailHasClip(d);
       return d ? json(res, 200, d) : json(res, 404, { error: 'turn not found' });
     }
     if (p.startsWith('/api/')) return json(res, 404, { error: 'unknown' });

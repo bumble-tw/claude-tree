@@ -2867,6 +2867,8 @@ function ensureVisible(el) {
 
 // ---------- 詳細內容（增量修補 + Markdown 快取，保留已展開的工具摺疊與圖片） ----------
 let detailSig = '';
+// 右滑窗「載入全文」：記錄目前要求顯示全文的節點（`${groupKey}|${turnId}`），切換節點即失效
+let fullDetailFor = null;
 let renderedDetail = { id: null, headerSig: '', itemSigs: [] };
 
 function detailItemSig(it) {
@@ -2943,6 +2945,7 @@ async function selectTurn(id, { ensure = true, keepEdgeJump = false } = {}) {
   renderTermContextBar();
   if (ensure && el && !isNarrow()) ensureVisible(el);
   renderedDetail = { id: null, headerSig: '', itemSigs: [] };
+  if (!state.current || fullDetailFor !== `${state.current.key}|${id}`) fullDetailFor = null;
   lastSideCardRefreshSig = sideCardTreeSig(turn);
   $('detailBody').innerHTML = '<div class="muted">載入中…</div>';
   await loadDetail(id, true);
@@ -2953,7 +2956,9 @@ async function loadDetail(id, scrollTop) {
   const groupKey = state.current.key;
   const r = await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}`);
   if (!r.ok || !state.current || state.current.key !== groupKey || state.selected !== id) return;
-  const d = await r.json();
+  let d = await r.json();
+  // 簽章一律以精簡版計算：只有精簡版內容變動時才重新向後端要全文，避免輪詢時反覆整份重新解析
+  const wantFull = !!(d.truncated && fullDetailFor === `${groupKey}|${id}`);
   const itemSigs = d.items.map(detailItemSig);
   const diagChildSig = Array.isArray(d.diagrams) && d.diagrams.length
     ? d.diagrams.map(x => `${x.id}:${Math.floor(x.mtimeMs || 0)}:${x.exists ? 1 : 0}`).join(';')
@@ -2962,16 +2967,30 @@ async function loadDetail(id, scrollTop) {
     ? d.artifacts.map(x => `${x.id}:${Math.floor(x.mtimeMs || 0)}:${x.exists ? 1 : 0}`).join(';')
     : '';
   const sumChildSig = d.summary ? `${d.summary.id}:${d.summary.status}:${d.summary.itemCount}` : '';
-  const headerSig = d.kind === 'diagram'
+  const headerSig = (wantFull ? 'full|' : '') + (d.kind === 'diagram'
     ? `diagram|${d.diagramTypeLabel || ''}|${d.exists ? 1 : 0}|${d.hasSvg ? 1 : 0}|${Math.floor(d.mtimeMs || 0)}|${d.displayPath || ''}`
     : d.kind === 'artifact'
       ? `artifact|${d.artifactType || ''}|${d.exists ? 1 : 0}|${Math.floor(d.mtimeMs || 0)}|${d.displayPath || ''}`
       : d.kind === 'summary'
         ? `summary|${d.summaryStatus || ''}|${d.summaryLayout || ''}|${d.updatedAt || ''}|${d.summaryError || ''}|${(d.summaryItems || []).map(x => `${x.icon}:${x.label}:${x.detail}`).join(';')}|${summaryLinksOf(d.id).join(',')}`
-        : `${d.kind}|${d.subagentType || ''}|${d.subagentStatus || ''}|${(d.text || '').length}|${(d.images || []).length}|${diagChildSig}|${artChildSig}|${sumChildSig}|${loadedSummariesFor(d.id).join(',')}`;
+        : `${d.kind}|${d.subagentType || ''}|${d.subagentStatus || ''}|${(d.text || '').length}|${(d.images || []).length}|${diagChildSig}|${artChildSig}|${sumChildSig}|${loadedSummariesFor(d.id).join(',')}|${d.truncated ? 1 : 0}`);
   const sig = `${id}|${headerSig}|${itemSigs.join(',')}`;
   if (sig === detailSig && !scrollTop) return;
   detailSig = sig;
+  if (wantFull) {
+    try {
+      const fr = await fetch(groupUrl('turn') + `?id=${encodeURIComponent(id)}&full=1`);
+      if (!fr.ok) throw new Error(`HTTP ${fr.status}`);
+      const fd = await fr.json();
+      if (!state.current || state.current.key !== groupKey || state.selected !== id) return;
+      d = { ...fd, truncated: true, full: true };
+    } catch (err) {
+      fullDetailFor = null;
+      detailSig = '';
+      toast(`載入全文失敗：${err.message || err}`, 3200);
+      return loadDetail(id, false);
+    }
+  }
   const kindLabel = d.kind === 'subagent'
     ? (d.subagentType ? `子代理 · ${d.subagentType}` : '子代理')
     : d.kind === 'diagram'
@@ -3179,6 +3198,13 @@ async function loadDetail(id, scrollTop) {
   const imgs = (d.images || []).filter(src => /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(src))
     .map(src => `<a href="${src}" target="_blank" rel="noopener noreferrer"><img src="${src}" alt="附加圖片"></a>`).join('');
   if (d.kind !== 'root') parts.push(`<div class="msg user">${esc(d.text)}${imgs ? `<div class="imgs">${imgs}</div>` : ''}</div>`);
+  if (d.truncated) {
+    parts.push(`<div class="detail-diagrams-bar detail-full-bar${d.full ? ' is-full' : ''}">
+      <div class="detail-diagrams-label">${ico('file-text', 'ico-xs')}<span>${d.full ? '已顯示全文（含工具輸入與結果，按需讀取、不留快取）' : '部分內容已截斷（為控制記憶體，常駐快取只保留精簡版）'}</span>
+        <button type="button" class="mini btn-ico" data-detail-full="${d.full ? 0 : 1}" title="${d.full ? '切回精簡版' : '從原始紀錄重新讀取這個節點的完整內容'}">${ico(d.full ? 'minimize-2' : 'maximize-2', 'ico-xs')}<span>${d.full ? '恢復精簡' : '載入全文'}</span></button>
+      </div>
+    </div>`);
+  }
   const loadedSums = loadedSummariesFor(d.id);
   if (loadedSums.length) {
     parts.push(`<div class="detail-diagrams-bar detail-loaded-bar">
@@ -3818,6 +3844,17 @@ diagramDialog.addEventListener('close', () => {
 });
 
 $('detailBody').addEventListener('click', async (e) => {
+  const fullBtn = e.target.closest('[data-detail-full]');
+  if (fullBtn) {
+    if (!state.current || !state.selected) return;
+    const on = fullBtn.dataset.detailFull === '1';
+    fullDetailFor = on ? `${state.current.key}|${state.selected}` : null;
+    detailSig = '';
+    fullBtn.disabled = true;
+    if (on) { const lbl = fullBtn.querySelector('span'); if (lbl) lbl.textContent = '載入全文中…'; }
+    await loadDetail(state.selected, false);
+    return;
+  }
   const expandBtn = e.target.closest('[data-diag-expand]');
   if (expandBtn) {
     openDiagramModal(expandBtn.dataset.diagExpand);
