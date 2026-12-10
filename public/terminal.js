@@ -492,6 +492,7 @@ window.TermPanel = (() => {
   function handlePtyData(entry, ws, data) {
     const len = typeof data === 'string' ? data.length : 0;
     if (!len || !entry.term) return;
+    entry.lastOutputAt = Date.now();
     entry.term.write(data, () => {
       if (entry.ws === ws && !entry.disposed) scheduleAck(entry, len);
     });
@@ -892,5 +893,47 @@ window.TermPanel = (() => {
     return { ok: true, tabId: target.meta.id, label: target.meta.label || '' };
   }
 
-  return { init, openOrFocus, focusById, closeById, closeIdleTabs, hasLiveTerm, focusBySession, focusByGroup, pasteText, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
+  // 等指定分頁的 CLI 就緒後才貼上，避免多行文字在 CLI 啟動前被當成逐行 Enter 送出：
+  // 1) 程式開啟 bracketed paste 模式 → 以 xterm 原生 paste 貼上；
+  // 2) Claude 分頁（Windows ConPTY 可能不轉送 ?2004h）→ 等輸出靜止後改送 LF 換行（Claude Code 中 LF 為換行、不會送出）。
+  // 逾時回傳 { ok: false }，由呼叫端改用剪貼簿。
+  function pasteWhenReady(termId, text, { timeoutMs = 25000, settleMs = 450, quietMs = 1800, minBootMs = 2500 } = {}) {
+    const raw = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!raw || !termId) return Promise.resolve({ ok: false, reason: 'empty' });
+    const startedAt = Date.now();
+    return new Promise((resolve) => {
+      const finish = (mode) => {
+        setTimeout(() => {
+          const cur = tabs.get(termId);
+          if (!cur || !cur.term || !cur.ws || cur.ws.readyState !== 1) { resolve({ ok: false, reason: 'disconnected' }); return; }
+          if (mode === 'bracketed' || (cur.term.modes && cur.term.modes.bracketedPasteMode)) {
+            cur.term.paste(raw);
+          } else {
+            cur.ws.send(JSON.stringify({ type: 'input', data: raw }));
+          }
+          resolve({ ok: true, tabId: termId, label: (cur.meta && cur.meta.label) || '', mode });
+        }, settleMs);
+      };
+      const tick = () => {
+        const entry = tabs.get(termId);
+        if (!entry || entry.disposed || (entry.meta && entry.meta.alive === false)) {
+          resolve({ ok: false, reason: 'closed' });
+          return;
+        }
+        const connected = entry.ws && entry.ws.readyState === 1 && entry.term;
+        if (connected && entry.term.modes && entry.term.modes.bracketedPasteMode) { finish('bracketed'); return; }
+        const isClaude = entry.meta && (!entry.meta.engine || entry.meta.engine === 'claude');
+        const now = Date.now();
+        if (connected && isClaude && entry.lastOutputAt && now - startedAt >= minBootMs && now - entry.lastOutputAt >= quietMs) {
+          finish('lf');
+          return;
+        }
+        if (now - startedAt > timeoutMs) { resolve({ ok: false, reason: 'timeout' }); return; }
+        setTimeout(tick, 300);
+      };
+      tick();
+    });
+  }
+
+  return { init, openOrFocus, focusById, closeById, closeIdleTabs, hasLiveTerm, focusBySession, focusByGroup, pasteText, pasteWhenReady, estimateSize, syncFromServer, fitActive, setTermWide, getLiveGroupMap, getActiveMeta };
 })();

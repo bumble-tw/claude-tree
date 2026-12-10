@@ -55,6 +55,23 @@ describe('summaries: AI 輸出解析、CLI 組裝與持久化儲存', () => {
     assert.ok(aInv.args.includes('--effort'));
   });
 
+  it('claude 摘要以精簡 system prompt 在獨立空目錄執行，不帶入專案 CLAUDE.md；agy 維持原工作目錄', () => {
+    const projectDir = __dirname;
+    const cInv = summaries.buildCliInvocation({ source: 'claude', cwd: projectDir });
+    if (!cInv.shell) {
+      const i = cInv.args.indexOf('--system-prompt');
+      assert.ok(i >= 0, '應帶 --system-prompt');
+      assert.ok(cInv.args[i + 1].length < 200, 'system prompt 應保持精簡');
+      assert.ok(cInv.args.includes('--json-schema'));
+    }
+    assert.notEqual(cInv.cwd, projectDir);
+    assert.match(cInv.cwd, /cli-sandbox$/);
+
+    const aInv = summaries.buildCliInvocation({ source: 'agy', cwd: projectDir });
+    assert.equal(aInv.cwd, projectDir);
+    assert.ok(!aInv.args.includes('--system-prompt'));
+  });
+
   it('generate 應觸發狀態切換、持久化至 summaries.json，並支援手動更新與刪除', async () => {
     const events = [];
     summaries.setRunner(async ({ source, prompt }) => {
@@ -108,6 +125,19 @@ describe('summaries: AI 輸出解析、CLI 組裝與持久化儲存', () => {
     }, { groupKey: 'agy-conv1', source: 'agy' });
     assert.equal(edited.title, '手動微調標題');
     assert.equal(edited.layout, 'steps');
+
+    // 載入連結：可串到其他節點、重複串聯不變更、重新編輯時保留、可解除
+    assert.equal(summaries.setLink('turn-uuid-1001', 'turn-uuid-2002').changed, true);
+    assert.equal(summaries.setLink('turn-uuid-1001', 'turn-uuid-2002').changed, false);
+    assert.throws(() => summaries.setLink('turn-uuid-1001', 'turn-uuid-1001'), /來源節點/);
+    assert.throws(() => summaries.setLink('turn-uuid-none', 'turn-uuid-2002'), /找不到/);
+    summaries.setManual('turn-uuid-1001', { title: '再次微調', items: [{ label: 'x', detail: 'y' }] });
+    assert.deepEqual(summaries.get('turn-uuid-1001').links, ['turn-uuid-2002']);
+    const listed = summaries.listForTurns(new Map([['turn-uuid-1001', {}]]));
+    assert.deepEqual(listed[0].links, [], '指向不在此樹中的節點的連結不應輸出');
+    assert.deepEqual(summaries.listForTurns(new Map([['turn-uuid-1001', {}], ['turn-uuid-2002', {}]]))[0].links, ['turn-uuid-2002']);
+    assert.equal(summaries.setLink('turn-uuid-1001', 'turn-uuid-2002', { unlink: true }).changed, true);
+    assert.deepEqual(summaries.get('turn-uuid-1001').links, []);
 
     // 內部 agy prompt 偵測
     assert.equal(summaries.isInternalAgyConversation('', `${summaries.INTERNAL_MARKER}\nhello`), true);

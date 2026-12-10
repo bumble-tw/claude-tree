@@ -12,7 +12,7 @@ process.env.SESSION_MIND_DATA_DIR = tmpDir;
 const { SessionState, assemble } = require('../lib/parse');
 const { forkSession } = require('../lib/fork');
 const prune = require('../lib/prune');
-const memories = require('../lib/memories');
+const summaries = require('../lib/summaries');
 
 after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -83,9 +83,10 @@ describe('prune: 刪除對話節點及其子樹與對話記憶', () => {
     await s2.updateAsync();
     const asm = assemble([s1, s2]);
 
-    // 先在暫存記憶加入兩筆（一筆屬於主線、一筆屬於被刪分支）
-    memories.addEntry('g-prune-demo', { turnId: 'm-u2', text: '保留的主線記憶' });
-    memories.addEntry('g-prune-demo', { turnId: 'b-u2', text: '要一起刪除的分支記憶' });
+    // 先建立一張摘要並載入到兩個節點（一個屬於主線、一個屬於被刪分支）
+    summaries.setManual('m-u1', { title: '主線摘要', items: [{ icon: 'sparkles', label: '重點', detail: '內容' }] }, { groupKey: 'g-prune-demo' });
+    summaries.setLink('m-u1', 'm-u2');
+    summaries.setLink('m-u1', 'b-u2');
 
     const res = await prune.pruneClaudeTurnSubtree({ states: [s1, s2], turns: asm.turns, turnId: 'b-u1', trashDir });
     assert.deepEqual(res.deletedTurnIds.sort(), ['b-u1', 'b-u2']);
@@ -94,10 +95,8 @@ describe('prune: 刪除對話節點及其子樹與對話記憶', () => {
     assert.ok(!fs.existsSync(forked.file), '孤兒分岔 .jsonl 應被清除');
     assert.ok(fs.existsSync(f1), '原主線 .jsonl 應保持完整');
 
-    const cleaned = memories.removeEntriesByTurns('g-prune-demo', res.deletedTurnIds);
-    assert.equal(cleaned.removedEntries, 1);
-    const remainMem = memories.getGroupState('g-prune-demo').working;
-    assert.equal(remainMem.length, 1);
-    assert.equal(remainMem[0].turnId, 'm-u2');
+    const removedLinks = summaries.removeLinksToTurns(res.deletedTurnIds);
+    assert.equal(removedLinks, 1);
+    assert.deepEqual(summaries.get('m-u1').links, ['m-u2']);
   });
 });

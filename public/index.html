@@ -11,33 +11,11 @@
 </head>
 <body>
 <header class="bar">
-  <button id="toggleSide" type="button" class="icon-btn" title="切換對話清單" aria-label="切換對話清單" aria-controls="side" aria-expanded="true">
-    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
-  </button>
   <div class="title">
     <div id="sessTitle">Session Mind</div>
     <div id="sessSub" class="muted"></div>
   </div>
   <div class="bar-tools">
-    <div id="layoutSwitch" class="seg-group" role="group" aria-label="切換節點排版模式">
-      <button type="button" data-layout="mindmap" aria-pressed="true" class="on" title="心智圖模式（由左向右展開）">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="1.5"/><rect x="16" y="3" width="6" height="6" rx="1.5"/><rect x="16" y="15" width="6" height="6" rx="1.5"/><path d="M8 12h3c1.8 0 2-6 5-6"/><path d="M8 12h3c1.8 0 2 6 5 6"/></svg>
-        <span class="btn-txt">心智圖</span>
-      </button>
-      <button type="button" data-layout="tree" aria-pressed="false" title="樹狀圖模式（由上向下展開）">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>
-        <span class="btn-txt">樹狀</span>
-      </button>
-    </div>
-    <select id="tagFilter" aria-label="依 Tag 篩選節點" title="只突顯有這個 tag 的節點"><option value="">Tag：全部</option></select>
-    <label class="chk" title="隱藏不在目前分支上的節點">
-      <input type="checkbox" id="onlyActive">
-      <span class="chk-txt">只看目前分支</span>
-    </label>
-    <button id="toggleMinCardsBtn" type="button" class="btn-ico" aria-label="全部縮小或展開支線卡片" aria-pressed="false" title="一鍵縮小或展開畫布上的摘要、MD、HTML 與圖表卡片" disabled>
-      <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>
-      <span class="btn-txt">縮小卡片</span>
-    </button>
     <button id="exportJsonBtn" type="button" class="btn-ico" aria-label="匯出 JSON" title="匯出目前對話樹的完整 JSON（各分支節點獨立記錄，不重複前導內容）" disabled>
       <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
       <span class="btn-txt">匯出 JSON</span>
@@ -52,26 +30,38 @@
 
 <div class="main">
   <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <button id="toggleSide" type="button" class="side-toggle-btn" title="收合對話清單" aria-label="收合對話清單" aria-controls="side" aria-expanded="true">
+    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+  </button>
+  <button id="closeDetail" type="button" class="side-toggle-btn detail-toggle-btn hidden" title="收納右欄" aria-label="收納右欄" aria-controls="detail" aria-expanded="false">
+    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>
+  </button>
 
   <aside id="side" class="side" aria-label="對話清單">
     <div id="sideResizer" class="resizer right" title="拖拉調整寬度（雙擊恢復預設）"></div>
-    <div class="side-drawer-head">
-      <span class="side-drawer-title">對話清單</span>
-      <button id="closeSide" type="button" class="icon-btn" title="關閉對話清單" aria-label="關閉對話清單">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    <div class="side-search-row">
+      <span class="side-toggle-slot" aria-hidden="true"></span>
+      <div class="search-box">
+        <svg class="ico ico-sm search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+        <input id="filter" type="search" aria-label="搜尋對話" placeholder="搜尋對話、目錄或專案…">
+      </div>
+      <button type="button" id="sideMoreBtn" class="icon-btn icon-btn-sm side-more-btn" title="篩選與顯示選項" aria-label="篩選與顯示選項" aria-haspopup="dialog" aria-expanded="false" aria-controls="sideMenu">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+        <span class="side-more-dot" aria-hidden="true"></span>
       </button>
     </div>
-    <div id="srcFilter" class="src-filter" role="group" aria-label="篩選對話來源">
+    <div id="sideMenu" class="side-menu hidden" role="dialog" aria-label="篩選與顯示選項">
+      <div class="side-menu-sec">
+        <div class="side-menu-lbl">來源</div>
+        <div id="srcFilter" class="src-filter" role="group" aria-label="篩選對話來源">
       <button type="button" data-src="" aria-pressed="true" class="on">全部<span class="cnt" data-cnt=""></span></button>
       <button type="button" data-src="claude" aria-pressed="false">Claude<span class="cnt" data-cnt="claude"></span></button>
       <button type="button" data-src="agy" aria-pressed="false">agy<span class="cnt" data-cnt="agy"></span></button>
     </div>
-    <div class="search-box">
-      <svg class="ico ico-sm search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
-      <input id="filter" type="search" aria-label="搜尋對話" placeholder="搜尋對話、目錄或專案…">
-    </div>
-    <div class="side-toolbar">
-      <div id="groupMode" class="seg-group seg-mini" role="group" aria-label="對話分組方式">
+      </div>
+      <div class="side-menu-sec">
+        <div class="side-menu-lbl">分組</div>
+        <div id="groupMode" class="seg-group seg-mini" role="group" aria-label="對話分組方式">
         <button type="button" data-group="time" aria-pressed="true" class="on" title="依時間分組（進行中、已釘選、今天、昨天…）">
           <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
           <span>時間</span>
@@ -81,18 +71,12 @@
           <span>專案</span>
         </button>
       </div>
-      <div class="side-toolbar-acts">
-        <button type="button" id="densityBtn" class="icon-btn icon-btn-sm" title="切換精簡雙行／緊湊單行顯示" aria-label="切換清單密度" aria-pressed="false">
-          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>
-        </button>
-        <button type="button" id="batchModeBtn" class="icon-btn icon-btn-sm" title="批次整理（多選釘選或封存舊對話）" aria-label="切換批次整理模式" aria-pressed="false">
-          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>
-        </button>
       </div>
-    </div>
-    <div class="side-filters">
-      <select id="projFilter" aria-label="依專案篩選對話" title="依專案資料夾篩選"><option value="">專案：全部</option></select>
-      <select id="statusFilter" aria-label="依狀態篩選對話" title="依狀態篩選">
+      <div class="side-menu-sec">
+        <div class="side-menu-lbl">篩選</div>
+        <div class="side-filters">
+          <select id="projFilter" aria-label="依專案篩選對話" title="依專案資料夾篩選"><option value="">專案：全部</option></select>
+          <select id="statusFilter" aria-label="依狀態篩選對話" title="依狀態篩選">
         <option value="">狀態：全部</option>
         <option value="live">進行中</option>
         <option value="pinned">已釘選</option>
@@ -100,6 +84,21 @@
         <option value="annotated">有標註</option>
         <option value="wsl">WSL</option>
       </select>
+        </div>
+      </div>
+      <div class="side-menu-sec side-menu-row">
+        <button type="button" id="densityBtn" class="side-menu-toggle" title="切換精簡雙行／緊湊單行顯示" aria-label="切換清單密度" aria-pressed="false">
+          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>
+          <span>緊湊單行</span>
+        </button>
+        <button type="button" id="batchModeBtn" class="side-menu-toggle" title="批次整理（多選釘選或封存舊對話）" aria-label="切換批次整理模式" aria-pressed="false">
+          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>
+          <span>批次整理</span>
+        </button>
+      </div>
+      <div class="side-menu-foot">
+        <button type="button" id="sideFilterReset" class="mini">重設篩選</button>
+      </div>
     </div>
     <div id="archiveBanner" class="archive-banner hidden" role="status">
       <span class="ab-label">檢視已封存的對話</span>
@@ -129,130 +128,8 @@
   <main id="canvas" class="canvas" aria-label="對話心智圖畫布">
     <div id="world" class="world">
       <svg id="edges" class="edges" aria-hidden="true"></svg>
-      <svg id="knowEdges" class="edges know-edges" aria-hidden="true"></svg>
       <div id="nodes"></div>
-      <div id="knowledgeCards" class="knowledge-layer"></div>
     </div>
-    <button id="knowFocusReturnPill" type="button" class="know-focus-pill hidden" title="點此返回剛才的對話節點">
-      <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
-      <span id="knowFocusReturnText">返回對話節點</span>
-    </button>
-    <aside id="knowHud" class="know-hud" aria-label="知識卡管理區">
-      <button id="knowHudToggle" type="button" class="know-hud-pill" aria-expanded="false" title="展開或收合知識卡（貼上連結、MD 路徑、Obsidian 資料夾或純文字）">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
-        <span id="knowPillLabel" class="know-pill-lbl">知識卡</span>
-        <span id="knowHudCount" class="know-pill-cnt">0</span>
-      </button>
-      <div id="knowHudCard" class="know-hud-card hidden" role="region" aria-label="知識卡內容">
-        <div class="know-hud-head">
-          <div class="know-hud-title">
-            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
-            <span>知識卡</span>
-            <span id="knowCardCount" class="know-card-cnt">0 張</span>
-          </div>
-          <div class="know-hud-head-acts">
-            <button id="knowHudClose" type="button" class="icon-btn icon-btn-sm" title="收合知識卡" aria-label="收合知識卡">
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="know-scope-bar">
-          <div id="knowScopeTabs" class="know-scope-tabs" role="tablist" aria-label="知識卡檢視範圍">
-            <button type="button" role="tab" class="know-scope-tab is-active" data-know-scope="canvas" aria-selected="true">
-              <span>本畫布</span>
-              <span id="knowScopeCanvasCnt" class="know-scope-cnt">0</span>
-            </button>
-            <button type="button" role="tab" class="know-scope-tab" data-know-scope="global" aria-selected="false">
-              <span>全域知識庫</span>
-              <span id="knowScopeGlobalCnt" class="know-scope-cnt">0</span>
-            </button>
-          </div>
-        </div>
-        <form id="knowAddForm" class="know-add-form" autocomplete="off">
-          <div class="know-add-input-wrap">
-            <textarea id="knowAddInput" class="know-add-input" rows="2" aria-label="貼上連結、MD 檔案路徑、Obsidian 資料夾路徑或純文字" placeholder="貼上連結、.md 路徑、Obsidian 資料夾或純文字（Enter 新增，Shift+Enter 換行）…" maxlength="20000"></textarea>
-          </div>
-          <div class="know-add-bar">
-            <span id="knowDetectBadge" class="know-detect-badge" aria-live="polite">自動辨識：連結 / MD / 資料夾 / 文字</span>
-            <button type="submit" id="knowAddSubmit" class="mini primary-soft btn-ico" title="加入知識卡並掛載至目前畫布">
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-              <span>加入</span>
-            </button>
-          </div>
-        </form>
-        <div id="knowHudList" class="know-hud-list"></div>
-        <div id="knowHudFoot" class="know-hud-foot">
-          <button id="knowPasteAllBtn" type="button" class="mini primary-soft btn-ico" title="將本畫布釘選的所有知識卡整理為精簡指引貼入終端機" disabled>
-            <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19h8"/><path d="m4 17 6-6-6-6"/></svg>
-            <span>全部貼入</span>
-          </button>
-          <select id="knowJumpSelect" class="know-jump-select" aria-label="選擇知識卡或引用節點跳轉" title="快速選擇要跳轉的知識卡或引用節點" disabled>
-            <option value="">選擇節點／知識卡跳轉…</option>
-          </select>
-        </div>
-      </div>
-    </aside>
-    <aside id="memHud" class="mem-hud hidden" aria-label="暫存記憶區">
-      <button id="memHudToggle" type="button" class="mem-hud-pill" aria-expanded="false" title="展開或收合跨對話暫存記憶區">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>
-        <span id="memPillLabel" class="mem-pill-lbl">暫存記憶</span>
-        <span id="memHudCount" class="mem-pill-cnt">0</span>
-        <span id="memHudBusy" class="mem-pill-busy hidden" aria-hidden="true"></span>
-      </button>
-      <div id="memHudCard" class="mem-hud-card hidden" role="region" aria-label="暫存記憶內容">
-        <div class="mem-hud-head">
-          <div class="mem-hud-title">
-            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>
-            <span>暫存記憶區</span>
-            <span id="memCardCount" class="mem-card-cnt">0 筆</span>
-          </div>
-          <div class="mem-hud-head-acts">
-            <button id="memTraceBtn" type="button" class="mini" aria-pressed="false" title="在畫布顯示暫存節點間的演進連線">脈絡線</button>
-            <button id="memClearBtn" type="button" class="mini" title="清空目前暫存區條目（不影響其他暫存區與已生成的定案卡）" disabled>清空</button>
-            <button id="memHudClose" type="button" class="icon-btn icon-btn-sm" title="收合暫存記憶區" aria-label="收合暫存記憶區">
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="mem-slot-bar" role="region" aria-label="暫存區分頁與管理">
-          <div id="memSlotTabs" class="mem-slot-tabs" role="tablist" aria-label="跨對話暫存區清單"></div>
-          <div class="mem-slot-bar-acts">
-            <button id="memSlotAddBtn" type="button" class="mem-slot-ico-btn" title="新增暫存區" aria-label="新增暫存區">
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-            </button>
-            <button id="memSlotRenameBtn" type="button" class="mem-slot-ico-btn" title="重新命名目前暫存區" aria-label="重新命名目前暫存區">
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>
-            </button>
-            <button id="memSlotDeleteBtn" type="button" class="mem-slot-ico-btn danger" title="刪除目前暫存區" aria-label="刪除目前暫存區" disabled>
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-            </button>
-          </div>
-        </div>
-        <form id="memSlotEditor" class="mem-slot-editor hidden" autocomplete="off">
-          <input id="memSlotNameInput" type="text" class="mem-slot-name-input" aria-label="暫存區名稱" maxlength="40" placeholder="輸入暫存區名稱…">
-          <button type="submit" id="memSlotEditorOk" class="mini primary-soft">確定</button>
-          <button type="button" id="memSlotEditorCancel" class="mini">取消</button>
-        </form>
-        <div id="memHudList" class="mem-hud-list"></div>
-        <form id="memAddForm" class="mem-add-form">
-          <input id="memAddInput" type="text" class="mem-add-input" aria-label="手動補充暫時定義" placeholder="補充暫時定義，按 Enter 收錄…" maxlength="2000" autocomplete="off">
-          <button type="submit" class="mini mem-add-btn" title="加入暫存記憶區" aria-label="加入暫存記憶區">＋</button>
-        </form>
-        <div id="memHudFoot" class="mem-hud-foot">
-          <input id="memSynthPrompt" type="text" class="mem-synth-prompt hidden" aria-label="選填最終總結方向" placeholder="選填總結方向，例如：整理成實作規格…" maxlength="500" autocomplete="off">
-          <div class="mem-foot-acts">
-            <button id="memSynthBtn" type="button" class="mini primary-soft btn-ico" title="讓 AI 依時間序整合所有暫存定義，產出畫布定案總結卡" disabled>
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15.477 12.89 1.515 8.526a.5.5 0 0 1-.81.47l-3.58-2.687a1 1 0 0 0-1.197 0l-3.586 2.686a.5.5 0 0 1-.81-.469l1.514-8.526"/><circle cx="12" cy="8" r="6"/></svg>
-              <span>AI 彙整總結</span>
-            </button>
-            <button id="memPasteWorkingBtn" type="button" class="mini btn-ico" title="將目前暫存定義貼入下方終端機輸入框（不自動送出）" disabled>
-              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19h8"/><path d="m4 17 6-6-6-6"/></svg>
-              <span>貼入終端機</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </aside>
     <div id="empty" class="empty">選擇左側的對話，或按「新對話」啟動終端機。</div>
     <div id="newSessionOverlay" class="new-session-overlay hidden" role="status" aria-live="polite">
       <div class="nso-card">
@@ -268,6 +145,28 @@
     </div>
     <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點連線跳躍節點 · 點分支鈕摺疊</div>
     <div class="canvas-hud" role="group" aria-label="畫布檢視控制">
+      <div id="layoutSwitch" class="hud-seg" role="group" aria-label="切換節點排版模式">
+        <button type="button" data-layout="mindmap" class="hud-btn on" aria-pressed="true" aria-label="心智圖模式" title="心智圖模式（由左向右展開）">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="1.5"/><rect x="16" y="3" width="6" height="6" rx="1.5"/><rect x="16" y="15" width="6" height="6" rx="1.5"/><path d="M8 12h3c1.8 0 2-6 5-6"/><path d="M8 12h3c1.8 0 2 6 5 6"/></svg>
+        </button>
+        <button type="button" data-layout="tree" class="hud-btn" aria-pressed="false" aria-label="樹狀圖模式" title="樹狀圖模式（由上向下展開）">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>
+        </button>
+      </div>
+      <span class="hud-sep" aria-hidden="true"></span>
+      <label id="tagFilterWrap" class="hud-btn hud-overlay" title="依 Tag 篩選：只突顯有這個 tag 的節點">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
+        <span class="hud-dot" aria-hidden="true"></span>
+        <select id="tagFilter" aria-label="依 Tag 篩選節點"><option value="">Tag：全部</option></select>
+      </label>
+      <label id="onlyActiveWrap" class="hud-btn hud-overlay" title="只看目前分支（隱藏不在目前分支上的節點）">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
+        <input type="checkbox" id="onlyActive" aria-label="只看目前分支">
+      </label>
+      <button id="toggleMinCardsBtn" type="button" class="hud-btn" aria-label="縮小卡片" aria-pressed="false" title="一鍵縮小或展開畫布上的摘要、MD、HTML 與圖表卡片" disabled>
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>
+      </button>
+      <span class="hud-sep" aria-hidden="true"></span>
       <button id="zoomOutBtn" type="button" class="hud-btn" title="縮小畫布" aria-label="縮小畫布">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
       </button>
@@ -332,96 +231,116 @@
     </div>
   </section>
 
-  <div id="detailDockHint" class="detail-dock-hint hidden" aria-hidden="true"></div>
-
   <aside id="detail" class="detail hidden" aria-label="節點內容詳情">
     <div id="detailResizer" class="resizer" title="拖拉調整寬度（雙擊恢復預設）"></div>
-    <div class="float-resizer r" data-fresize="r" aria-hidden="true"></div>
-    <div class="float-resizer b" data-fresize="b" aria-hidden="true"></div>
-    <div class="float-resizer bl" data-fresize="bl" aria-hidden="true"></div>
-    <div class="float-resizer br" data-fresize="br" aria-hidden="true"></div>
-    <div id="detailHead" class="detail-head" title="拖拉標題列可切換浮動視窗或移動位置（拖回右緣自動停靠）">
-      <span class="detail-grip" aria-hidden="true">
-        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>
-      </span>
-      <span id="detailKind" class="pill"></span>
-      <span id="detailTime" class="muted detail-time"></span>
-      <div id="detailMemGroup" class="detail-mem-split hidden">
-        <button type="button" id="detailMemExtractBtn" class="mini btn-ico" title="AI 整理：以輕量模型一次產出畫布摘要圖卡並把重點收入暫存區；在分支終點點擊會涵蓋整條支線（分岔點→此節點），不重寫主模型快取">
-          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
-          <span>AI 整理</span>
-        </button>
-        <button type="button" id="detailMemPickBtn" class="mini detail-mem-pick" title="AI 整理選項：指定暫存區、切換擷取範圍（整條支線／僅本回合），或只產生圖卡" aria-label="AI 整理選項：指定暫存區、擷取範圍或只產生圖卡" aria-haspopup="menu">
-          <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-        </button>
-      </div>
-      <button type="button" id="detailBranchBtn" class="mini hidden btn-ico" title="從這個節點開新分支並在終端機接續">
-        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
-        <span>開新分支</span>
+    <div id="detailHead" class="detail-head">
+      <input id="annTitle" class="ann-title" aria-label="節點自訂名稱" placeholder="為這個節點命名…" maxlength="200" spellcheck="false">
+      <span id="detailHeadLabel" class="detail-head-label"></span>
+      <button type="button" id="detailMoreBtn" class="icon-btn icon-btn-sm detail-more-btn" title="節點動作：AI 整理、開新分支、標籤、備註、刪除" aria-label="節點動作選單" aria-haspopup="menu" aria-expanded="false" aria-controls="detailMoreMenu">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
       </button>
-      <button type="button" id="detailDeleteTurnBtn" class="mini hidden btn-ico danger-btn" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除節點與記憶">
-        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-        <span>刪除</span>
-      </button>
-      <button type="button" id="detailFloatBtn" class="icon-btn" title="切換為浮動視窗（可拖拉覆蓋終端機右側）" aria-label="切換詳情面板為浮動視窗" aria-pressed="false">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"/><rect width="10" height="7" x="12" y="13" rx="2"/></svg>
-      </button>
-      <button type="button" id="closeDetail" class="icon-btn" title="關閉詳情面板" aria-label="關閉詳情面板">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
+      <span class="detail-toggle-slot" aria-hidden="true"></span>
     </div>
     <div id="annot" class="annot">
-      <input id="annTitle" class="ann-title" aria-label="節點自訂名稱" placeholder="為這個節點命名…" maxlength="200" spellcheck="false">
-      <div id="annTags" class="ann-tags">
-        <input id="annTagInput" aria-label="新增節點標籤" placeholder="＋ 新增 tag" list="tagList" maxlength="40" spellcheck="false">
-      </div>
-      <datalist id="tagList"></datalist>
-      <textarea id="annNote" class="ann-note" rows="1" aria-label="節點備註" placeholder="寫下備註…" maxlength="20000"></textarea>
-      <div id="annState" class="ann-state muted" aria-live="polite"></div>
+      <div id="annMeta" class="ann-meta-items"></div>
     </div>
     <div id="detailBody" class="detail-body"></div>
+    <div id="detailStatus" class="detail-status" role="status" aria-label="節點狀態" title="拖拉狀態列可移動浮動視窗（拖回右緣自動停靠）">
+      <span id="detailKind" class="pill"></span>
+      <span id="detailTime" class="muted detail-time"></span>
+      <span id="annState" class="ann-state muted" data-ann-state aria-live="polite"></span>
+    </div>
   </aside>
 </div>
 
-<div id="selMemPopup" class="sel-mem-popup hidden" role="group" aria-label="將反白選取的文字加入暫存記憶區">
-  <button type="button" id="selMemSaveBtn" class="sel-mem-main" title="將反白選取的文字加入目前暫存記憶區">
-    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>
-    <span id="selMemSaveLbl">＋ 收入暫存</span>
+<div id="detailMoreMenu" class="detail-more-menu hidden" role="menu" aria-label="節點動作">
+  <div id="detailMemGroup" class="dm-split">
+    <button type="button" role="menuitem" id="detailMemExtractBtn" class="dm-item dm-mem" title="AI 整理：以輕量模型整理重點，並以分支方式新增一個摘要節點；在分支終點點擊會涵蓋整條支線（分岔點→此節點），不重寫主模型快取">
+      <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></svg>
+      <span>AI 整理</span>
+    </button>
+    <button type="button" role="menuitem" id="detailMemPickBtn" class="dm-split-pick" title="AI 整理選項：輸入整理方向、切換擷取範圍（整條支線／僅本回合）" aria-label="AI 整理選項" aria-haspopup="dialog">
+      <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+    </button>
+  </div>
+  <button type="button" role="menuitem" id="detailBranchBtn" class="dm-item hidden" title="從這個節點開新分支並在終端機接續">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
+    <span>開新分支</span>
   </button>
-  <button type="button" id="selMemPickBtn" class="sel-mem-pick" title="指定要存入哪個暫存區" aria-label="指定要存入哪個暫存區" aria-haspopup="menu">
-    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+  <button type="button" role="menuitem" id="detailTagBtn" class="dm-item" title="開啟標籤視窗新增或移除 tag">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
+    <span>新增 tag</span>
+    <span id="detailTagCnt" class="dm-cnt"></span>
+  </button>
+  <button type="button" role="menuitem" id="detailNoteBtn" class="dm-item" title="開啟備註視窗">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 9a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 15 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z"/><path d="M15 3v5a1 1 0 0 0 1 1h5"/></svg>
+    <span>寫下備註</span>
+    <span id="detailNoteCnt" class="dm-cnt"></span>
+  </button>
+  <div id="detailDangerSep" class="dm-sep" role="separator"></div>
+  <button type="button" role="menuitem" id="detailDeleteTurnBtn" class="dm-item dm-danger hidden" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除節點與記憶">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+    <span>刪除</span>
   </button>
 </div>
 
-<div id="memTargetMenu" class="mem-target-menu hidden" role="menu" aria-label="選擇目標暫存區">
-  <div id="memTargetMenuHead" class="mem-target-head">存入哪個暫存區？</div>
-  <div id="memTargetScopeBar" class="mem-target-scope hidden" role="group" aria-label="AI 擷取範圍">
+<dialog id="tagDialog" class="new-dialog ann-dialog" closedby="any" aria-labelledby="tagDialogTitle">
+  <form id="tagDialogForm" method="dialog">
+    <h1 id="tagDialogTitle" class="nd-title">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
+      <span>節點標籤</span>
+    </h1>
+    <div id="tagDialogNode" class="ann-dlg-node muted"></div>
+    <div id="annTags" class="ann-tags ann-dlg-field">
+      <input id="annTagInput" aria-label="新增節點標籤" placeholder="輸入 tag 後按 Enter…" list="tagList" maxlength="40" spellcheck="false" autocomplete="off">
+    </div>
+    <datalist id="tagList"></datalist>
+    <div id="tagSuggestWrap" class="ann-dlg-sec">
+      <span class="nd-label">已使用的標籤（點一下加入）</span>
+      <div id="tagSuggest" class="tag-suggest"></div>
+    </div>
+    <div class="nd-foot ann-dlg-foot">
+      <span class="ann-state muted" data-ann-state></span>
+      <span class="ann-dlg-hint muted">Enter／逗號新增 · Backspace 移除最後一個</span>
+      <button type="submit" value="done" class="primary">完成</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="noteDialog" class="new-dialog ann-dialog ann-note-dialog" closedby="any" aria-labelledby="noteDialogTitle">
+  <form id="noteDialogForm" method="dialog">
+    <h1 id="noteDialogTitle" class="nd-title">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 9a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 15 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z"/><path d="M15 3v5a1 1 0 0 0 1 1h5"/></svg>
+      <span>節點備註</span>
+    </h1>
+    <div id="noteDialogNode" class="ann-dlg-node muted"></div>
+    <textarea id="annNote" class="ann-note ann-dlg-field" rows="12" aria-label="節點備註" placeholder="寫下備註…（自動儲存，Ctrl+Enter 完成）" maxlength="20000"></textarea>
+    <div class="nd-foot ann-dlg-foot">
+      <span class="ann-state muted" data-ann-state></span>
+      <span id="noteDialogCount" class="ann-dlg-hint muted"></span>
+      <button type="submit" value="done" class="primary">完成</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="digestMenu" class="mem-target-menu digest-menu hidden" role="dialog" aria-label="AI 整理選項">
+  <div class="mem-target-head">AI 整理：新增摘要節點</div>
+  <div id="digestScopeBar" class="mem-target-scope hidden" role="group" aria-label="AI 擷取範圍">
     <button type="button" class="mem-scope-btn is-active" data-extract-scope="branch" aria-pressed="true">整條支線</button>
     <button type="button" class="mem-scope-btn" data-extract-scope="turn" aria-pressed="false">僅本回合</button>
   </div>
-  <div id="memTargetList" class="mem-target-list"></div>
-  <div class="mem-target-foot">
-    <button type="button" id="memTargetCardOnlyBtn" class="mem-target-new-btn mem-target-card-only hidden" role="menuitem">只產生摘要圖卡（不收入暫存）</button>
-    <button type="button" id="memTargetNewBtn" class="mem-target-new-btn" role="menuitem">＋ 新增暫存區並存入…</button>
-    <form id="memTargetNewForm" class="mem-target-new-form hidden" autocomplete="off">
-      <input id="memTargetNewInput" type="text" class="mem-slot-name-input" aria-label="新暫存區名稱" maxlength="40" placeholder="輸入新暫存區名稱…">
-      <button type="submit" id="memTargetNewSubmit" class="mini primary-soft">存入</button>
-    </form>
+  <div class="mem-target-prompt">
+    <label for="digestPrompt" class="mem-target-prompt-lbl">整理方向（選填）</label>
+    <textarea id="digestPrompt" rows="2" maxlength="500" placeholder="例如：只整理 API 設計決策、寫成可直接引用的定義、忽略除錯過程…"></textarea>
+    <span class="mem-target-prompt-hint">Enter 開始整理 · Shift+Enter 換行 · Esc 取消</span>
   </div>
-</div>
-
-<div id="knowNodeMenu" class="know-node-menu hidden" role="dialog" aria-label="為此節點新增或連結知識卡">
-  <div class="know-node-menu-head">
-    <span id="knowNodeMenuTitle">連結知識卡至此節點</span>
-    <button type="button" id="knowNodeMenuClose" class="icon-btn icon-btn-sm" title="關閉" aria-label="關閉知識卡選單">
-      <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+  <div class="digest-menu-foot">
+    <button type="button" id="digestCancelBtn" class="mini">取消</button>
+    <button type="button" id="digestRunBtn" class="mini primary-soft btn-ico">
+      <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/></svg>
+      <span>開始整理</span>
     </button>
   </div>
-  <div id="knowNodeMenuList" class="know-node-menu-list"></div>
-  <form id="knowNodeAddForm" class="know-node-add-form" autocomplete="off">
-    <input id="knowNodeAddInput" type="text" class="know-node-add-input" aria-label="新增知識卡並連結此節點" placeholder="貼上連結、.md、Obsidian 資料夾或純文字…" maxlength="20000">
-    <button type="submit" id="knowNodeAddSubmit" class="mini primary-soft">新增並連結</button>
-  </form>
 </div>
 
 <dialog id="newDialog" class="new-dialog" closedby="any" aria-labelledby="newDialogTitle">
@@ -457,7 +376,7 @@
     <div id="delTurnImpact" class="del-turn-impact"></div>
     <label class="del-turn-chk">
       <input type="checkbox" id="delTurnCleanMeta" checked>
-      <span>同步清除關聯的暫存記憶條目、節點標註與 AI 摘要</span>
+      <span>同步清除節點標註與 AI 整理摘要</span>
     </label>
     <p class="nd-hint muted">會從 Claude Code 的 <code>.jsonl</code> 移除這些回合並自動備份於 <code>~/.session-mind/trash/</code>；若有執行中的對應終端機將自動重載以清除 AI 記憶體。</p>
     <div class="nd-foot">

@@ -18,8 +18,6 @@ const wsl = require('./lib/wsl');
 const archify = require('./lib/archify');
 const artifacts = require('./lib/artifacts');
 const summaries = require('./lib/summaries');
-const memories = require('./lib/memories');
-const knowledge = require('./lib/knowledge');
 
 const PORT = Number(process.env.PORT) || 4317;
 const CLAUDE_ROOT = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
@@ -105,7 +103,7 @@ const ID_RE = /^[A-Za-z0-9._-]+$/;
 // 計算目前後端程式碼的修改時間戳，供 launch.js 偵測背景程序是否已過期並自動重啟
 function codeStamp() {
   let max = 0;
-  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/archify.js', 'lib/artifacts.js', 'lib/summaries.js', 'lib/memories.js', 'lib/knowledge.js', 'lib/terminal.js', 'lib/fork.js', 'lib/prune.js', 'lib/annotations.js', 'lib/export.js', 'lib/wsl.js']) {
+  for (const f of ['server.js', 'lib/parse.js', 'lib/parse-agy.js', 'lib/archify.js', 'lib/artifacts.js', 'lib/summaries.js', 'lib/terminal.js', 'lib/fork.js', 'lib/prune.js', 'lib/annotations.js', 'lib/export.js', 'lib/wsl.js']) {
     try { max = Math.max(max, Math.floor(fs.statSync(path.join(__dirname, f)).mtimeMs)); } catch { /* ignore */ }
   }
   return max;
@@ -347,6 +345,10 @@ async function listClaudeSessions({ fresh = false, forceWsl = false } = {}) {
       });
     });
 
+    // mapLimit 平行 stat 完成順序不固定：排序後群組檔案順序才穩定，
+    // 否則 asmSig 會隨每次清單刷新而變動，造成未變動的分岔群組被整包重組並重推 SSE
+    out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+    for (const list of legacyMap.values()) list.sort();
     legacySubagentsBySession = legacyMap;
     claudeListCache = { at: Date.now(), list: out };
     return out;
@@ -773,6 +775,7 @@ function withSummaries(assembled, source) {
       summaryLayout: s.layout || 'list',
       summaryItems: Array.isArray(s.items) ? s.items : [],
       customPrompt: s.customPrompt || '',
+      summaryLinks: Array.isArray(s.links) ? s.links : [],
       updatedAt: s.updatedAt || null,
       ts: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
       lastTs: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
@@ -791,6 +794,7 @@ function withSummaries(assembled, source) {
       summaryLayout: turnObj.summaryLayout,
       summaryItems: turnObj.summaryItems,
       customPrompt: turnObj.customPrompt,
+      summaryLinks: turnObj.summaryLinks,
       updatedAt: turnObj.updatedAt,
       ts: turnObj.ts,
       lastTs: turnObj.lastTs,
@@ -808,79 +812,8 @@ function withSummaries(assembled, source) {
   return { ...assembled, turns, out };
 }
 
-// 將群組內的跨節點「定案總結（synthesis）」非破壞性地附加至組裝好的樹狀結構
-function withMemories(assembled, groupKey, source) {
-  if (!assembled || !assembled.turns || !groupKey) return assembled;
-  const list = memories.listSynthesesForTurns(groupKey, assembled.turns);
-  if (!list.length) return assembled;
-  const turns = new Map(assembled.turns);
-  const out = assembled.out.slice();
-  const activeById = new Map();
-  for (const n of out) activeById.set(n.id, !!n.active);
-  for (const s of list) {
-    const parentTurn = turns.get(s.parent);
-    if (!parentTurn) continue;
-    const nodeId = s.id;
-    const parentActive = activeById.has(s.parent) ? activeById.get(s.parent) : true;
-    const turnObj = {
-      id: nodeId,
-      parent: s.parent,
-      kind: 'synthesis',
-      text: s.title,
-      synthesisSource: s.source || source || 'claude',
-      synthesisSlotId: s.slotId || '',
-      synthesisSlotName: s.slotName || '',
-      synthesisStatus: s.status || 'ready',
-      synthesisError: s.error || '',
-      synthesisOverview: s.overview || '',
-      synthesisPoints: Array.isArray(s.points) ? s.points : [],
-      synthesisQuestions: Array.isArray(s.openQuestions) ? s.openQuestions : [],
-      sourceTurnIds: Array.isArray(s.sourceTurnIds) ? s.sourceTurnIds : [],
-      sourceEntries: Array.isArray(s.sourceEntries) ? s.sourceEntries : [],
-      customPrompt: s.customPrompt || '',
-      createdAt: s.createdAt || s.updatedAt || null,
-      updatedAt: s.updatedAt || null,
-      ts: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
-      lastTs: s.updatedAt || parentTurn.lastTs || parentTurn.ts || null,
-      images: [],
-      items: [],
-    };
-    turns.set(nodeId, turnObj);
-    out.push({
-      id: nodeId,
-      parent: s.parent,
-      kind: 'synthesis',
-      text: s.title,
-      synthesisSource: turnObj.synthesisSource,
-      synthesisSlotId: turnObj.synthesisSlotId,
-      synthesisSlotName: turnObj.synthesisSlotName,
-      synthesisStatus: turnObj.synthesisStatus,
-      synthesisError: turnObj.synthesisError,
-      synthesisOverview: turnObj.synthesisOverview,
-      synthesisPoints: turnObj.synthesisPoints,
-      synthesisQuestions: turnObj.synthesisQuestions,
-      sourceTurnIds: turnObj.sourceTurnIds,
-      customPrompt: turnObj.customPrompt,
-      createdAt: turnObj.createdAt,
-      updatedAt: turnObj.updatedAt,
-      ts: turnObj.ts,
-      lastTs: turnObj.lastTs,
-      reply: '',
-      tools: 0,
-      errors: turnObj.synthesisStatus === 'error' ? 1 : 0,
-      interrupted: false,
-      images: 0,
-      toolNames: [],
-      active: parentActive,
-      current: false,
-      leaves: [],
-    });
-  }
-  return { ...assembled, turns, out };
-}
-
 function withOverlays(assembled, groupKey, source) {
-  return withMemories(withSummaries(assembled, source), groupKey, source);
+  return withSummaries(assembled, source);
 }
 
 async function buildGroup(key, { includePayload = true, refreshFiles = includePayload } = {}) {
@@ -914,7 +847,7 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
       const a = withOverlays(rawA, key, 'agy');
       return { source: 'agy', a, sts: [s], isActive };
     }
-    const sig = `agy|${s.version}|${s.mtimeMs}|${s.title}|${diagSig}|${artSig}|${summaries.rev()}|${memories.rev()}|${knowledge.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
+    const sig = `agy|${s.version}|${s.mtimeMs}|${s.title}|${diagSig}|${artSig}|${summaries.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
     const cached = lruGet(groupPayloadCache, key);
     if (cached && cached.sig === sig) {
       return { source: 'agy', a: cached.a, sts: [s], sig, isActive, payload: cached.payload, json: cached.json };
@@ -926,8 +859,6 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
       sessions: [{ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: a.title }],
       latestSession: s.id,
       status,
-      memory: memories.getGroupState(key),
-      knowledge: knowledge.getGroupState(key),
       turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
     };
     const jsonStr = JSON.stringify(payload);
@@ -972,7 +903,7 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
     const a = withOverlays(rawA, key, 'claude');
     return { source: 'claude', a, sts, isActive };
   }
-  const sig = `claude|${asmSig}|${diagSig}|${artSig}|${summaries.rev()}|${memories.rev()}|${knowledge.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
+  const sig = `claude|${asmSig}|${diagSig}|${artSig}|${summaries.rev()}|${annotations.rev()}|${titleRev}|${statusSignature(status, ids)}`;
   const cached = lruGet(groupPayloadCache, key);
   if (cached && cached.sig === sig) {
     return { source: 'claude', a: cached.a, sts, sig, isActive, payload: cached.payload, json: cached.json };
@@ -984,8 +915,6 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
     sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
     latestSession: a.latest ? a.latest.id : null,
     status,
-    memory: memories.getGroupState(key),
-    knowledge: knowledge.getGroupState(key),
     turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
   };
   const jsonStr = JSON.stringify(payload);
@@ -1390,16 +1319,11 @@ async function handleAction(req, res, action, key) {
         turns: a.turns,
         turnId,
       });
-      // 清除被刪除節點對應的暫存記憶、標註與 AI 摘要
-      let removedMemories = 0;
-      let removedSyntheses = 0;
+      // 清除被刪除節點對應的標註、AI 摘要與指向它們的摘要載入連結
       let removedAnnotations = 0;
       let removedSummaries = 0;
+      summaries.removeLinksToTurns(pruned.deletedTurnIds);
       if (cleanMeta) {
-        const memClean = memories.removeEntriesByTurns(key, pruned.deletedTurnIds);
-        removedMemories = memClean.removedEntries;
-        removedSyntheses = memClean.removedSyntheses;
-        knowledge.removeLinksByTurns(key, pruned.deletedTurnIds);
         removedAnnotations = annotations.removeNodes(pruned.deletedTurnIds);
         for (const tid of pruned.deletedTurnIds) {
           if (summaries.remove(tid)) removedSummaries++;
@@ -1436,11 +1360,8 @@ async function handleAction(req, res, action, key) {
         rewrittenSessions: pruned.rewrittenSessions,
         closedTerms,
         restartedTerms,
-        removedMemories,
-        removedSyntheses,
         removedAnnotations,
         removedSummaries,
-        memory: memories.getGroupState(key),
       });
     }
     if (action === 'rename') return json(res, 200, { ok: true, ...(await renameGroup(key, body)) });
@@ -1450,7 +1371,7 @@ async function handleAction(req, res, action, key) {
       const { source, a, sts } = await buildGroup(key, { includePayload: false });
       const target = a.turns.get(turnId);
       if (!target) throw Object.assign(new Error('找不到要摘要的對話節點'), { code: 404 });
-      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
+      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary') {
         throw Object.assign(new Error('只能對對話回合節點生成 AI 摘要'), { code: 400 });
       }
       const detail = turnDetail(a.turns, turnId);
@@ -1487,210 +1408,23 @@ async function handleAction(req, res, action, key) {
         notifyGroupStreams(key);
         return json(res, 200, { ok: true, removed });
       }
+      if (body && (body.link || body.unlink)) {
+        const targetId = String(body.link || body.unlink || '').trim();
+        const { a } = await buildGroup(key, { includePayload: false });
+        const tgt = a.turns.get(targetId);
+        if (!tgt || tgt.kind === 'root' || tgt.kind === 'summary' || tgt.kind === 'diagram' || tgt.kind === 'artifact' || tgt.kind === 'subagent') {
+          throw Object.assign(new Error('只能把摘要載入到對話回合節點'), { code: 400 });
+        }
+        const out = summaries.setLink(turnId, targetId, { unlink: !body.link });
+        groupPayloadCache.delete(key);
+        notifyGroupStreams(key);
+        return json(res, 200, { ok: true, changed: out.changed, summary: out.rec });
+      }
       const source = key.startsWith('agy-') ? 'agy' : 'claude';
       const summary = summaries.setManual(turnId, body || {}, { groupKey: key, source });
       groupPayloadCache.delete(key);
       notifyGroupStreams(key);
       return json(res, 200, { ok: true, summary });
-    }
-    if (action === 'memory' || action === 'memory-global') {
-      const op = String((body && body.op) || '').trim();
-      let result = null;
-      let crossSessionChanged = true;
-      if (op === 'slot-create') {
-        result = memories.createSlot({ name: body && body.name, activate: body ? body.activate !== false : true });
-      } else if (op === 'slot-rename') {
-        result = memories.renameSlot((body && (body.id || body.slotId)) || '', body && body.name);
-      } else if (op === 'slot-delete') {
-        result = memories.deleteSlot((body && (body.id || body.slotId)) || '');
-      } else if (op === 'slot-activate') {
-        result = memories.setActiveSlot((body && (body.id || body.slotId)) || '');
-      } else if (op === 'add') {
-        result = memories.addEntry(key || (body && body.groupKey) || '', body || {});
-      } else if (op === 'update') {
-        result = memories.updateEntry(key || '', body && body.id, body || {});
-      } else if (op === 'move') {
-        result = memories.moveEntry(body && body.id, body && body.targetSlotId, {
-          fromSlotId: (body && body.slotId) || '',
-          newSlotName: (body && body.newSlotName) || '',
-          activate: !!(body && body.activate),
-        });
-      } else if (op === 'delete') {
-        result = memories.removeEntry(key || '', body && body.id, (body && body.slotId) || '');
-      } else if (op === 'clear') {
-        result = memories.clearWorking(key || '', (body && body.slotId) || '');
-      } else if (op === 'update-synthesis' && key) {
-        result = memories.updateSynthesis(key, body && body.id, body || {});
-        crossSessionChanged = false;
-      } else if (op === 'delete-synthesis' && key) {
-        result = memories.removeSynthesis(key, body && body.id);
-        crossSessionChanged = false;
-      } else {
-        throw Object.assign(new Error('不支援的暫存記憶操作'), { code: 400 });
-      }
-      if (crossSessionChanged) {
-        groupPayloadCache.clear();
-        notifyGroupStreams();
-      } else if (key) {
-        groupPayloadCache.delete(key);
-        notifyGroupStreams(key);
-      }
-      const memory = key ? memories.getGroupState(key) : memories.getGlobalState();
-      return json(res, 200, { ok: true, result, memory });
-    }
-    if (action === 'knowledge' || action === 'knowledge-global') {
-      const op = String((body && body.op) || '').trim();
-      const targetGroup = key || (body && body.groupKey) || '';
-      let result = null;
-      if (op === 'add') {
-        result = knowledge.addCard({ ...(body || {}), groupKey: targetGroup });
-      } else if (op === 'update') {
-        result = knowledge.updateCard(body && body.id, body || {});
-      } else if (op === 'refresh') {
-        result = knowledge.refreshCard(body && body.id);
-      } else if (op === 'delete') {
-        result = knowledge.deleteCard(body && body.id);
-      } else if (op === 'pin') {
-        result = knowledge.pinCard(targetGroup, body && body.id);
-      } else if (op === 'unpin') {
-        result = knowledge.unpinCard(targetGroup, body && body.id);
-      } else if (op === 'link') {
-        result = knowledge.linkCard(targetGroup, body && body.id, body && body.turnId);
-      } else if (op === 'unlink') {
-        result = knowledge.unlinkCard(targetGroup, body && body.id, body && body.turnId);
-      } else {
-        throw Object.assign(new Error('不支援的知識卡操作'), { code: 400 });
-      }
-      groupPayloadCache.clear();
-      notifyGroupStreams();
-      const stateOut = targetGroup ? knowledge.getGroupState(targetGroup) : knowledge.getGlobalState();
-      return json(res, 200, { ok: true, result, knowledge: stateOut });
-    }
-    if (action === 'memory-extract') {
-      const turnId = String((body && body.turnId) || '').trim();
-      const customPrompt = String((body && body.customPrompt) || '').trim();
-      const slotId = String((body && body.slotId) || '').trim();
-      const newSlotName = String((body && body.newSlotName) || '').trim();
-      const activate = body && body.activate !== undefined ? !!body.activate : true;
-      const { source, a, sts } = await buildGroup(key, { includePayload: false });
-      const target = a.turns.get(turnId);
-      if (!target) throw Object.assign(new Error('找不到要擷取暫存重點的對話節點'), { code: 404 });
-      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
-        throw Object.assign(new Error('只能從對話回合節點擷取重點至暫存記憶區'), { code: 400 });
-      }
-      const detail = turnDetail(a.turns, turnId);
-      const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
-      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
-      const branchDetails = branchIds.length > 1
-        ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
-        : null;
-      const ann = annotations.get(turnId);
-      const turnLabel = (ann && ann.title) || target.text || '';
-      const groupTitle = (a && a.title) || '';
-      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
-      const cwd = (latestSt && latestSt.launchCwd) || '';
-      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
-      const entries = await memories.extractFromTurn({
-        groupKey: key,
-        groupTitle,
-        slotId,
-        newSlotName,
-        activate,
-        turnId,
-        turnLabel,
-        source,
-        detail,
-        branchDetails,
-        customPrompt,
-        cwd,
-        wslDistro,
-        onStateChange: () => {
-          groupPayloadCache.clear();
-          notifyGroupStreams();
-        },
-      });
-      return json(res, 200, { ok: true, entries, scope, turnCount: branchDetails ? branchDetails.length : 1, memory: memories.getGroupState(key) });
-    }
-    if (action === 'digest') {
-      // 「AI 整理」：一次 AI 呼叫產出畫布摘要圖卡，並（預設）同時收入暫存記憶區。
-      const turnId = String((body && body.turnId) || '').trim();
-      const customPrompt = String((body && body.customPrompt) || '').trim();
-      const withMemory = !(body && body.memory === false);
-      const slotId = String((body && body.slotId) || '').trim();
-      const newSlotName = String((body && body.newSlotName) || '').trim();
-      const activate = body && body.activate !== undefined ? !!body.activate : true;
-      const { source, a, sts } = await buildGroup(key, { includePayload: false });
-      const target = a.turns.get(turnId);
-      if (!target) throw Object.assign(new Error('找不到要整理的對話節點'), { code: 404 });
-      if (target.kind === 'root' || target.kind === 'diagram' || target.kind === 'artifact' || target.kind === 'summary' || target.kind === 'synthesis') {
-        throw Object.assign(new Error('只能對對話回合節點執行 AI 整理'), { code: 400 });
-      }
-      const detail = turnDetail(a.turns, turnId);
-      const scope = (body && body.scope === 'turn') ? 'turn' : 'branch';
-      const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId) : [turnId];
-      const branchDetails = branchIds.length > 1
-        ? branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean)
-        : null;
-      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
-      const cwd = (latestSt && latestSt.launchCwd) || '';
-      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
-      const turnCount = branchDetails ? branchDetails.length : 1;
-      if (!withMemory) {
-        const summary = await summaries.generate({
-          parentTurnId: turnId, groupKey: key, source, detail, branchDetails, customPrompt, cwd, wslDistro,
-          onStateChange: () => {
-            groupPayloadCache.delete(key);
-            notifyGroupStreams(key);
-          },
-        });
-        return json(res, 200, { ok: true, summary, entries: [], scope, turnCount });
-      }
-      const ann = annotations.get(turnId);
-      const out = await memories.digestTurn({
-        groupKey: key,
-        groupTitle: (a && a.title) || '',
-        slotId,
-        newSlotName,
-        activate,
-        turnId,
-        turnLabel: (ann && ann.title) || target.text || '',
-        source,
-        detail,
-        branchDetails,
-        customPrompt,
-        cwd,
-        wslDistro,
-        onStateChange: () => {
-          groupPayloadCache.clear();
-          notifyGroupStreams();
-        },
-      });
-      return json(res, 200, { ok: true, summary: out.summary, entries: out.entries, slotId: out.slotId, slotName: out.slotName, scope, turnCount, memory: memories.getGroupState(key) });
-    }
-    if (action === 'memory-synthesize') {
-      const anchorTurnId = String((body && body.anchorTurnId) || '').trim();
-      const synthesisId = String((body && body.synthesisId) || '').trim();
-      const slotId = String((body && body.slotId) || '').trim();
-      const customPrompt = String((body && body.customPrompt) || '').trim();
-      const { source, a, sts } = await buildGroup(key, { includePayload: false });
-      const latestSt = (a && a.latest) || (sts && sts[0]) || null;
-      const cwd = (latestSt && latestSt.launchCwd) || '';
-      const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
-      const synthesis = await memories.synthesize({
-        groupKey: key,
-        slotId,
-        source,
-        anchorTurnId,
-        synthesisId,
-        customPrompt,
-        cwd,
-        wslDistro,
-        onStateChange: () => {
-          groupPayloadCache.delete(key);
-          notifyGroupStreams(key);
-        },
-      });
-      return json(res, 200, { ok: true, synthesis, memory: memories.getGroupState(key) });
     }
     if (action === 'group-meta') {
       const overrideNative = body && body.archived === false && key.startsWith('agy-') && agyArchivedSet.has(key.slice(4));
@@ -1970,27 +1704,6 @@ const server = http.createServer(async (req, res) => {
     }
     if (VENDOR[p]) return serveFile(res, VENDOR[p].file, VENDOR[p].type);
     if (p === '/api/annotate') return await handleAction(req, res, 'annotate');
-    if (p === '/api/memory') {
-      if (req.method === 'GET') return json(res, 200, memories.getGlobalState());
-      return await handleAction(req, res, 'memory-global');
-    }
-    if (p === '/api/knowledge') {
-      if (req.method === 'GET') {
-        const g = url.searchParams.get('group') || '';
-        return json(res, 200, g ? knowledge.getGroupState(g) : knowledge.getGlobalState());
-      }
-      return await handleAction(req, res, 'knowledge-global');
-    }
-    if (p === '/api/knowledge/detail') {
-      if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
-      const cardId = url.searchParams.get('id') || '';
-      const relFile = url.searchParams.get('file') || '';
-      try {
-        return json(res, 200, knowledge.readDetail(cardId, { relFile }));
-      } catch (err) {
-        return json(res, err.code || 500, { error: err.message });
-      }
-    }
     if (p === '/api/terminals/new') return await handleAction(req, res, 'term-new');
     if (p === '/api/terminals/close-idle') return await handleAction(req, res, 'term-close-idle');
     if (p === '/api/terminals/auto-hibernate') return await handleAction(req, res, 'term-auto-hibernate');
@@ -2044,7 +1757,7 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|memory|memory-extract|memory-synthesize|digest|knowledge|delete-turn)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|delete-turn)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
@@ -2054,11 +1767,6 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'meta') return await handleAction(req, res, 'group-meta', key);
       if (m[2] === 'summarize') return await handleAction(req, res, 'summarize', key);
       if (m[2] === 'summary') return await handleAction(req, res, 'summary', key);
-      if (m[2] === 'memory') return await handleAction(req, res, 'memory', key);
-      if (m[2] === 'memory-extract') return await handleAction(req, res, 'memory-extract', key);
-      if (m[2] === 'memory-synthesize') return await handleAction(req, res, 'memory-synthesize', key);
-      if (m[2] === 'digest') return await handleAction(req, res, 'digest', key);
-      if (m[2] === 'knowledge') return await handleAction(req, res, 'knowledge', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       if (m[2] === 'artifact') {
         if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
