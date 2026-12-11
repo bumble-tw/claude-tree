@@ -1642,9 +1642,11 @@ function renderPinBar() {
     + pins.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${t.active ? 1 : 0}:${colorOf(t.id)}`).join('|');
   if (sig === lastPinBarSig) return;
   lastPinBarSig = sig;
+  // 空狀態只有說明文字、沒有可聚焦元素：不可捲動（否則鍵盤無法捲動，違反 WCAG scrollable-region-focusable）
+  list.classList.toggle('is-empty', !pins.length);
   if (!pins.length) {
     list.innerHTML = state.tree
-      ? `<span class="pin-empty">尚無書籤 · 在節點卡片按 ${ico('bookmark', 'ico-xs')} 加入書籤後，可在此一鍵跳回</span>`
+      ? `<span class="pin-empty" title="尚無書籤 · 在節點卡片按書籤鈕加入書籤後，可在此一鍵跳回">尚無書籤 · 在節點卡片按 ${ico('bookmark', 'ico-xs')} 加入書籤後，可在此一鍵跳回</span>`
       : '';
     return;
   }

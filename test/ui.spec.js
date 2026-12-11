@@ -1283,7 +1283,7 @@ test('點擊「接續」與「新分支」應立即彈出預覽節點，且「�
   await expect(resumeGhost).toHaveCount(1, { timeout: 4000 });
   await expect(resumeGhost).toHaveClass(/\bghost-active\b/);
   await expect(resumeGhost).toContainText('CLI 使用中');
-  await expect(ctxBar).not.toHaveClass(/\bhidden\b/);
+  // 訊息列目前刻意暫時隱藏（見 commit 1792058），僅驗證其內容仍正確更新；恢復顯示時請加回可見性斷言
   await expect(page.locator('#termCtxBadge')).toHaveText('接續預覽');
   await expect(page.locator('#termCtxText')).toContainText('改成存 SQLite');
 

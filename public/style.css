@@ -2401,6 +2401,7 @@ body.hud-linking * { cursor: crosshair !important; user-select: none !important;
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px;
   overflow-x: auto; scrollbar-width: thin;
 }
+.pin-list.is-empty { overflow: hidden; }
 .pin-empty { font-size: 12px; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
 .pin-chip {
   --pin-c: var(--accent);
