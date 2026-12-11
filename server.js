@@ -16,6 +16,7 @@ const terminal = require('./lib/terminal');
 const { coldCheck, coldMessage, precompactMessage, postCompactMessage, compactThresholdOf, postCompactTurnOf, PRECOMPACT_WARN_RATIO } = require('./lib/cost-guard');
 const annotations = require('./lib/annotations');
 const skills = require('./lib/skills');
+const skillDraft = require('./lib/skill-draft');
 const wsl = require('./lib/wsl');
 const archify = require('./lib/archify');
 const artifacts = require('./lib/artifacts');
@@ -546,6 +547,57 @@ async function listAgySessions({ fresh = false, forceWsl = false } = {}) {
   if (!fresh) agyListInFlight = task;
   try { return await task; }
   finally { if (agyListInFlight === task) agyListInFlight = null; }
+}
+
+// 「存成技能」共用：目標回合（從產出物節點進入時改用產生它的回合）、支線回合內容與支線上的產出物
+async function skillBranchContext(key, body) {
+  const { source, a, sts } = await buildGroup(key, { includePayload: false });
+  let turnId = String(body.turnId || '').trim();
+  let preselect = '';
+  let target = a.turns.get(turnId);
+  if (target && target.kind === 'artifact') {
+    preselect = target.id;
+    turnId = target.parent;
+    // 產出檔案之後常有修正（例如「改成 inline style」）：沿著沒有分岔的後續對話回合往下延伸，把修正一起讀進來
+    const isConvKind = (t) => !!(t && (t.kind === 'prompt' || t.kind === 'command' || t.kind === 'compact'));
+    for (let i = 0; i < 30; i++) {
+      const kids = [...a.turns.values()].filter(t => isConvKind(t) && t.parent === turnId);
+      if (kids.length !== 1) break;
+      turnId = kids[0].id;
+    }
+    target = a.turns.get(turnId);
+  }
+  if (!target || !(target.kind === 'prompt' || target.kind === 'command' || target.kind === 'compact')) {
+    throw Object.assign(new Error('只能從對話回合或其產出物存成技能'), { code: 400 });
+  }
+  const scope = body.scope === 'turn' ? 'turn' : 'branch';
+  const forkedIds = new Set((a.out || []).filter(t => t && t.forkedBranch).map(t => t.id));
+  const branchIds = scope === 'branch' ? summaries.collectBranchTurnIds(a.turns, turnId, { forkedIds }) : [turnId];
+  const details = branchIds.map(bid => turnDetail(a.turns, bid, { includeChildren: false })).filter(Boolean);
+  const targetDetail = turnDetail(a.turns, turnId, { includeChildren: false });
+  const inBranch = new Set(branchIds);
+  // 樣本檔名在 draft 與 create 兩次呼叫間必須一致：依同樣順序對全部產出物命名
+  const used = new Set();
+  const arts = [...a.turns.values()]
+    .filter(t => t && t.kind === 'artifact' && inBranch.has(t.parent) && t.filePath && t.exists !== false)
+    .sort((x, y) => String(x.ts || '').localeCompare(String(y.ts || '')))
+    .map(t => ({
+      id: t.id,
+      title: t.title || '',
+      displayPath: t.displayPath || t.filePath,
+      type: t.artifactType === 'html' ? 'html' : 'md',
+      filePath: t.filePath,
+      as: skillDraft.sampleFileName(t.filePath, used),
+      checked: preselect ? t.id === preselect : true,
+    }));
+  const latestSt = (a && a.latest) || (sts && sts[0]) || null;
+  const cwd = (latestSt && latestSt.launchCwd) || '';
+  const wslDistro = (latestSt && latestSt.file) ? wsl.detectWslDistroFromPath(latestSt.file) : '';
+  let projectRoot = '';
+  if (cwd && !wslDistro) {
+    try { if (fs.statSync(cwd).isDirectory()) projectRoot = path.join(cwd, '.claude', 'skills'); } catch { /* 目錄不存在 */ }
+  }
+  return { source, turnId, scope, details, targetDetail, arts, cwd, wslDistro, projectRoot };
 }
 
 async function listGroups(sourceFilter = '') {
@@ -1542,6 +1594,54 @@ async function handleAction(req, res, action, key) {
       notifyGroupStreams(key);
       return json(res, 200, { ok: true, changed: r.changed, ann: r.ann });
     }
+    if (action === 'skill-draft' || action === 'skill-create') {
+      // 「存成技能」：draft＝以 AI 起草 SKILL.md；create＝使用者確認後寫入（見 docs/skills-design.md 第二階段）
+      const ctx = await skillBranchContext(key, body || {});
+      if (action === 'skill-draft') {
+        const draftSamples = ctx.arts.filter(t => t.checked)
+          .map(t => ({ as: t.as, type: t.type, preview: skillDraft.readSamplePreview(t.filePath) }))
+          .filter(s => s.preview != null);
+        const prompt = skillDraft.buildDraftPrompt({
+          details: ctx.details,
+          hint: String((body && body.hint) || ''),
+          samples: draftSamples,
+          existingNames: skills.list().map(s => s.name),
+        });
+        const out = process.env.SESSION_MIND_SUMMARY_MOCK === '1'
+          ? skillDraft.mockDraft({ hint: String((body && body.hint) || ''), samples: draftSamples })
+          : await summaries.spawnStructuredCli({
+            source: ctx.source, prompt, cwd: ctx.cwd, wslDistro: ctx.wslDistro,
+            schema: skillDraft.DRAFT_JSON_SCHEMA,
+            parse: (stdout) => skillDraft.parseDraftOutput(stdout, summaries.tryParseJsonObject),
+            label: '技能起草', model: skillDraft.DRAFT_MODEL, timeoutMs: skillDraft.DRAFT_TIMEOUT_MS,
+          });
+        return json(res, 200, {
+          ok: true,
+          turnId: ctx.turnId,
+          turnCount: ctx.details.length,
+          draft: out.data,
+          samples: ctx.arts.map(({ filePath, ...rest }) => rest),
+          replyAvailable: !!skillDraft.finalReplyText(ctx.targetDetail),
+          locations: { personal: skills.personalDir(), project: ctx.projectRoot },
+          model: ctx.source === 'claude' ? skillDraft.DRAFT_MODEL : 'agy',
+        });
+      }
+      const wanted = new Set((Array.isArray(body && body.sampleIds) ? body.sampleIds : []).map(String));
+      const location = body && body.location === 'project' ? 'project' : 'personal';
+      if (location === 'project' && !ctx.projectRoot) throw Object.assign(new Error('找不到這個對話的專案目錄（WSL 或未知目錄的對話請存到個人技能）'), { code: 400 });
+      const created = skillDraft.createSkill({
+        name: String((body && body.name) || '').trim(),
+        description: String((body && body.description) || ''),
+        argumentHint: String((body && body.argumentHint) || '').trim().slice(0, skillDraft.LIMITS.argumentHint),
+        manualOnly: !!(body && body.manualOnly),
+        body: String((body && body.body) || ''),
+        samples: ctx.arts.filter(t => wanted.has(t.id)).map(t => ({ filePath: t.filePath, as: t.as })),
+        replyText: body && body.includeReply ? skillDraft.finalReplyText(ctx.targetDetail) : '',
+        rootDir: location === 'project' ? ctx.projectRoot : skills.personalDir(),
+        source: { groupKey: key, turnId: ctx.turnId, location },
+      });
+      return json(res, 200, { ok: true, location, ...created });
+    }
     if (action === 'group-meta') {
       const overrideNative = body && body.archived === false && key.startsWith('agy-') && agyArchivedSet.has(key.slice(4));
       const meta = annotations.setGroup(key, { ...(body || {}), overrideNative });
@@ -1897,7 +1997,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/skills') {
       if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
-      return json(res, 200, { dir: skills.personalDir(), skills: skills.list() });
+      // 附上技能來源（由「存成技能」建立者），供技能卡跳回原節點
+      return json(res, 200, { dir: skills.personalDir(), skills: skills.list().map(s => ({ ...s, source: skillDraft.sourceOf(s.name) })) });
     }
     if (p === '/api/skills/content') {
       // agy 尚未連結 skill 目錄時，接續會把 SKILL.md 本文嵌入貼上的文字
@@ -1984,7 +2085,7 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|conclusion|skill|delete-turn)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|conclusion|skill|skill-draft|skill-create|delete-turn)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
@@ -1996,6 +2097,8 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'summary') return await handleAction(req, res, 'summary', key);
       if (m[2] === 'conclusion') return await handleAction(req, res, 'conclusion', key);
       if (m[2] === 'skill') return await handleAction(req, res, 'skill', key);
+      if (m[2] === 'skill-draft') return await handleAction(req, res, 'skill-draft', key);
+      if (m[2] === 'skill-create') return await handleAction(req, res, 'skill-create', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       if (m[2] === 'artifact') {
         if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });

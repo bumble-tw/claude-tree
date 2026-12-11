@@ -3434,6 +3434,7 @@ async function selectTurn(id, { ensure = true, keepEdgeJump = false } = {}) {
   $('detailBranchBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canBranch);
   $('detailDeleteTurnBtn').classList.toggle('hidden', id === 'root' || isSideOnly || !canDeleteTurn(id));
   $('detailMemGroup').classList.toggle('hidden', id === 'root' || isSideOnly);
+  $('detailSkillBtn').classList.toggle('hidden', id === 'root' || (isSideOnly && !isArt));
   setDetailMoreOpen(false);
   renderTermContextBar();
   if (ensure && el && !isNarrow()) ensureVisible(el);
@@ -3572,6 +3573,7 @@ async function loadDetail(id, scrollTop) {
       <div class="detail-diag-acts">
         <button type="button" class="mini primary-soft btn-ico" data-art-copy-rich="${esc(d.id)}" title="複製渲染後富文本（可直接貼進 Gmail / Outlook 寄信）">${ico('mail', 'ico-xs')}<span>複製寄信用</span></button>
         <button type="button" class="mini btn-ico" data-art-copy-raw="${esc(d.id)}" title="複製原始 ${typeLabel} 程式碼">${ico('copy', 'ico-xs')}<span>複製 ${typeLabel}</span></button>
+        <button type="button" class="mini btn-ico" data-art-save-skill="${esc(d.id)}" title="存成樣本技能：以這份檔案為樣本，讓 AI 起草可重複使用的技能（SKILL.md）">${ico('zap', 'ico-xs')}<span>存成樣本技能</span></button>
         <button type="button" class="mini btn-ico" data-art-expand="${esc(d.id)}" title="全螢幕檢視">${ico('maximize-2', 'ico-xs')}<span>全螢幕</span></button>
         <button type="button" class="mini btn-ico" data-art-refresh="${esc(d.id)}" title="重新載入最新檔案">${ico('rotate-cw', 'ico-xs')}<span>重載</span></button>
         ${isHtml ? `<a class="diag-link-btn" href="${esc(openSrc)}" target="_blank" rel="noopener noreferrer" title="在新分頁開啟原始 HTML">${ico('external-link', 'ico-xs')}<span>新分頁</span></a>` : ''}
@@ -4388,6 +4390,11 @@ $('detailBody').addEventListener('click', async (e) => {
     openArtifactModal(artExpandBtn.dataset.artExpand);
     return;
   }
+  const artSaveSkill = e.target.closest('[data-art-save-skill]');
+  if (artSaveSkill) {
+    openSkillSaveMenu(artSaveSkill, artSaveSkill.dataset.artSaveSkill);
+    return;
+  }
   const artCopyRich = e.target.closest('[data-art-copy-rich]');
   if (artCopyRich) {
     await copyArtifactContent(artCopyRich.dataset.artCopyRich, 'rich');
@@ -4917,6 +4924,7 @@ function renderConclDrawer() {
     if (s.fork) notes.push('以分支子代理執行（context: fork），組合時會排在最後');
     if (!s.modelInvocable) notes.push('只能手動呼叫（Claude 不會自動觸發）');
     if (s.hasFiles) notes.push('含附件檔');
+    if (s.source) notes.push(s.source.groupKey === (state.current && state.current.key) ? '點擊可跳回來源節點' : '由其他對話存成');
     const tip = `/${s.name}${s.argumentHint ? ' ' + s.argumentHint : ''}\n${s.description || '（沒有描述）'}${notes.length ? '\n\n' + notes.join('；') : ''}`;
     const cloneAttr = clone ? ' aria-hidden="true" data-concl-clone="1"' : '';
     const tab = clone ? ' tabindex="-1"' : '';
@@ -5069,7 +5077,14 @@ $('conclList').addEventListener('click', (e) => {
   const info = e.target.closest('[data-skill-info]');
   if (info) {
     const s = skillState.byName.get(info.dataset.skillInfo);
-    if (s) toast(`/${s.name}：${(s.description || '（沒有描述）').slice(0, 160)}　· 按住右側連結埠拖到對話節點即可套用`, 5200);
+    if (!s) return;
+    const src = s.source;
+    if (src && state.current && src.groupKey === state.current.key && findTurn(src.turnId)) {
+      jumpToPinned(src.turnId);
+      toast(`已跳到 /${s.name} 的來源節點`, 2000);
+      return;
+    }
+    toast(`/${s.name}：${(s.description || '（沒有描述）').slice(0, 160)}${src ? '　· 來源在其他對話' : ''}　· 按住右側連結埠拖到對話節點即可套用`, 5200);
     return;
   }
   const go = e.target.closest('[data-concl-go]');
@@ -5242,6 +5257,192 @@ document.addEventListener('mousedown', (e) => {
   closeDigestMenu();
 });
 window.addEventListener('resize', closeDigestMenu);
+
+// ---------- 存成技能（第二階段）：小選單輸入一句說明 → AI 起草 → 確認畫面 → 寫入 SKILL.md ----------
+let skillSaveState = null; // { turnId, scope }
+let skillDraftReq = 0;     // 起草請求序號：取消或重開後，忽略較早請求的結果
+let skillDraftCtx = null;  // 目前確認畫面對應的 { turnId, scope }
+
+// 從產出物進入時：回到產生它的回合，再沿著沒有分岔的後續回合往下（與伺服器 skillBranchContext 一致）
+function skillBaseTurnId(id) {
+  const t = findTurn(id);
+  if (!(t && t.kind === 'artifact' && t.parent) || !state.tree) return id;
+  let cur = t.parent;
+  for (let i = 0; i < 30; i++) {
+    const kids = state.tree.turns.filter(x => isConvTurn(x) && x.parent === cur);
+    if (kids.length !== 1) break;
+    cur = kids[0].id;
+  }
+  return cur;
+}
+function closeSkillSaveMenu() {
+  skillSaveState = null;
+  $('skillSaveMenu').classList.add('hidden');
+}
+function syncSkillScopeBtns() {
+  $('skillScopeBar').querySelectorAll('[data-skill-scope]').forEach((el) => {
+    const on = !!skillSaveState && el.dataset.skillScope === skillSaveState.scope;
+    el.classList.toggle('is-active', on);
+    el.setAttribute('aria-pressed', String(on));
+  });
+}
+function openSkillSaveMenu(anchorEl, turnId) {
+  const menu = $('skillSaveMenu');
+  if (!turnId || !state.current) return;
+  closeDigestMenu();
+  skillSaveState = { turnId, scope: 'branch' };
+  const segCount = countBranchSegmentTurns(skillBaseTurnId(turnId));
+  $('skillScopeBar').classList.toggle('hidden', segCount <= 1);
+  const brBtn = $('skillScopeBar').querySelector('[data-skill-scope="branch"]');
+  if (brBtn) brBtn.textContent = `整條支線 (${segCount} 回合)`;
+  syncSkillScopeBtns();
+  const t = findTurn(turnId);
+  $('skillHint').value = '';
+  $('skillHint').placeholder = (t && t.kind === 'artifact')
+    ? `例如：保存「${turnDisplayTitle(turnId, '這份文件').slice(0, 16)}」的版面與樣式，內容每次不同`
+    : '例如：保存信件的版面與樣式，內容每次不同／保存「只講進度、不分析細節」的做法';
+  menu.classList.remove('hidden');
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: 16, bottom: 60, right: 200, top: 20 };
+  const mw = menu.offsetWidth || 280;
+  const mh = menu.offsetHeight || 200;
+  let left = Math.max(10, Math.min(rect.left, window.innerWidth - mw - 10));
+  if (rect.left + mw > window.innerWidth - 10) left = Math.max(10, rect.right - mw);
+  let top = rect.bottom + 6;
+  if (top + mh > window.innerHeight - 10) top = Math.max(10, rect.top - mh - 6);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  setTimeout(() => $('skillHint').focus(), 0);
+}
+
+function setSkillDraftBusy(text) {
+  $('skillDraftLoading').classList.toggle('hidden', !text);
+  if (text) $('skillDraftLoadingText').textContent = text;
+  $('skillDraftFields').classList.toggle('hidden', !!text);
+  $('skillDraftSave').disabled = !!text;
+}
+function showSkillDraftError(msg) {
+  const el = $('skillDraftError');
+  el.textContent = msg || '';
+  el.classList.toggle('hidden', !msg);
+}
+
+async function runSkillDraft() {
+  if (!skillSaveState || !state.current) return;
+  const { turnId, scope } = skillSaveState;
+  const hint = $('skillHint').value.trim();
+  closeSkillSaveMenu();
+  const req = ++skillDraftReq;
+  skillDraftCtx = { turnId, scope };
+  const dlg = $('skillDraftDialog');
+  showSkillDraftError('');
+  $('skillDraftMeta').textContent = '';
+  setSkillDraftBusy('AI 正在閱讀對話並起草技能…（Sonnet 約需 30～90 秒，可以先做別的事）');
+  if (!dlg.open) dlg.showModal();
+  try {
+    const d = await post(groupUrl('skill-draft'), { turnId, scope, hint });
+    if (req !== skillDraftReq || !dlg.open) return; // 已取消或重新起草
+    fillSkillDraft(d);
+  } catch (err) {
+    if (req !== skillDraftReq || !dlg.open) return;
+    setSkillDraftBusy('');
+    $('skillDraftFields').classList.add('hidden');
+    $('skillDraftLoading').classList.remove('hidden');
+    $('skillDraftLoadingText').textContent = '起草失敗：' + err.message;
+    $('skillDraftSave').disabled = true;
+  }
+}
+
+function fillSkillDraft(d) {
+  const dr = d.draft || {};
+  skillDraftCtx = { turnId: d.turnId || (skillDraftCtx && skillDraftCtx.turnId), scope: (skillDraftCtx && skillDraftCtx.scope) || 'branch' };
+  $('skillName').value = dr.name || '';
+  $('skillDesc').value = dr.description || '';
+  $('skillArgHint').value = dr.argumentHint || '';
+  $('skillBody').value = dr.body || '';
+  $('skillManualOnly').checked = false;
+  const samples = Array.isArray(d.samples) ? d.samples : [];
+  const rows = samples.map(s => `<label class="skill-opt skill-sample"><input type="checkbox" data-skill-sample="${esc(s.id)}"${s.checked ? ' checked' : ''}>
+      <span class="art-badge ${s.type === 'html' ? 'html' : 'md'}">${s.type === 'html' ? 'HTML' : 'MD'}</span>
+      <span class="skill-sample-name" title="${esc(s.displayPath || '')}">${esc(s.title || s.displayPath || s.as)}</span>
+      <code>examples/${esc(s.as)}</code></label>`);
+  if (d.replyAvailable) {
+    rows.push(`<label class="skill-opt skill-sample"><input type="checkbox" id="skillIncludeReply"${samples.length ? '' : ' checked'}>
+      <span>把這個回合的 AI 回覆存成樣本</span><code>examples/sample-output.md</code></label>`);
+  }
+  $('skillSamples').innerHTML = rows.join('');
+  $('skillSamplesBox').classList.toggle('hidden', !rows.length);
+  const loc = d.locations || {};
+  $('skillLocPersonal').textContent = loc.personal || '~/.claude/skills';
+  $('skillLocProject').textContent = loc.project || '';
+  $('skillLocProjectWrap').classList.toggle('hidden', !loc.project);
+  document.querySelector('input[name="skillLoc"][value="personal"]').checked = true;
+  $('skillDraftMeta').textContent = `由 ${d.model === 'agy' ? 'Antigravity' : (d.model || 'AI')} 起草 · 讀取 ${d.turnCount || 1} 個回合 · 確認後才會寫入`;
+  setSkillDraftBusy('');
+  showSkillDraftError('');
+  $('skillName').focus();
+}
+
+async function saveSkillDraft() {
+  if (!skillDraftCtx || !state.current) return;
+  const name = $('skillName').value.trim().replace(/^\//, '');
+  if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(name)) { showSkillDraftError('名稱只能使用英文小寫、數字與連字號（2～48 字元）'); $('skillName').focus(); return; }
+  if (!$('skillDesc').value.trim()) { showSkillDraftError('請填寫描述：Claude 依描述判斷何時使用這個技能'); $('skillDesc').focus(); return; }
+  if (!$('skillBody').value.trim()) { showSkillDraftError('SKILL.md 本文不可為空'); $('skillBody').focus(); return; }
+  const location = (document.querySelector('input[name="skillLoc"]:checked') || {}).value || 'personal';
+  const sampleIds = [...$('skillSamples').querySelectorAll('[data-skill-sample]')].filter(el => el.checked).map(el => el.dataset.skillSample);
+  const includeReply = !!($('skillIncludeReply') && $('skillIncludeReply').checked);
+  $('skillDraftSave').disabled = true;
+  showSkillDraftError('');
+  try {
+    const r = await post(groupUrl('skill-create'), {
+      turnId: skillDraftCtx.turnId, scope: skillDraftCtx.scope,
+      name, description: $('skillDesc').value, argumentHint: $('skillArgHint').value,
+      body: $('skillBody').value, manualOnly: $('skillManualOnly').checked,
+      sampleIds, includeReply, location,
+    });
+    $('skillDraftDialog').close();
+    skillDraftCtx = null;
+    if (r.location === 'project') {
+      toast(`已建立專案技能 /${name}（${(r.files || []).length} 個檔案）。專案技能不會列在技能頁籤，請在終端機直接輸入 /${name}`, 5200);
+    } else {
+      await loadSkills({ force: true });
+      if (drawerTab !== 'skill') onDrawerTabClick('skill');
+      else if (!conclOpen) setConclDrawerOpen(true);
+      toast(`已建立技能 /${name}（${(r.files || []).length} 個檔案），已出現在技能頁籤，可直接拖到節點套用`, 4600);
+    }
+  } catch (err) {
+    showSkillDraftError(err.message);
+    $('skillDraftSave').disabled = false;
+  }
+}
+
+$('skillScopeBar').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-skill-scope]');
+  if (!btn || !skillSaveState) return;
+  skillSaveState.scope = btn.dataset.skillScope === 'turn' ? 'turn' : 'branch';
+  syncSkillScopeBtns();
+});
+$('skillSaveRunBtn').addEventListener('click', runSkillDraft);
+$('skillSaveCancelBtn').addEventListener('click', closeSkillSaveMenu);
+$('skillHint').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); closeSkillSaveMenu(); return; }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); runSkillDraft(); }
+});
+document.addEventListener('mousedown', (e) => {
+  if (!skillSaveState) return;
+  if (e.target.closest('#skillSaveMenu, #detailSkillBtn, [data-art-save-skill]')) return;
+  closeSkillSaveMenu();
+});
+window.addEventListener('resize', closeSkillSaveMenu);
+$('skillDraftCancel').addEventListener('click', () => { skillDraftReq++; skillDraftCtx = null; $('skillDraftDialog').close(); });
+$('skillDraftDialog').addEventListener('cancel', () => { skillDraftReq++; skillDraftCtx = null; });
+$('skillDraftSave').addEventListener('click', saveSkillDraft);
+$('skillName').addEventListener('input', () => showSkillDraftError(''));
+$('detailSkillBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  setDetailMoreOpen(false);
+  if (state.selected && state.selected !== 'root') openSkillSaveMenu($('detailMoreBtn'), state.selected);
+});
 
 // 滑過摘要節點時強調它的載入連線
 $('nodes').addEventListener('pointerover', (e) => {
