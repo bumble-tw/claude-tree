@@ -26,22 +26,29 @@
 - **Node.js 18+**（建議 LTS 版本）
 - 已安裝 **Claude Code CLI (`claude`)** 或 **Antigravity CLI (`agy`)** 其中之一（亦可單獨以「單純 CLI」模式使用）
 - 支援 **Windows**（含 WSL 自動偵測）、**macOS** 與 **Linux**
+  - Windows／macOS 使用 node-pty 預編譯檔，不需安裝編譯工具；Linux 需有 `python3`、`make`、`g++`（node-gyp 編譯用）
 
-### 1. 下載並安裝依賴
+### 1. 安裝（推薦）
 
 ```bash
-git clone https://github.com/bumble-tw/claude-tree.git
-cd claude-tree
-npm install     # 安裝 node-pty、xterm.js 等相依套件
+npm install -g session-mind
+session-mind --install-shortcut   # Windows：建立桌面與開始功能表捷徑，之後點圖示即可開啟
 ```
 
-### 2. 註冊全域指令（推薦）
+更新：`npm update -g session-mind`。
+
+### 2. 或從原始碼安裝
 
 ```bash
+git clone https://github.com/bumble-tw/session-mind.git
+cd session-mind
+npm install     # 安裝 node-pty、xterm.js 等相依套件
 npm link        # 註冊全域指令 session-mind（短別名 smind，亦相容 claude-tree）
 ```
 
-註冊完成後，在**任何目錄**直接輸入 `session-mind` 或 `smind` 即可啟動：
+### 啟動
+
+安裝後在**任何目錄**直接輸入 `session-mind` 或 `smind` 即可啟動：
 
 ```bash
 session-mind                        # 背景啟動伺服器（程式更新會自動重啟）並以獨立視窗開啟

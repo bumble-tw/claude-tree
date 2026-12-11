@@ -2,13 +2,42 @@
   "name": "session-mind",
   "version": "0.2.0",
   "description": "把 Claude Code 與 Antigravity CLI 對話投射成心智圖與分支樹，並內嵌原生互動式終端機接續或分岔對話",
-  "private": true,
+  "keywords": [
+    "claude-code",
+    "claude",
+    "antigravity",
+    "mind-map",
+    "session",
+    "branch",
+    "fork",
+    "terminal",
+    "xterm",
+    "visualization"
+  ],
+  "homepage": "https://github.com/bumble-tw/session-mind#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bumble-tw/session-mind.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bumble-tw/session-mind/issues"
+  },
+  "license": "MIT",
+  "author": "Bumble",
   "main": "server.js",
   "bin": {
     "session-mind": "launch.js",
     "smind": "launch.js",
     "claude-tree": "launch.js"
   },
+  "files": [
+    "launch.js",
+    "server.js",
+    "lib/",
+    "public/",
+    "scripts/",
+    "assets/"
+  ],
   "scripts": {
     "start": "node server.js",
     "app": "node launch.js",

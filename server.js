@@ -991,14 +991,24 @@ function json(res, code, obj) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
-// 前端用的函式庫直接從 node_modules 提供（不需建置、不需連外網）
+// 前端用的函式庫直接從 node_modules 提供（不需建置、不需連外網）。
+// 以 Node 的模組搜尋路徑定位套件目錄，而非寫死 __dirname/node_modules：
+// npx 或某些全域安裝會把相依套件提升（hoist）到上層 node_modules。
+function vendorFile(pkgName, ...rest) {
+  const dirs = require.resolve.paths(pkgName) || [];
+  for (const d of dirs) {
+    const pkgDir = path.join(d, pkgName);
+    if (fs.existsSync(path.join(pkgDir, 'package.json'))) return path.join(pkgDir, ...rest);
+  }
+  return path.join(__dirname, 'node_modules', pkgName, ...rest);
+}
 const VENDOR = {
-  '/vendor/marked.js': { file: path.join(__dirname, 'node_modules', 'marked', 'lib', 'marked.umd.js'), type: 'text/javascript' },
-  '/vendor/purify.js': { file: path.join(__dirname, 'node_modules', 'dompurify', 'dist', 'purify.min.js'), type: 'text/javascript' },
-  '/vendor/xterm.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'xterm', 'lib', 'xterm.js'), type: 'text/javascript' },
-  '/vendor/xterm.css': { file: path.join(__dirname, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), type: 'text/css' },
-  '/vendor/xterm-fit.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'addon-fit', 'lib', 'addon-fit.js'), type: 'text/javascript' },
-  '/vendor/xterm-links.js': { file: path.join(__dirname, 'node_modules', '@xterm', 'addon-web-links', 'lib', 'addon-web-links.js'), type: 'text/javascript' },
+  '/vendor/marked.js': { file: vendorFile('marked', 'lib', 'marked.umd.js'), type: 'text/javascript' },
+  '/vendor/purify.js': { file: vendorFile('dompurify', 'dist', 'purify.min.js'), type: 'text/javascript' },
+  '/vendor/xterm.js': { file: vendorFile('@xterm/xterm', 'lib', 'xterm.js'), type: 'text/javascript' },
+  '/vendor/xterm.css': { file: vendorFile('@xterm/xterm', 'css', 'xterm.css'), type: 'text/css' },
+  '/vendor/xterm-fit.js': { file: vendorFile('@xterm/addon-fit', 'lib', 'addon-fit.js'), type: 'text/javascript' },
+  '/vendor/xterm-links.js': { file: vendorFile('@xterm/addon-web-links', 'lib', 'addon-web-links.js'), type: 'text/javascript' },
 };
 function serveFile(res, file, type) {
   fs.readFile(file, (err, data) => {
