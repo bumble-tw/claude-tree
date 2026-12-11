@@ -2667,3 +2667,15 @@ fieldset.skill-samples { border: 1px solid var(--line); border-radius: 8px; padd
 }
 .skill-save-menu .mem-target-head { color: var(--b5); }
 
+/* 技能徽章：實心＝這個回合實際使用過（從對話紀錄偵測） */
+.node-load-badge.skill.used { background: var(--b5); color: var(--bg); border-color: var(--b5); }
+.sum-badge.skill.used { background: var(--b5); color: var(--bg); }
+.skill-agy-link { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.skill-agy-link > span { flex: 1; min-width: 140px; }
+.skill-agy-link.is-linked .ico { color: var(--b5); }
+.skill-target-row select { width: 100%; font-size: 12.5px; }
+.skill-changes-text {
+  white-space: pre-wrap; font-size: 12.5px; line-height: 1.6; padding: 8px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--b5) 10%, var(--panel)); border: 1px solid color-mix(in srgb, var(--b5) 35%, var(--line));
+}
+#skillName[readonly] { color: var(--muted); }

@@ -2043,7 +2043,9 @@ function renderTree() {
       : '';
     const nodeLoads = (!isSideCard && !isSub && !isGhost && n.kind !== 'root') ? (loadMap.get(n.id) || []) : [];
     const nodeSkills = (!isSideCard && !isSub && !isGhost && n.kind !== 'root') ? skillsOfTurn(n) : [];
-    const loadBadgeSig = nodeLoads.map(sid => `${sid}:${turnDisplayTitle(sid, '')}`).join(',') + '|' + nodeSkills.join(',');
+    // 對話紀錄中實際載入過的技能（手動 /技能 或 Claude 自動呼叫）
+    const nodeSkillsUsed = (!isSideCard && !isSub && !isGhost && n.kind !== 'root' && Array.isArray(n.skillsUsed)) ? n.skillsUsed : [];
+    const loadBadgeSig = nodeLoads.map(sid => `${sid}:${turnDisplayTitle(sid, '')}`).join(',') + '|' + nodeSkills.join(',') + '|' + nodeSkillsUsed.join(',');
     const branchMetaSig = `${n.isBranchRoot ? n.branchChildColors.join(',') : ''}:${n.isBranchStart ? n.branchIndex : 0}`;
     const termBadgeSig = isTermActive ? (termActiveBusy || isRunning ? 'busy' : 'on') : (isTermLive ? 'live' : '');
     const ghostInnerSig = isGhost ? `${n.ghostMode}:${n.ghostActive ? 1 : 0}:${n.ghostBusy ? 1 : 0}:${n.ghostTermId || ''}` : '';
@@ -2286,10 +2288,16 @@ function renderTree() {
             </div>`;
         }
       }
-      const skillBadgeHtml = nodeSkills.length
-        ? `<button type="button" class="node-load-badge skill" data-skill-badge="${esc(n.id)}" title="已套用技能：${esc(nodeSkills.map(x => '/' + x).join(' '))}（接續／開分支時帶入；點擊查看）">${ico('zap', 'ico-xs')}${nodeSkills.length > 1 ? `<span>${nodeSkills.length}</span>` : ''}</button>`
+      // 技能徽章：空心＝已套用（接續時帶入）、實心＝這個回合實際用過；兩者可並存
+      const skillTip = [
+        nodeSkills.length ? `已套用：${nodeSkills.map(x => '/' + x).join(' ')}（接續／開分支時帶入）` : '',
+        nodeSkillsUsed.length ? `本回合實際使用：${nodeSkillsUsed.map(x => '/' + x).join(' ')}` : '',
+      ].filter(Boolean).join('；');
+      const skillCount = new Set([...nodeSkills, ...nodeSkillsUsed]).size;
+      const skillBadgeHtml = skillCount
+        ? `<button type="button" class="node-load-badge skill${nodeSkillsUsed.length ? ' used' : ''}" data-skill-badge="${esc(n.id)}" title="${esc(skillTip)}（點擊查看）">${ico('zap', 'ico-xs')}${skillCount > 1 ? `<span>${skillCount}</span>` : ''}</button>`
         : '';
-      const loadBadgesHtml = (nodeLoads.length || nodeSkills.length)
+      const loadBadgesHtml = (nodeLoads.length || skillCount)
         ? `<span class="node-load-badges">${skillBadgeHtml}${nodeLoads.slice(0, 2).map(sid => { const isS = String(sid).startsWith('sum-'); return `<button type="button" class="node-load-badge${isS ? '' : ' concl'}" data-load-jump="${esc(sid)}" title="已載入${isS ? ' AI 摘要' : '結論'}「${esc(turnDisplayTitle(sid, isS ? 'AI 摘要' : '節點'))}」，點擊跳至來源節點">${ico(isS ? 'sparkles' : 'flag', 'ico-xs')}</button>`; }).join('')}${nodeLoads.length > 2 ? `<span class="node-load-badge">+${nodeLoads.length - 2}</span>` : ''}</span>`
         : '';
       const linkPort = (isSum && n.summaryStatus !== 'generating' && n.summaryStatus !== 'error')
@@ -3700,9 +3708,25 @@ async function loadDetail(id, scrollTop) {
       </div>
     </div>`);
   }
+  const usedSkills = (findTurn(d.id) || {}).skillsUsed || [];
+  if (usedSkills.length) {
+    parts.push(`<div class="detail-diagrams-bar detail-skills-bar is-used">
+      <div class="detail-diagrams-label">${ico('check-circle', 'ico-xs')}<span>本回合實際使用的技能（${usedSkills.length}）</span></div>
+      <div class="detail-diagrams-list">${usedSkills.map(name => {
+        const sk = skillState.byName.get(name);
+        return `<span class="detail-diag-chip skill-chip" title="${esc((sk && sk.description) || '（不在個人技能清單中，可能是專案或外掛技能）')}"><span class="sum-badge skill used">已使用</span><span class="diag-chip-title">/${esc(name)}</span></span>`;
+      }).join('')}</div>
+    </div>`);
+  }
   const appliedSkills = skillsOfTurn(findTurn(d.id));
   if (appliedSkills.length) {
-    parts.push(`<div class="detail-diagrams-bar detail-skills-bar">
+    const agyInfo = skillState.agy;
+    const agyLinkHtml = (state.current && state.current.source === 'agy' && agyInfo && agyInfo.available)
+      ? (agyInfo.linked
+        ? `<div class="skill-agy-link is-linked">${ico('check-circle', 'ico-xs')}<span>Antigravity 已直接讀取技能資料夾（以名稱點名）</span><button type="button" class="mini" data-agy-link="0">解除連結</button></div>`
+        : `<div class="skill-agy-link">${ico('alert-circle', 'ico-xs')}<span>目前以文字嵌入技能內容（讀不到附件）</span><button type="button" class="mini primary-soft" data-agy-link="1">讓 Antigravity 直接讀取技能</button></div>`)
+      : '';
+    parts.push(`<div class="detail-diagrams-bar detail-skills-bar">${agyLinkHtml}
       <div class="detail-diagrams-label">${ico('zap', 'ico-xs')}<span>已套用的技能（${appliedSkills.length}）</span>
         <button type="button" class="mini btn-ico" data-skill-paste="${esc(d.id)}" title="把技能指令貼入下方終端機輸入框（Claude 的 /技能 需位於訊息開頭；不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
       </div>
@@ -3775,7 +3799,7 @@ function sideCardTreeSig(t) {
   if (t.kind === 'artifact') return `a:${t.id}:${t.exists ? 1 : 0}:${Math.floor(t.mtimeMs || 0)}:${t.text || ''}`;
   if (t.kind === 'summary') return `s:${t.id}:${t.summaryStatus || ''}:${t.updatedAt || ''}:${t.summaryError || ''}:${(t.summaryItems || []).length}:${(t.summaryLinks || []).join(',')}`;
   // 對話節點：已載入的摘要清單變動時也要刷新詳情
-  return `l:${t.id}:${loadedSummariesFor(t.id).join(',')}:${skillsOfTurn(t).join(',')}`;
+  return `l:${t.id}:${loadedSummariesFor(t.id).join(',')}:${skillsOfTurn(t).join(',')}:${(t.skillsUsed || []).join(',')}`;
 }
 function refreshDetailIfLive() {
   if ($('detail').classList.contains('hidden') || !state.selected) return;
@@ -4455,6 +4479,11 @@ $('detailBody').addEventListener('click', async (e) => {
     })();
     return;
   }
+  const agyLink = e.target.closest('[data-agy-link]');
+  if (agyLink) {
+    setAgySkillLink(agyLink.dataset.agyLink === '1');
+    return;
+  }
   const skillUnlink = e.target.closest('[data-skill-unlink]');
   if (skillUnlink) {
     setSkillLink(skillUnlink.dataset.skillUnlink, skillUnlink.dataset.skillTarget, { unlink: true });
@@ -4768,7 +4797,7 @@ function onDrawerTabClick(tab) {
 }
 
 // ---------- 技能（Claude Code Skill）：唯讀列出 ~/.claude/skills，拉 Path 套用到對話節點 ----------
-const skillState = { list: [], byName: new Map(), loaded: false, loading: null, at: 0, dir: '' };
+const skillState = { list: [], byName: new Map(), loaded: false, loading: null, at: 0, dir: '', agy: null };
 async function loadSkills({ force = false } = {}) {
   if (skillState.loading) return skillState.loading;
   if (!force && skillState.loaded && Date.now() - skillState.at < 5000) return skillState.list;
@@ -4780,6 +4809,7 @@ async function loadSkills({ force = false } = {}) {
       skillState.list = Array.isArray(d.skills) ? d.skills : [];
       skillState.byName = new Map(skillState.list.map(s => [s.name, s]));
       skillState.dir = d.dir || '';
+      skillState.agy = d.agy || null;
       skillState.loaded = true;
       skillState.at = Date.now();
     } catch { /* 讀不到就維持舊清單 */ }
@@ -4796,6 +4826,11 @@ function skillsOfTurn(t) {
 function skillUsageCount(name) {
   if (!state.tree) return 0;
   return state.tree.turns.reduce((n, t) => n + (skillsOfTurn(t).includes(name) ? 1 : 0), 0);
+}
+// 這個對話中實際載入過此技能的回合數（從對話紀錄偵測）
+function skillUsedCount(name) {
+  if (!state.tree) return 0;
+  return state.tree.turns.reduce((n, t) => n + (Array.isArray(t.skillsUsed) && t.skillsUsed.includes(name) ? 1 : 0), 0);
 }
 const SKILL_MAX_PER_NODE = 6; // Claude Code 一則訊息開頭最多連續載入 6 個技能
 
@@ -4831,6 +4866,34 @@ async function setSkillLink(name, turnId, { unlink = false } = {}) {
   }
 }
 
+// 讓 agy 直接讀取個人技能資料夾（修改 agy 的 skills.json，確認後才寫入並先備份）
+async function setAgySkillLink(on) {
+  await loadSkills({ force: true });
+  const info = skillState.agy || {};
+  const msg = on
+    ? `要讓 Antigravity 直接讀取你的個人技能嗎？
+
+會在 ${info.file || '~/.gemini/config/skills.json'} 新增一筆設定，指向：
+${info.target || skillState.dir}
+
+寫入前會先備份原檔；之後可隨時解除。`
+    : `要解除 Antigravity 讀取個人技能嗎？
+
+會從 ${info.file || 'skills.json'} 移除指向 ${info.target || skillState.dir} 的設定（先備份原檔），其他設定不變。`;
+  if (!window.confirm(msg)) return;
+  try {
+    const r = await post('/api/skills/agy-link', { link: on });
+    skillState.agy = { available: r.available, linked: r.linked, file: r.file, target: r.target };
+    refreshDetailIfLive();
+    if (state.selected) { renderedDetail = { id: null, headerSig: '', itemSigs: [] }; loadDetail(state.selected, true); }
+    toast(on
+      ? `已連結：Antigravity 之後會以名稱載入技能${r.backup ? '（原設定已備份）' : ''}`
+      : `已解除連結${r.backup ? '（原設定已備份）' : ''}`, 4200);
+  } catch (err) {
+    toast('變更 Antigravity 設定失敗：' + err.message, 5200);
+  }
+}
+
 // 依目前對話的引擎組出要貼入的技能文字（設計見 docs/skills-design.md）
 // - Claude：「/a /b 」排在訊息最前面；context: fork 的技能會中斷後續連續載入，所以排到最後
 // - agy：沒有斜線呼叫，嵌入 SKILL.md 本文並以分隔標記包起來
@@ -4849,6 +4912,15 @@ async function buildSkillPrompt(names, { engine } = {}) {
     const ordered = known.filter(n => !skillState.byName.get(n).fork).concat(forks);
     return ordered.map(n => '/' + n).join(' ') + ' ';
   }
+  if (skillState.agy && skillState.agy.linked) {
+    // 已讓 agy 讀取 ~/.claude/skills：以名稱點名並附上路徑（agy 可依描述載入，也能直接讀檔與附件）
+    const sep = skillState.dir.includes('\\') ? '\\' : '/';
+    const lines = known.map(n => `- ${n}（${skillState.dir}${sep}${n}${sep}SKILL.md）`);
+    const head = known.length > 1
+      ? `請依序套用以下 ${known.length} 個技能完成這次的需求；若規則互相衝突，輸出格式以後面的技能為準：`
+      : '請套用以下技能完成這次的需求：';
+    return `${head}\n${lines.join('\n')}\n\n`;
+  }
   const bodies = await Promise.all(known.map(async (n) => {
     try {
       const r = await fetch(`/api/skills/content?name=${encodeURIComponent(n)}`, { cache: 'no-store' });
@@ -4856,7 +4928,7 @@ async function buildSkillPrompt(names, { engine } = {}) {
     } catch { return null; }
   }));
   const ok = bodies.filter(Boolean);
-  if (ok.some(b => b.hasFiles)) toast('部分技能含附件檔，Antigravity 以文字嵌入時讀不到附件，結果可能與 Claude 不同', 4800);
+  if (ok.some(b => b.hasFiles)) toast('部分技能含附件檔，以文字嵌入時讀不到附件；可在右側詳情的技能區塊「讓 Antigravity 直接讀取技能」', 5200);
   if (!ok.length) return '';
   const blocks = ok.map(b => `===== 技能：${b.name} =====\n${String(b.body || '').trim()}\n===== 技能 ${b.name} 結束 =====`);
   const head = ok.length > 1
@@ -4880,7 +4952,7 @@ function renderConclDrawer() {
   };
   const sig = (state.current ? state.current.key : '') + '|' + drawerTab + '|' + state.selected + '|' + conclOpen + '|' + (state.loadHoverSumId || '') + '|'
     + concls.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${conclLinksOf(t).length}:${colorOf(t.id)}`).join('|') + '#'
-    + (isSkill ? `${skillState.loaded ? 1 : 0}:` + skillsList.map(s => `${s.name}:${skillUsageCount(s.name)}:${s.mtimeMs}`).join('|') : skillsList.length);
+    + (isSkill ? `${skillState.loaded ? 1 : 0}:` + skillsList.map(s => `${s.name}:${skillUsageCount(s.name)}:${skillUsedCount(s.name)}:${s.mtimeMs}`).join('|') : skillsList.length);
   if (sig === lastConclSig) return;
   lastConclSig = sig;
   box.classList.toggle('open', conclOpen);
@@ -4924,6 +4996,8 @@ function renderConclDrawer() {
     if (s.fork) notes.push('以分支子代理執行（context: fork），組合時會排在最後');
     if (!s.modelInvocable) notes.push('只能手動呼叫（Claude 不會自動觸發）');
     if (s.hasFiles) notes.push('含附件檔');
+    const usedN = skillUsedCount(s.name);
+    if (usedN) notes.push(`此對話中實際使用過 ${usedN} 次`);
     if (s.source) notes.push(s.source.groupKey === (state.current && state.current.key) ? '點擊可跳回來源節點' : '由其他對話存成');
     const tip = `/${s.name}${s.argumentHint ? ' ' + s.argumentHint : ''}\n${s.description || '（沒有描述）'}${notes.length ? '\n\n' + notes.join('；') : ''}`;
     const cloneAttr = clone ? ' aria-hidden="true" data-concl-clone="1"' : '';
@@ -5261,7 +5335,7 @@ window.addEventListener('resize', closeDigestMenu);
 // ---------- 存成技能（第二階段）：小選單輸入一句說明 → AI 起草 → 確認畫面 → 寫入 SKILL.md ----------
 let skillSaveState = null; // { turnId, scope }
 let skillDraftReq = 0;     // 起草請求序號：取消或重開後，忽略較早請求的結果
-let skillDraftCtx = null;  // 目前確認畫面對應的 { turnId, scope }
+let skillDraftCtx = null;  // 目前確認畫面對應的 { turnId, scope, updateName }
 
 // 從產出物進入時：回到產生它的回合，再沿著沒有分岔的後續回合往下（與伺服器 skillBranchContext 一致）
 function skillBaseTurnId(id) {
@@ -5296,6 +5370,15 @@ function openSkillSaveMenu(anchorEl, turnId) {
   const brBtn = $('skillScopeBar').querySelector('[data-skill-scope="branch"]');
   if (brBtn) brBtn.textContent = `整條支線 (${segCount} 回合)`;
   syncSkillScopeBtns();
+  const sel = $('skillTarget');
+  sel.innerHTML = '<option value="">建立新技能</option>' + skillState.list
+    .map(s => `<option value="${esc(s.name)}">更新 /${esc(s.name)}</option>`).join('');
+  sel.value = '';
+  loadSkills().then(() => {
+    if (!skillSaveState || sel.value) return;
+    sel.innerHTML = '<option value="">建立新技能</option>' + skillState.list
+      .map(s => `<option value="${esc(s.name)}">更新 /${esc(s.name)}</option>`).join('');
+  });
   const t = findTurn(turnId);
   $('skillHint').value = '';
   $('skillHint').placeholder = (t && t.kind === 'artifact')
@@ -5330,16 +5413,20 @@ async function runSkillDraft() {
   if (!skillSaveState || !state.current) return;
   const { turnId, scope } = skillSaveState;
   const hint = $('skillHint').value.trim();
+  const updateName = $('skillTarget').value || '';
   closeSkillSaveMenu();
   const req = ++skillDraftReq;
-  skillDraftCtx = { turnId, scope };
+  skillDraftCtx = { turnId, scope, updateName };
   const dlg = $('skillDraftDialog');
   showSkillDraftError('');
   $('skillDraftMeta').textContent = '';
-  setSkillDraftBusy('AI 正在閱讀對話並起草技能…（Sonnet 約需 30～90 秒，可以先做別的事）');
+  $('skillDraftTitle').querySelector('span').textContent = updateName ? `更新技能 /${updateName}` : '存成技能';
+  setSkillDraftBusy(updateName
+    ? `AI 正在比對既有的 /${updateName} 與這段對話，起草修訂版…（約 30～90 秒）`
+    : 'AI 正在閱讀對話並起草技能…（Sonnet 約需 30～90 秒，可以先做別的事）');
   if (!dlg.open) dlg.showModal();
   try {
-    const d = await post(groupUrl('skill-draft'), { turnId, scope, hint });
+    const d = await post(groupUrl('skill-draft'), { turnId, scope, hint, updateName });
     if (req !== skillDraftReq || !dlg.open) return; // 已取消或重新起草
     fillSkillDraft(d);
   } catch (err) {
@@ -5354,12 +5441,18 @@ async function runSkillDraft() {
 
 function fillSkillDraft(d) {
   const dr = d.draft || {};
-  skillDraftCtx = { turnId: d.turnId || (skillDraftCtx && skillDraftCtx.turnId), scope: (skillDraftCtx && skillDraftCtx.scope) || 'branch' };
+  const upd = d.update || null;
+  skillDraftCtx = { turnId: d.turnId || (skillDraftCtx && skillDraftCtx.turnId), scope: (skillDraftCtx && skillDraftCtx.scope) || 'branch', updateName: upd ? upd.name : '' };
+  $('skillName').readOnly = !!upd;
+  $('skillChangesBox').classList.toggle('hidden', !(upd && dr.changes));
+  $('skillChanges').textContent = (upd && dr.changes) || '';
+  $('skillLocBox').classList.toggle('hidden', !!upd);
+  $('skillDraftSave').textContent = upd ? '更新技能' : '儲存技能';
   $('skillName').value = dr.name || '';
   $('skillDesc').value = dr.description || '';
   $('skillArgHint').value = dr.argumentHint || '';
   $('skillBody').value = dr.body || '';
-  $('skillManualOnly').checked = false;
+  $('skillManualOnly').checked = !!(upd && upd.manualOnly);
   const samples = Array.isArray(d.samples) ? d.samples : [];
   const rows = samples.map(s => `<label class="skill-opt skill-sample"><input type="checkbox" data-skill-sample="${esc(s.id)}"${s.checked ? ' checked' : ''}>
       <span class="art-badge ${s.type === 'html' ? 'html' : 'md'}">${s.type === 'html' ? 'HTML' : 'MD'}</span>
@@ -5376,10 +5469,10 @@ function fillSkillDraft(d) {
   $('skillLocProject').textContent = loc.project || '';
   $('skillLocProjectWrap').classList.toggle('hidden', !loc.project);
   document.querySelector('input[name="skillLoc"][value="personal"]').checked = true;
-  $('skillDraftMeta').textContent = `由 ${d.model === 'agy' ? 'Antigravity' : (d.model || 'AI')} 起草 · 讀取 ${d.turnCount || 1} 個回合 · 確認後才會寫入`;
+  $('skillDraftMeta').textContent = `由 ${d.model === 'agy' ? 'Antigravity' : (d.model || 'AI')} 起草 · 讀取 ${d.turnCount || 1} 個回合 · ${upd ? '更新前會先備份原檔' : '確認後才會寫入'}`;
   setSkillDraftBusy('');
   showSkillDraftError('');
-  $('skillName').focus();
+  (upd ? $('skillBody') : $('skillName')).focus();
 }
 
 async function saveSkillDraft() {
@@ -5394,14 +5487,20 @@ async function saveSkillDraft() {
   $('skillDraftSave').disabled = true;
   showSkillDraftError('');
   try {
-    const r = await post(groupUrl('skill-create'), {
-      turnId: skillDraftCtx.turnId, scope: skillDraftCtx.scope,
+    const isUpdate = !!skillDraftCtx.updateName;
+    const r = await post(groupUrl(isUpdate ? 'skill-update' : 'skill-create'), {
+      turnId: skillDraftCtx.turnId, scope: skillDraftCtx.scope, updateName: skillDraftCtx.updateName || '',
       name, description: $('skillDesc').value, argumentHint: $('skillArgHint').value,
       body: $('skillBody').value, manualOnly: $('skillManualOnly').checked,
       sampleIds, includeReply, location,
     });
     $('skillDraftDialog').close();
     skillDraftCtx = null;
+    if (r.updated) {
+      await loadSkills({ force: true });
+      toast(`已更新 /${name}${(r.files || []).length > 1 ? `，新增 ${(r.files || []).length - 1} 個樣本檔` : ''}。原版本已備份到 ${r.backup || '~/.session-mind/skill-backups'}`, 6000);
+      return;
+    }
     if (r.location === 'project') {
       toast(`已建立專案技能 /${name}（${(r.files || []).length} 個檔案）。專案技能不會列在技能頁籤，請在終端機直接輸入 /${name}`, 5200);
     } else {

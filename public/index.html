@@ -384,6 +384,10 @@
 
 <div id="skillSaveMenu" class="mem-target-menu digest-menu skill-save-menu hidden" role="dialog" aria-label="存成技能">
   <div class="mem-target-head">存成技能：由 AI 起草 SKILL.md</div>
+  <div class="mem-target-prompt skill-target-row">
+    <label for="skillTarget" class="mem-target-prompt-lbl">要建立新技能，還是用這段對話更新既有技能？</label>
+    <select id="skillTarget" class="nd-cwd"><option value="">建立新技能</option></select>
+  </div>
   <div id="skillScopeBar" class="mem-target-scope hidden" role="group" aria-label="起草時讀取的範圍">
     <button type="button" class="mem-scope-btn is-active" data-skill-scope="branch" aria-pressed="true">整條支線</button>
     <button type="button" class="mem-scope-btn" data-skill-scope="turn" aria-pressed="false">僅本回合</button>
@@ -425,6 +429,10 @@
         <label class="nd-label" for="skillArgHint">參數提示（選填，例如 [日期範圍]）</label>
         <input id="skillArgHint" class="nd-cwd" maxlength="120" autocomplete="off">
       </div>
+      <div id="skillChangesBox" class="skill-draft-row skill-changes hidden">
+        <span class="nd-label">這次修訂改了什麼（AI 摘要，供確認用，不會寫入檔案）</span>
+        <div id="skillChanges" class="skill-changes-text"></div>
+      </div>
       <div class="skill-draft-row">
         <label class="nd-label" for="skillBody">SKILL.md 本文</label>
         <textarea id="skillBody" class="ann-note ann-dlg-field skill-body" rows="14" spellcheck="false" required></textarea>
@@ -435,7 +443,7 @@
       </fieldset>
       <div class="skill-draft-row skill-opts">
         <label class="skill-opt"><input type="checkbox" id="skillManualOnly"> 只允許手動呼叫（Claude 不會依描述自動觸發）</label>
-        <div class="skill-loc" role="radiogroup" aria-label="存放位置">
+        <div id="skillLocBox" class="skill-loc" role="radiogroup" aria-label="存放位置">
           <label class="skill-opt"><input type="radio" name="skillLoc" value="personal" checked> 個人技能 <code id="skillLocPersonal"></code></label>
           <label class="skill-opt" id="skillLocProjectWrap"><input type="radio" name="skillLoc" value="project"> 這個專案 <code id="skillLocProject"></code></label>
         </div>
