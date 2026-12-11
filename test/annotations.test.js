@@ -76,3 +76,47 @@ describe('annotations: group metadata (pin/archive/batch) & node groupKey', () =
     assert.throws(() => annotations.setGroupsBatch([], { archived: true }), (err) => err.code === 400);
   });
 });
+
+describe('annotations: 結論抽屜（concl）', () => {
+  const A = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const B = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const C = 'cccccccc-3333-4333-8333-333333333333';
+
+  it('放進抽屜、建立／解除載入連結，編輯標題與書籤時保留 concl', () => {
+    const on = annotations.setConclusion(A, true, 'g-concl');
+    assert.ok(on.concl && Array.isArray(on.concl.links));
+    assert.equal(on.groupKey, 'g-concl');
+
+    const r1 = annotations.setConclusionLink(A, B);
+    assert.equal(r1.changed, true);
+    assert.deepEqual(r1.ann.concl.links, [B]);
+    assert.equal(annotations.setConclusionLink(A, B).changed, false);
+
+    annotations.set(A, { title: '關鍵結論', note: '', tags: [] });
+    annotations.setPinned(A, true);
+    const kept = annotations.get(A);
+    assert.equal(kept.title, '關鍵結論');
+    assert.equal(kept.pinned, true);
+    assert.deepEqual(kept.concl.links, [B]);
+
+    assert.deepEqual(annotations.setConclusionLink(A, B, { unlink: true }).ann.concl.links, []);
+  });
+
+  it('不在抽屜或連到自己時拒絕', () => {
+    assert.throws(() => annotations.setConclusionLink(C, B), /不在結論抽屜/);
+    assert.throws(() => annotations.setConclusionLink(A, A), /自己/);
+  });
+
+  it('刪除節點時移除指向它的連結；移出抽屜後沒有其他標註就刪掉整筆', () => {
+    annotations.setConclusionLink(A, B);
+    annotations.setConclusionLink(A, C);
+    assert.equal(annotations.removeConclusionLinksTo([B]), 1);
+    assert.deepEqual(annotations.get(A).concl.links, [C]);
+
+    annotations.setConclusion(B, true);
+    assert.equal(annotations.setConclusion(B, false), null);
+    const off = annotations.setConclusion(A, false);
+    assert.equal(off.concl, undefined);
+    assert.equal(off.title, '關鍵結論');
+  });
+});

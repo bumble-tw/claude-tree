@@ -1379,6 +1379,7 @@ async function handleAction(req, res, action, key) {
       let removedAnnotations = 0;
       let removedSummaries = 0;
       summaries.removeLinksToTurns(pruned.deletedTurnIds);
+      annotations.removeConclusionLinksTo(pruned.deletedTurnIds);
       if (cleanMeta) {
         removedAnnotations = annotations.removeNodes(pruned.deletedTurnIds);
         for (const tid of pruned.deletedTurnIds) {
@@ -1483,6 +1484,32 @@ async function handleAction(req, res, action, key) {
       groupPayloadCache.delete(key);
       notifyGroupStreams(key);
       return json(res, 200, { ok: true, summary });
+    }
+    if (action === 'conclusion') {
+      // 結論抽屜：{ turnId, on } 放進／移出；{ turnId, link | unlink } 建立／解除載入連結（僅限一般對話節點來源）
+      const turnId = String((body && body.turnId) || '').trim();
+      if (!turnId || !ID_RE.test(turnId)) throw Object.assign(new Error('節點 id 不正確'), { code: 400 });
+      const { a } = await buildGroup(key, { includePayload: false });
+      const out = Array.isArray(a.out) ? a.out : [];
+      const byId = new Map(out.map(t => [t.id, t]));
+      const isConv = (t) => !!(t && (t.kind === 'prompt' || t.kind === 'command' || t.kind === 'compact'));
+      const src = byId.get(turnId);
+      if (!src || !(isConv(src) || src.kind === 'summary')) {
+        throw Object.assign(new Error('只有對話節點或 AI 摘要節點可以放進結論抽屜'), { code: 400 });
+      }
+      let payload;
+      if (body && (body.link || body.unlink)) {
+        if (src.kind === 'summary') throw Object.assign(new Error('AI 摘要節點請使用摘要載入連結'), { code: 400 });
+        const targetId = String(body.link || body.unlink || '').trim();
+        if (body.link && !isConv(byId.get(targetId))) throw Object.assign(new Error('只能把結論載入到對話回合節點'), { code: 400 });
+        const r = annotations.setConclusionLink(turnId, targetId, { unlink: !body.link });
+        payload = { ok: true, changed: r.changed, ann: r.ann };
+      } else {
+        payload = { ok: true, ann: annotations.setConclusion(turnId, !!(body && body.on), key) };
+      }
+      groupPayloadCache.delete(key);
+      notifyGroupStreams(key);
+      return json(res, 200, payload);
     }
     if (action === 'group-meta') {
       const overrideNative = body && body.archived === false && key.startsWith('agy-') && agyArchivedSet.has(key.slice(4));
@@ -1915,7 +1942,7 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|delete-turn)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|conclusion|delete-turn)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
@@ -1925,6 +1952,7 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'meta') return await handleAction(req, res, 'group-meta', key);
       if (m[2] === 'summarize') return await handleAction(req, res, 'summarize', key);
       if (m[2] === 'summary') return await handleAction(req, res, 'summary', key);
+      if (m[2] === 'conclusion') return await handleAction(req, res, 'conclusion', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       if (m[2] === 'artifact') {
         if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });

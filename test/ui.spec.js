@@ -287,6 +287,102 @@ test('畫布小地圖：拖動畫布時浮現、停止後淡出；點擊可移�
   expect(errors).toEqual([]);
 });
 
+test('結論抽屜：節點可放進抽屜，從卡片拉 Path 載入到其他節點（或從節點拖到結論卡），貼入內容為回覆原文，移出時連線一併清除', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await waitForDemoTree(page);
+  const drawer = page.locator('#conclDrawer');
+  await expect(drawer).toBeVisible();
+  await expect(page.locator('#conclList .concl-card')).toHaveCount(0);
+
+  const drag = async (from, to) => {
+    const a = await from.boundingBox();
+    const b = await to.boundingBox();
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(a.x + a.width / 2 + 10, a.y + a.height / 2 + 10, { steps: 3 });
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 8 });
+    await page.mouse.up();
+  };
+
+  // 1. 點節點上的結論鈕 → 放進抽屜
+  const src = page.locator('#nodes .node', { hasText: '改用 CLI，Python' });
+  const srcId = await src.getAttribute('data-id');
+  await src.hover();
+  await src.locator('[data-act="concl"]').click();
+  const card = page.locator(`#conclList .concl-card[data-concl-id="${srcId}"]`);
+  await expect(card).toHaveCount(1);
+  await expect(src.locator('.node-concl-mark')).toHaveCount(1);
+  await expect(page.locator('#conclToggle .concl-cnt')).toHaveText('1');
+  await expect(page.locator('#jumpSelect optgroup[label^="結論"] option')).toHaveCount(1);
+
+  // 2. 從抽屜卡片的連結埠拉 Path 到另一個對話節點
+  const tgt = page.locator('#nodes .node', { hasText: '加上拖曳排序' });
+  const tgtId = await tgt.getAttribute('data-id');
+  await drag(card.locator('.concl-port'), tgt);
+  await expect(page.locator('#edges path.load-edge.concl')).toHaveCount(1);
+  await expect(tgt.locator('.node-load-badge.concl')).toHaveCount(1);
+  await expect(card.locator('.concl-links')).toContainText('1');
+
+  // 3. 重新整理後仍保留
+  await page.reload();
+  await expect(page.locator('#edges path.load-edge.concl')).toHaveCount(1);
+  await expect(page.locator(`#conclList .concl-card[data-concl-id="${srcId}"]`)).toHaveCount(1);
+
+  // 4. 要貼入的內容為來源節點的回覆原文
+  const text = await page.evaluate((id) => buildLoadedPrompt(id), tgtId);
+  expect(text).toContain('【參考結論】');
+  expect(text).toContain('用 typer 寫 CLI');
+
+  // 5. 主從反過來：從節點的結論鈕拖到抽屜的結論卡 → 把該結論載入這個節點
+  const tgt2 = page.locator('#nodes .node', { hasText: '改成存 SQLite' });
+  await tgt2.hover();
+  await drag(tgt2.locator('[data-act="concl"]'), page.locator(`#conclList .concl-card[data-concl-id="${srcId}"]`));
+  await expect(page.locator('#edges path.load-edge.concl')).toHaveCount(2);
+  await expect(tgt2.locator('.node-load-badge.concl')).toHaveCount(1);
+  // 拖到卡片不會把 tgt2 自己放進抽屜
+  await expect(page.locator('#conclList .concl-card')).toHaveCount(1);
+
+  // 6. 詳情面板顯示已載入的結論，可解除
+  await tgt2.click();
+  await expect(page.locator('.detail-loaded-bar')).toContainText('結論');
+  await page.locator('.detail-loaded-bar .load-chip-x').click();
+  await expect(page.locator('#edges path.load-edge.concl')).toHaveCount(1);
+
+  // 7. 移出抽屜 → 卡片與連線一併清除
+  await page.locator(`#conclList .concl-card[data-concl-id="${srcId}"] .concl-x`).click();
+  await expect(page.locator('#conclList .concl-card')).toHaveCount(0);
+  await expect(page.locator('#edges path.load-edge.concl')).toHaveCount(0);
+  await expect(page.locator('#nodes .node-concl-mark')).toHaveCount(0);
+
+  // 8. 抽屜可收合，收合後只剩頁籤
+  await page.locator('#conclToggle').click();
+  await expect(page.locator('#conclBody')).toBeHidden();
+  await page.locator('#conclToggle').click();
+  await expect(page.locator('#conclBody')).toBeVisible();
+
+  expect(errors).toEqual([]);
+});
+
+test('貼入內容超過 4000 字時先開預覽視窗，可取消或確認後貼入', async ({ page }) => {
+  await waitForDemoTree(page);
+  const short = await page.evaluate(() => confirmLongPaste('短內容'));
+  expect(short).toBe('短內容');
+  const long = 'x'.repeat(4500);
+  const pending = page.evaluate((s) => confirmLongPaste(s, '測試'), long);
+  const dlg = page.locator('#pastePreviewDialog');
+  await expect(dlg).toBeVisible();
+  await expect(page.locator('#pastePreviewCount')).toContainText('4,500');
+  await dlg.locator('button[value="cancel"]').click();
+  expect(await pending).toBeNull();
+
+  const pending2 = page.evaluate((s) => confirmLongPaste(s, '測試'), long);
+  await expect(dlg).toBeVisible();
+  await page.locator('#pastePreviewText').fill('刪減後的內容');
+  await dlg.locator('button[value="ok"]').click();
+  expect(await pending2).toBe('刪減後的內容');
+});
+
 test('內嵌終端機按 Ctrl+Enter 與 Shift+Enter 應送出換行（LF），按 Enter 才送出（CR）', async ({ page }) => {
   const sentInputs = [];
   await page.routeWebSocket(/\/ws\/term\/term-newline-test/, (ws) => {
@@ -1476,7 +1572,7 @@ test('AI 整理以分支新增摘要節點，從連結埠拖拉 Path 載入到�
 
     // 3. 目標節點詳情顯示「已載入的 AI 摘要」，摘要節點詳情顯示已載入到哪些節點
     await target.click();
-    await expect(page.locator('#detailBody .detail-loaded-bar')).toContainText('已載入的 AI 摘要（1）', { timeout: 5000 });
+    await expect(page.locator('#detailBody .detail-loaded-bar')).toContainText('已載入的摘要／結論（1）', { timeout: 5000 });
     await expect(page.locator('#detailBody [data-load-paste]')).toBeVisible();
     await target.locator('.node-load-badge').click();
     await expect(page.locator('#detailBody .sum-load-sec')).toContainText('已載入到 1 個節點', { timeout: 5000 });

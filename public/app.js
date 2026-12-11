@@ -1337,12 +1337,19 @@ function renderSummaryCardItems(items, layout = 'list') {
 }
 
 // 摘要「載入」連結：targetTurnId -> [摘要節點 id]（只計入已完成的摘要）
+// 目標對話節點 → 已載入到它的來源（AI 摘要節點，或放在結論抽屜裡的一般對話節點）
 function computeSummaryLoadMap(tree) {
   const byTarget = new Map();
   if (!tree || !Array.isArray(tree.turns)) return byTarget;
   for (const t of tree.turns) {
-    if (t.kind !== 'summary' || t.summaryStatus === 'generating' || t.summaryStatus === 'error') continue;
-    for (const tid of (t.summaryLinks || [])) {
+    let links;
+    if (t.kind === 'summary') {
+      if (t.summaryStatus === 'generating' || t.summaryStatus === 'error') continue;
+      links = t.summaryLinks || [];
+    } else if (isConvTurn(t) && t.ann && t.ann.concl) {
+      links = t.ann.concl.links || [];
+    } else continue;
+    for (const tid of links) {
       if (!byTarget.has(tid)) byTarget.set(tid, []);
       byTarget.get(tid).push(t.id);
     }
@@ -1598,7 +1605,7 @@ function computeTreeVisualSig(tree, onlyActive, isMM) {
       ? `${t.summaryStatus || ''}:${t.summaryLayout || ''}:${t.summarySource || ''}:${t.summaryError || ''}:${(t.summaryItems || []).map(x => `${x.icon}|${x.label}|${x.detail}`).join(';')}:${(t.summaryLinks || []).join(',')}`
       : '';
     const loadBadges = loadMap.get(t.id) ? loadMap.get(t.id).join(',') : '';
-    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.forkedBranch ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${loadBadges}\x1f${annTitle}\x1f${annTags}\x1f${t.ann && t.ann.pinned ? 1 : 0}\x1f${t.text}`);
+    parts.push(`${t.id}\x1f${t.parent || ''}\x1f${t.kind}\x1f${t.active ? 1 : 0}\x1f${t.current ? 1 : 0}\x1f${t.forkedBranch ? 1 : 0}\x1f${t.errors ? 1 : 0}\x1f${t.interrupted ? 1 : 0}\x1f${t.tools || 0}\x1f${t.leaves.length}\x1f${isRunning}\x1f${t.subagentStatus || ''}\x1f${t.subagentType || ''}\x1f${isMin}\x1f${diagPart}\x1f${artPart}\x1f${sumPart}\x1f${loadBadges}\x1f${annTitle}\x1f${annTags}\x1f${t.ann && t.ann.pinned ? 1 : 0}\x1f${t.ann && t.ann.concl ? 'c' + (t.ann.concl.links || []).join(',') : ''}\x1f${t.text}`);
   }
   return parts.join('\x1e');
 }
@@ -1613,6 +1620,7 @@ function pinnedTurns() {
 
 function renderPinBar() {
   renderJumpMenu();
+  renderConclDrawer();
   const list = $('pinList');
   if (!list) return;
   const pins = pinnedTurns();
@@ -1729,8 +1737,10 @@ function jumpMenuGroups() {
   const sums = tree.turns
     .filter(t => t.kind === 'summary' && t.summaryStatus !== 'generating' && t.summaryStatus !== 'error')
     .map(t => ({ id: t.id, label: label(t, 'AI 摘要') }));
+  const concls = conclusionTurns().map(t => ({ id: t.id, label: label(t, t.kind === 'summary' ? 'AI 摘要' : '（未命名節點）') }));
   return [
     { key: 'bookmark', label: '書籤', items: bookmarks },
+    { key: 'concl', label: '結論', items: concls },
     { key: 'summary', label: 'AI 摘要', items: sums },
   ];
 }
@@ -1742,7 +1752,7 @@ function renderJumpMenu() {
   const sig = (state.current ? state.current.key : '') + '|' + groups.map(g => g.key + ':' + g.items.map(i => i.id + '=' + i.label).join(',')).join('|');
   if (sig === lastJumpSig) return;
   lastJumpSig = sig;
-  sel.innerHTML = '<option value="">' + (total ? '跳至節點…' : '尚無書籤或 AI 摘要') + '</option>'
+  sel.innerHTML = '<option value="">' + (total ? '跳至節點…' : '尚無書籤、結論或 AI 摘要') + '</option>'
     + groups.filter(g => g.items.length).map(g => '<optgroup label="' + esc(g.label) + '（' + g.items.length + '）">'
       + g.items.map(i => '<option value="' + esc(i.id) + '">' + esc(i.label) + '</option>').join('') + '</optgroup>').join('');
   sel.value = '';
@@ -1893,6 +1903,7 @@ function drawMinimap() {
     const t = turnOf.get(n.id);
     const cx = x + w / 2, cy = y + h / 2;
     if (t && t.ann && t.ann.pinned) marks.push({ x: cx, y: cy, c: accent });
+    else if (t && t.ann && t.ann.concl) marks.push({ x: cx, y: cy, c: branch(2) });
     else if (n.kind === 'summary') marks.push({ x: cx, y: cy, c: branch(4) });
     if (n.id === state.selected) marks.push({ x: cx, y: cy, c: accent, ring: true });
   }
@@ -2014,7 +2025,9 @@ function renderTree() {
     const ghostInnerSig = isGhost ? `${n.ghostMode}:${n.ghostActive ? 1 : 0}:${n.ghostBusy ? 1 : 0}:${n.ghostTermId || ''}` : '';
     const isPinned = !!(ann && ann.pinned);
     const canPin = !isGhost && n.kind !== 'root';
-    const innerSig = `${n.kind}\x1f${ghostInnerSig}\x1f${isMin ? 1 : 0}\x1f${canPin ? (isPinned ? 'P' : 'p') : ''}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${branchMetaSig}\x1f${termBadgeSig}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${canDelete ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${loadBadgeSig}`;
+    const canConcl = !isGhost && (isConvTurn(n) || (n.kind === 'summary' && n.summaryStatus !== 'generating' && n.summaryStatus !== 'error'));
+    const inConcl = !!(canConcl && ann && ann.concl);
+    const innerSig = `${n.kind}\x1f${ghostInnerSig}\x1f${isMin ? 1 : 0}\x1f${canPin ? (isPinned ? 'P' : 'p') : ''}\x1f${canConcl ? (inConcl ? 'C' : 'c') : ''}\x1f${ann && ann.title ? ann.title : ''}\x1f${n.text}\x1f${n.branches}\x1f${branchMetaSig}\x1f${termBadgeSig}\x1f${isLeaf ? 1 : 0}\x1f${canBranch ? 1 : 0}\x1f${canDelete ? 1 : 0}\x1f${hasCollapse ? 1 : 0}\x1f${n.isCollapsed ? n.descCount : -1}\x1f${isSub ? `${n.subagentType || ''}:${isRunning ? 1 : 0}:${n.subagentStatus || ''}:${n.tools || 0}` : ''}\x1f${diagSig}\x1f${artSig}\x1f${sumSig}\x1f${loadBadgeSig}`;
 
     const tipParts = [ann && ann.title ? `${ann.title} — ${n.text.slice(0, 120)}` : n.text.slice(0, 160)];
     if (isSub) tipParts.push(`子代理：${n.subagentType || 'Subagent'}${isRunning ? '（執行中）' : ''}`);
@@ -2110,6 +2123,12 @@ function renderTree() {
       const pinMark = (canPin && isPinned)
         ? `<span class="node-pin-mark" title="已加入書籤" aria-label="已加入書籤">${ico('bookmark', 'ico-xs')}</span>`
         : '';
+      const conclMark = inConcl
+        ? `<span class="node-concl-mark" title="已放進結論抽屜" aria-label="已放進結論抽屜">${ico('flag', 'ico-xs')}</span>`
+        : '';
+      const conclBtn = canConcl
+        ? `<button type="button" class="node-concl-btn${inConcl ? ' on' : ''}" data-act="concl" data-concl-grip="${esc(n.id)}" aria-pressed="${inConcl ? 'true' : 'false'}" aria-label="${inConcl ? '移出結論抽屜' : '放進結論抽屜'}" title="${inConcl ? '已在結論抽屜：點一下移出；按住拖到抽屜裡的某張結論卡上，可把那個結論載入這個節點' : '點一下放進上方的結論抽屜（也可以按住拖進去；拖到某張結論卡上則是把該結論載入這個節點）'}">${ico('flag', 'ico-xs')}</button>`
+        : '';
       const pinBtn = canPin
         ? `<button type="button" class="node-pin-btn${isPinned ? ' on' : ''}" data-act="toggle-pin" aria-pressed="${isPinned ? 'true' : 'false'}" aria-label="${isPinned ? '移除此節點的書籤' : '將此節點加入書籤'}" title="${isPinned ? '移除書籤（從下方書籤列移除）' : '加入書籤：之後可從下方書籤列或跳轉選單一鍵跳回'}">${ico('bookmark', 'ico-xs')}</button>`
         : '';
@@ -2129,6 +2148,7 @@ function renderTree() {
         acts = n.summaryStatus === 'generating' ? '' : `<div class="acts">
           <button type="button" class="act-resume" data-act="summary-paste" title="將摘要貼入下方終端機輸入框（不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
           <button type="button" data-act="summary-regen" title="重新讓 AI 整理這個節點的重點">${ico('rotate-cw', 'ico-xs')}<span>重生成</span></button>
+          ${conclBtn}
           ${pinBtn}
           <button type="button" data-act="summary-delete" title="移除這個 AI 整理節點">${ico('trash-2', 'ico-xs')}<span>移除</span></button>
         </div>`;
@@ -2140,6 +2160,7 @@ function renderTree() {
             <button type="button" class="act-mem-extract act-digest" data-act="digest" title="AI 整理：以分支方式新增一個摘要節點（可再拖曳 Path 載入到其他節點）">${ico('sparkles', 'ico-xs')}<span>AI 整理</span></button>
             <button type="button" class="act-mem-pick" data-act="digest-pick" title="輸入整理方向或切換擷取範圍" aria-label="AI 整理選項：輸入整理方向或切換擷取範圍" aria-haspopup="dialog">${ico('chevron-down', 'ico-xs')}</button>
           </span>
+          ${conclBtn}
           ${pinBtn}
           ${canDelete ? `<button type="button" class="act-delete-turn" data-act="delete-turn" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除此節點與記憶">${ico('trash-2', 'ico-xs')}</button>` : ''}
         </div>`;
@@ -2242,7 +2263,7 @@ function renderTree() {
         }
       }
       const loadBadgesHtml = nodeLoads.length
-        ? `<span class="node-load-badges">${nodeLoads.slice(0, 2).map(sid => `<button type="button" class="node-load-badge" data-load-jump="${esc(sid)}" title="已載入 AI 摘要「${esc(turnDisplayTitle(sid, 'AI 摘要'))}」，點擊跳至摘要節點">${ico('sparkles', 'ico-xs')}</button>`).join('')}${nodeLoads.length > 2 ? `<span class="node-load-badge">+${nodeLoads.length - 2}</span>` : ''}</span>`
+        ? `<span class="node-load-badges">${nodeLoads.slice(0, 2).map(sid => { const isS = String(sid).startsWith('sum-'); return `<button type="button" class="node-load-badge${isS ? '' : ' concl'}" data-load-jump="${esc(sid)}" title="已載入${isS ? ' AI 摘要' : '結論'}「${esc(turnDisplayTitle(sid, isS ? 'AI 摘要' : '節點'))}」，點擊跳至來源節點">${ico(isS ? 'sparkles' : 'flag', 'ico-xs')}</button>`; }).join('')}${nodeLoads.length > 2 ? `<span class="node-load-badge">+${nodeLoads.length - 2}</span>` : ''}</span>`
         : '';
       const linkPort = (isSum && n.summaryStatus !== 'generating' && n.summaryStatus !== 'error')
         ? `<button type="button" class="sum-link-port" data-link-port="${esc(n.id)}" title="拖曳 Path 到對話節點，將此摘要載入該節點（接續／開分支時自動貼入終端機）" aria-label="拖曳以把摘要載入到其他節點">${ico('link', 'ico-xs')}</button>`
@@ -2257,6 +2278,7 @@ function renderTree() {
           <span class="node-ico ${n.kind}${isArt ? ` ${n.artifactType || 'md'}` : ''}">${nodeTypeIcon(n.kind, n.artifactType)}</span>
           ${titleHtml}
           ${loadBadgesHtml}
+          ${conclMark}
           ${pinMark}
           ${minToggleBtn}
           ${branchStartPill}
@@ -2381,10 +2403,13 @@ function renderTree() {
   const tracePaths = [];
   const traceDots = [];
   for (const n of nodes) {
-    if (n.kind !== 'summary' || n.x === undefined || !(n.summaryLinks || []).length) continue;
-    if (n.summaryStatus === 'generating' || n.summaryStatus === 'error') continue;
+    const isSumSrc = n.kind === 'summary';
+    const srcLinks = isSumSrc ? (n.summaryLinks || []) : ((isConvTurn(n) && n.ann && n.ann.concl && n.ann.concl.links) || []);
+    if (n.x === undefined || !srcLinks.length) continue;
+    if (isSumSrc && (n.summaryStatus === 'generating' || n.summaryStatus === 'error')) continue;
     const hot = state.loadHoverSumId === n.id;
-    for (const tid of n.summaryLinks) {
+    const kindCls = isSumSrc ? '' : ' concl';
+    for (const tid of srcLinks) {
       const tgt = byId.get(tid);
       if (!tgt || tgt.x === undefined) continue;
       const x1 = isMM ? n.x + n.w : n.x + n.w / 2;
@@ -2397,11 +2422,11 @@ function renderTree() {
         ? `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`
         : `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`;
       const lKey = `load:${n.id}->${tid}`;
-      const lTip = `摘要載入連線：${turnDisplayTitle(n.id, 'AI 摘要').slice(0, 24)} → ${turnDisplayTitle(tid, '節點').slice(0, 24)}（點擊跳躍置中，再點一次跳回）`;
-      edgeKeys.push(`load|${hot ? 1 : 0}|${d}`);
-      tracePaths.push(`<path class="load-edge${hot ? ' is-hot' : ''}" data-edge-key="${esc(lKey)}" d="${d}"/>`);
+      const lTip = `${isSumSrc ? '摘要' : '結論'}載入連線：${turnDisplayTitle(n.id, isSumSrc ? 'AI 摘要' : '節點').slice(0, 24)} → ${turnDisplayTitle(tid, '節點').slice(0, 24)}（點擊跳躍置中，再點一次跳回）`;
+      edgeKeys.push(`load|${isSumSrc ? 's' : 'c'}|${hot ? 1 : 0}|${d}`);
+      tracePaths.push(`<path class="load-edge${kindCls}${hot ? ' is-hot' : ''}" data-edge-key="${esc(lKey)}" d="${d}"/>`);
       tracePaths.push(`<path class="edge-hit load-hit" data-edge-key="${esc(lKey)}" data-edge-from="${esc(n.id)}" data-edge-to="${esc(tid)}" data-x1="${x1}" data-y1="${y1}" data-x2="${x2}" data-y2="${y2}" d="${d}"><title>${esc(lTip)}</title></path>`);
-      traceDots.push(`<circle class="load-dot${hot ? ' is-hot' : ''}" cx="${x2}" cy="${y2}" r="4"/>`);
+      traceDots.push(`<circle class="load-dot${kindCls}${hot ? ' is-hot' : ''}" cx="${x2}" cy="${y2}" r="4"/>`);
     }
   }
 
@@ -3053,6 +3078,11 @@ $('nodes').addEventListener('click', (e) => {
     toggleNodePin(id);
     return;
   }
+  if (act && act.dataset.act === 'concl') {
+    e.stopPropagation();
+    toggleConclusion(id);
+    return;
+  }
   if (act && act.dataset.act === 'resume') { openTerminalAt({ from: id, branch: false }); return; }
   if (act && act.dataset.act === 'branch') { openTerminalAt({ from: id, branch: true }); return; }
   if (act && act.dataset.act === 'delete-turn') {
@@ -3229,7 +3259,7 @@ function scheduleView() {
 
 let drag = null, dragMoved = false;
 elCanvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .minimap, .new-session-overlay, button')) return;
+  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .minimap, .concl-drawer, .new-session-overlay, button')) return;
   stopSmoothPan();
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
@@ -3256,6 +3286,12 @@ window.addEventListener('pointerup', () => {
   setTimeout(() => { dragMoved = false; }, 0);
 });
 elCanvas.addEventListener('wheel', (e) => {
+  if (e.target.closest('.concl-drawer')) {
+    // 抽屜內滾輪改為橫向捲動卡片列
+    e.preventDefault();
+    $('conclList').scrollLeft += Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    return;
+  }
   if (state.pendingNew || e.target.closest('.know-hud-card, .mem-hud-card')) return;
   e.preventDefault();
   stopSmoothPan();
@@ -3633,12 +3669,12 @@ async function loadDetail(id, scrollTop) {
   const loadedSums = loadedSummariesFor(d.id);
   if (loadedSums.length) {
     parts.push(`<div class="detail-diagrams-bar detail-loaded-bar">
-      <div class="detail-diagrams-label">${ico('link', 'ico-xs')}<span>已載入的 AI 摘要（${loadedSums.length}）</span>
-        <button type="button" class="mini btn-ico detail-loaded-paste" data-load-paste="${esc(d.id)}" title="把已載入的摘要貼入下方終端機輸入框（不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
+      <div class="detail-diagrams-label">${ico('link', 'ico-xs')}<span>已載入的摘要／結論（${loadedSums.length}）</span>
+        <button type="button" class="mini btn-ico detail-loaded-paste" data-load-paste="${esc(d.id)}" title="把已載入的摘要與結論貼入下方終端機輸入框（不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
       </div>
       <div class="detail-diagrams-list">${loadedSums.map(sid => `<span class="load-chip">
-        <button type="button" class="detail-diag-chip" data-diag-jump="${esc(sid)}" title="跳至摘要節點"><span class="sum-badge">摘要</span><span class="diag-chip-title">${esc(turnDisplayTitle(sid, 'AI 摘要'))}</span></button>
-        <button type="button" class="load-chip-x" data-load-unlink="${esc(sid)}" data-load-target="${esc(d.id)}" title="解除載入" aria-label="解除載入此摘要">${ico('x', 'ico-xs')}</button>
+        <button type="button" class="detail-diag-chip" data-diag-jump="${esc(sid)}" title="跳至來源節點"><span class="sum-badge${String(sid).startsWith('sum-') ? '' : ' concl'}">${String(sid).startsWith('sum-') ? '摘要' : '結論'}</span><span class="diag-chip-title">${esc(turnDisplayTitle(sid, String(sid).startsWith('sum-') ? 'AI 摘要' : '節點'))}</span></button>
+        <button type="button" class="load-chip-x" data-load-unlink="${esc(sid)}" data-load-target="${esc(d.id)}" title="解除載入" aria-label="解除載入">${ico('x', 'ico-xs')}</button>
       </span>`).join('')}</div>
     </div>`);
   }
@@ -4356,12 +4392,17 @@ $('detailBody').addEventListener('click', async (e) => {
   }
   const loadPaste = e.target.closest('[data-load-paste]');
   if (loadPaste) {
-    pasteToTerminalOrCopy(formatLoadedSummariesPrompt(loadPaste.dataset.loadPaste), '已載入的摘要');
+    const tid = loadPaste.dataset.loadPaste;
+    (async () => {
+      const text = await buildLoadedPrompt(tid);
+      const ok = await confirmLongPaste(text, `「${turnDisplayTitle(tid, '節點').slice(0, 24)}」已載入的摘要與結論`);
+      if (ok) pasteToTerminalOrCopy(ok, '已載入的內容');
+    })();
     return;
   }
   const loadUnlink = e.target.closest('[data-load-unlink]');
   if (loadUnlink) {
-    setSummaryLink(loadUnlink.dataset.loadUnlink, loadUnlink.dataset.loadTarget, { unlink: true });
+    setLoadLink(loadUnlink.dataset.loadUnlink, loadUnlink.dataset.loadTarget, { unlink: true });
     return;
   }
   const sumCopy = e.target.closest('[data-sum-copy]');
@@ -4517,11 +4558,220 @@ function formatSummaryPromptClient(t) {
   return lines.join('\n');
 }
 
-function formatLoadedSummariesPrompt(turnId) {
-  const blocks = loadedSummariesFor(turnId).map(id => formatSummaryPromptClient(findTurn(id))).filter(Boolean);
-  if (!blocks.length) return '';
-  return `以下是先前整理好的重點摘要，請作為接下來對話的背景脈絡：\n\n${blocks.join('\n\n')}`;
+// 一般對話節點的回覆原文（精簡版被截斷時改抓全文）
+async function fetchTurnReplyText(turnId) {
+  if (!state.current || !turnId) return '';
+  const base = groupUrl('turn') + `?id=${encodeURIComponent(turnId)}`;
+  let r = await fetch(base);
+  if (!r.ok) throw new Error('讀取節點內容失敗');
+  let d = await r.json();
+  if (d && d.truncated) {
+    const r2 = await fetch(base + '&full=1');
+    if (r2.ok) d = await r2.json();
+  }
+  return (Array.isArray(d && d.items) ? d.items : [])
+    .filter(it => it && it.t === 'text' && it.text && it.text.trim())
+    .map(it => it.text.trim())
+    .join('\n\n');
 }
+
+// 單一載入來源要貼入的文字：AI 摘要用重點條列，一般節點用該回合 Claude 回覆原文
+async function formatLoadSourceText(srcId) {
+  const t = findTurn(srcId);
+  if (!t) return '';
+  if (t.kind === 'summary') return formatSummaryPromptClient(t);
+  const reply = await fetchTurnReplyText(srcId);
+  if (!reply) return '';
+  const title = turnDisplayTitle(srcId, '').slice(0, 60);
+  return `【參考結論】${title}\n${reply}`;
+}
+
+async function buildLoadedPrompt(turnId) {
+  const ids = loadedSummariesFor(turnId);
+  const blocks = (await Promise.all(ids.map(id => formatLoadSourceText(id).catch(() => '')))).filter(Boolean);
+  if (!blocks.length) return '';
+  return `以下是先前整理好的重點與結論，請作為接下來對話的背景脈絡：\n\n${blocks.join('\n\n')}`;
+}
+
+// 超過門檻的內容先開預覽視窗讓使用者確認或刪改；回傳最終文字，取消則回傳 null
+const PASTE_PREVIEW_CHARS = 4000;
+function confirmLongPaste(text, info = '') {
+  const s = String(text || '');
+  if (!s.trim() || s.length <= PASTE_PREVIEW_CHARS) return Promise.resolve(s.trim() ? s : null);
+  const dlg = $('pastePreviewDialog');
+  const ta = $('pastePreviewText');
+  ta.value = s;
+  $('pastePreviewInfo').textContent = info;
+  const syncCount = () => { $('pastePreviewCount').textContent = `${ta.value.length.toLocaleString()} 字（超過 ${PASTE_PREVIEW_CHARS.toLocaleString()} 字，貼入前請確認）`; };
+  syncCount();
+  ta.oninput = syncCount;
+  dlg.returnValue = '';
+  return new Promise((resolve) => {
+    dlg.addEventListener('close', () => {
+      ta.oninput = null;
+      resolve(dlg.returnValue === 'ok' && ta.value.trim() ? ta.value : null);
+    }, { once: true });
+    dlg.showModal();
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+    ta.scrollTop = 0;
+  });
+}
+
+// 載入連結的統一入口：來源是 AI 摘要走摘要連結，其餘走結論連結
+function setLoadLink(srcId, targetTurnId, opts = {}) {
+  const t = findTurn(srcId);
+  if ((t && t.kind === 'summary') || String(srcId || '').startsWith('sum-')) return setSummaryLink(srcId, targetTurnId, opts);
+  return setConclusionLink(srcId, targetTurnId, opts);
+}
+
+async function setConclusionLink(srcId, targetTurnId, { unlink = false } = {}) {
+  if (!state.current || !srcId || !targetTurnId) return false;
+  const title = turnDisplayTitle(targetTurnId, '節點').slice(0, 24);
+  try {
+    const res = await post(groupUrl('conclusion'), unlink ? { turnId: srcId, unlink: targetTurnId } : { turnId: srcId, link: targetTurnId });
+    const cur = findTurn(srcId);
+    if (cur && res && res.ann) cur.ann = res.ann;
+    state.lastTreeVisualSig = '';
+    renderTree();
+    refreshDetailIfLive();
+    if (unlink) {
+      toast(`已解除「${title}」的結論載入`, 2200);
+    } else if (res && res.changed === false) {
+      toast('這個結論已載入此節點', 2000);
+    } else {
+      const activeId = state.tree ? resolveTermActiveNodeId(state.tree) : null;
+      if (activeId === targetTurnId && state.activeTerm && state.activeTerm.alive) {
+        const text = await formatLoadSourceText(srcId);
+        const ok = await confirmLongPaste(text, `結論「${turnDisplayTitle(srcId, '節點').slice(0, 24)}」`);
+        if (ok) await pasteToTerminalOrCopy(ok, '結論');
+      } else {
+        toast(`已將結論載入「${title}」：在該節點接續或開新分支時會自動貼入終端機`, 3400);
+      }
+    }
+    return true;
+  } catch (err) {
+    toast((unlink ? '解除載入失敗：' : '載入結論失敗：') + err.message, 3500);
+    return false;
+  }
+}
+
+// ---------- 結論抽屜（畫布頂部）：主動丟進來的倉庫，從卡片拉 Path 到畫布上的對話節點 ----------
+function conclusionTurns() {
+  const tree = state.tree;
+  if (!tree || !Array.isArray(tree.turns)) return [];
+  return tree.turns
+    .filter(t => t.ann && t.ann.concl && (isConvTurn(t) || (t.kind === 'summary' && t.summaryStatus !== 'generating' && t.summaryStatus !== 'error')))
+    .sort((a, b) => String(a.ann.concl.at || '').localeCompare(String(b.ann.concl.at || '')));
+}
+function conclLinksOf(t) {
+  if (!t) return [];
+  const raw = t.kind === 'summary' ? (t.summaryLinks || []) : ((t.ann && t.ann.concl && t.ann.concl.links) || []);
+  return raw.filter(id => !!findTurn(id));
+}
+
+const CONCL_OPEN_KEY = 'sm.conclDrawerOpen';
+let conclOpen = true;
+try { conclOpen = localStorage.getItem(CONCL_OPEN_KEY) !== '0'; } catch { /* 預設展開 */ }
+function setConclDrawerOpen(open) {
+  conclOpen = !!open;
+  try { localStorage.setItem(CONCL_OPEN_KEY, conclOpen ? '1' : '0'); } catch { /* 忽略 */ }
+  $('conclDrawer').classList.toggle('open', conclOpen);
+  $('conclToggle').setAttribute('aria-expanded', String(conclOpen));
+}
+
+let lastConclSig = null;
+function renderConclDrawer() {
+  const box = $('conclDrawer');
+  if (!box) return;
+  box.classList.toggle('hidden', !state.tree);
+  if (!state.tree) return;
+  const items = conclusionTurns();
+  const colorOf = (id) => {
+    const n = state.lastNodes.find(x => x.id === id);
+    return n && n.branchColor !== undefined && n.branchColor !== '' ? n.branchColor : '';
+  };
+  const sig = (state.current ? state.current.key : '') + '|' + state.selected + '|' + conclOpen + '|' + (state.loadHoverSumId || '') + '|'
+    + items.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${conclLinksOf(t).length}:${colorOf(t.id)}`).join('|');
+  if (sig === lastConclSig) return;
+  lastConclSig = sig;
+  box.classList.toggle('open', conclOpen);
+  box.classList.toggle('is-empty', !items.length);
+  $('conclToggle').setAttribute('aria-expanded', String(conclOpen));
+  $('conclToggle').innerHTML = `${ico('flag', 'ico-xs')}<span>結論</span><span class="concl-cnt">${items.length || ''}</span>${ico(conclOpen ? 'chevron-up' : 'chevron-down', 'ico-xs')}`;
+  $('conclList').innerHTML = items.length
+    ? items.map((t) => {
+      const isSum = t.kind === 'summary';
+      const title = turnDisplayTitle(t.id, '') || (isSum ? 'AI 摘要' : '（未命名節點）');
+      const short = title.length > 26 ? title.slice(0, 26) + '…' : title;
+      const links = conclLinksOf(t).length;
+      const color = colorOf(t.id);
+      const style = color !== '' ? ` style="--pin-c:var(--b${color})"` : '';
+      const on = state.selected === t.id || state.loadHoverSumId === t.id;
+      return `<div class="concl-card${on ? ' on' : ''}" data-concl-id="${esc(t.id)}"${style}>
+          <button type="button" class="concl-go" data-concl-go="${esc(t.id)}" title="跳至節點：${esc(title)}">
+            <span class="concl-kind" aria-hidden="true">${ico(isSum ? 'sparkles' : 'message-square', 'ico-xs')}</span>
+            <span class="concl-lbl">${esc(short)}</span>
+            ${links ? `<span class="concl-links" title="已載入到 ${links} 個節點">${ico('link', 'ico-xs')}${links}</span>` : ''}
+          </button>
+          <button type="button" class="concl-port" data-concl-port="${esc(t.id)}" title="按住拖曳 Path 到畫布上的對話節點，把這個${isSum ? '摘要' : '結論'}載入該節點" aria-label="拖曳以載入到其他節點">${ico('link', 'ico-xs')}</button>
+          <button type="button" class="concl-x" data-concl-off="${esc(t.id)}" title="移出結論抽屜" aria-label="移出結論抽屜：${esc(short)}">${ico('x', 'ico-xs')}</button>
+        </div>`;
+    }).join('')
+    : `<div class="concl-empty">按節點卡片上的 ${ico('flag', 'ico-xs')}（或按住拖到這裡）就會放進結論抽屜，之後從卡片右側的 ${ico('link', 'ico-xs')} 拉 Path 到其他節點即可載入</div>`;
+}
+
+async function toggleConclusion(id, force) {
+  const t = findTurn(id);
+  if (!t || !state.current) return;
+  const next = typeof force === 'boolean' ? force : !(t.ann && t.ann.concl);
+  const prevAnn = t.ann;
+  const lostLinks = !next && t.kind !== 'summary' ? conclLinksOf(t).length : 0;
+  const optimistic = { ...(t.ann || { title: '', note: '', tags: [] }) };
+  if (next) optimistic.concl = (t.ann && t.ann.concl) || { at: new Date().toISOString(), links: [] };
+  else delete optimistic.concl;
+  t.ann = optimistic;
+  state.lastTreeVisualSig = '';
+  renderTree();
+  try {
+    const d = await post(groupUrl('conclusion'), { turnId: id, on: next });
+    const cur = findTurn(id);
+    if (cur) cur.ann = d.ann;
+    state.lastTreeVisualSig = '';
+    if (next && !conclOpen) setConclDrawerOpen(true);
+    renderTree();
+    toast(next
+      ? '已放進結論抽屜：從抽屜卡片右側的連結埠拉 Path 到其他節點即可載入'
+      : (lostLinks ? `已移出結論抽屜（${lostLinks} 條載入連線一併移除）` : '已移出結論抽屜'), 2800);
+  } catch (err) {
+    const cur = findTurn(id);
+    if (cur) cur.ann = prevAnn;
+    state.lastTreeVisualSig = '';
+    renderTree();
+    toast('結論抽屜更新失敗：' + err.message, 3500);
+  }
+}
+
+$('conclToggle').addEventListener('click', () => { setConclDrawerOpen(!conclOpen); lastConclSig = null; renderConclDrawer(); });
+$('conclList').addEventListener('click', (e) => {
+  const off = e.target.closest('[data-concl-off]');
+  if (off) { e.stopPropagation(); toggleConclusion(off.dataset.conclOff, false); return; }
+  const go = e.target.closest('[data-concl-go]');
+  if (go) jumpToPinned(go.dataset.conclGo);
+});
+$('conclList').addEventListener('pointerover', (e) => {
+  if (document.body.classList.contains('hud-linking')) return;  // 拖曳中不重繪，避免換掉拖曳來源元素
+  const card = e.target.closest('.concl-card[data-concl-id]');
+  const id = card ? card.dataset.conclId : null;
+  if ((state.loadHoverSumId || null) === id) return;
+  state.loadHoverSumId = id;
+  renderTree();
+});
+$('conclList').addEventListener('pointerleave', () => {
+  if (!state.loadHoverSumId) return;
+  state.loadHoverSumId = null;
+  renderTree();
+});
 
 function renderSummaryLoadSection(sumId) {
   const links = summaryLinksOf(sumId);
@@ -4572,15 +4822,17 @@ async function setSummaryLink(sumId, targetTurnId, { unlink = false } = {}) {
 
 // 從節點接續／開分支時，把已載入的摘要貼入新終端機（等 CLI 啟用 bracketed paste 後才貼，避免換行被當成送出）
 async function pasteLoadedSummariesOnOpen(turnId, term, { reused = false } = {}) {
-  const text = formatLoadedSummariesPrompt(turnId);
-  if (!text || !term || !term.id) return;
   const cnt = loadedSummariesFor(turnId).length;
+  if (!cnt || !term || !term.id) return;
   if (reused) {
-    toast(`此節點已載入 ${cnt} 份摘要；終端機沿用既有分頁，如需再次帶入請在詳情頁按「貼入終端機」`, 4200);
+    toast(`此節點已載入 ${cnt} 份摘要／結論；終端機沿用既有分頁，如需再次帶入請在詳情頁按「貼入終端機」`, 4200);
     return;
   }
   if (!window.TermPanel || typeof window.TermPanel.pasteWhenReady !== 'function') return;
-  toast(`已載入 ${cnt} 份摘要，終端機就緒後會自動貼入…`, 2600);
+  const built = await buildLoadedPrompt(turnId);
+  const text = await confirmLongPaste(built, `「${turnDisplayTitle(turnId, '節點').slice(0, 24)}」已載入的 ${cnt} 份摘要／結論`);
+  if (!text) return;
+  toast(`已載入 ${cnt} 份摘要／結論，終端機就緒後會自動貼入…`, 2600);
   const res = await window.TermPanel.pasteWhenReady(term.id, text);
   if (res && res.ok) {
     toast(`已把 ${cnt} 份載入的摘要貼入終端機（尚未送出，確認後按 Enter）`, 3200);
@@ -4690,16 +4942,51 @@ $('nodes').addEventListener('pointerleave', () => {
   let link = null;
   let overlay = null;
 
+  // 模式：sum＝摘要節點連結埠、card＝結論抽屜卡片連結埠（拖到對話節點＝載入）；grip＝節點上的結論鈕（拖進抽屜＝放入，拖到結論卡＝把該結論載入此節點）
+  const SRC_SEL = {
+    sum: (id) => `#nodes .sum-link-port[data-link-port="${CSS.escape(id)}"]`,
+    card: (id) => `#conclList .concl-port[data-concl-port="${CSS.escape(id)}"]`,
+    grip: (id) => `#nodes .node-concl-btn[data-concl-grip="${CSS.escape(id)}"]`,
+  };
+  const drawerTarget = (hit, srcId) => {
+    const drawer = hit.closest('#conclDrawer');
+    if (!drawer) return null;
+    const src = findTurn(srcId);
+    const already = !!(src && src.ann && src.ann.concl);
+    return { el: drawer, id: srcId, kind: 'drawer', ok: !already, reason: already ? '已在結論抽屜中' : '' };
+  };
   const nodeAt = (x, y) => {
+    if (!link) return null;
     const hit = document.elementFromPoint(x, y);
-    const el = hit && hit.closest('#nodes .node[data-id]');
-    if (!el || !link) return null;
-    const turn = findTurn(el.dataset.id);
+    if (!hit) return null;
     const src = findTurn(link.sumId);
+    if (link.mode === 'grip') {
+      const card = hit.closest('#conclList .concl-card[data-concl-id]');
+      if (card) {
+        const cid = card.dataset.conclId;
+        const ct = findTurn(cid);
+        let ok = Boolean(src && isConvTurn(src));
+        let reason = ok ? '' : '只能把結論載入到對話回合節點';
+        if (ok && cid === link.sumId) { ok = false; reason = '不能把結論載入到它自己'; }
+        if (ok && ct && ct.kind === 'summary' && ct.parent === link.sumId) { ok = false; reason = '不能載入到摘要的來源節點'; }
+        return { el: card, id: cid, kind: 'card', ok, reason };
+      }
+      const dt = drawerTarget(hit, link.sumId);
+      if (dt && !dt.ok) dt.reason = '已在結論抽屜中（拖到某張結論卡上，可把那個結論載入這個節點）';
+      return dt;
+    }
+    if (link.mode === 'sum') {
+      const dt = drawerTarget(hit, link.sumId);
+      if (dt) return dt;
+    }
+    const el = hit.closest('#nodes .node[data-id]');
+    if (!el) return null;
+    const turn = findTurn(el.dataset.id);
     let ok = Boolean(turn && isConvTurn(turn) && !/\bghost-/.test(el.className));
     let reason = ok ? '' : '只能載入到對話回合節點';
-    if (ok && src && src.parent === turn.id) { ok = false; reason = '不能載入到摘要的來源節點'; }
-    return { el, id: el.dataset.id, ok, reason };
+    if (ok && turn.id === link.sumId) { ok = false; reason = '不能載入到它自己'; }
+    if (ok && src && src.kind === 'summary' && src.parent === turn.id) { ok = false; reason = '不能載入到摘要的來源節點'; }
+    return { el, id: el.dataset.id, kind: 'node', ok, reason };
   };
 
   const ensureOverlay = () => {
@@ -4724,7 +5011,7 @@ $('nodes').addEventListener('pointerleave', () => {
     const svg = ensureOverlay();
     if (!link.srcEl.isConnected) {
       // 拖曳途中節點可能因串流更新被重繪，重新抓取同一張摘要的連結埠
-      const fresh = elNodes.querySelector(`.sum-link-port[data-link-port="${CSS.escape(link.sumId)}"]`);
+      const fresh = document.querySelector(SRC_SEL[link.mode](link.sumId));
       if (fresh) {
         fresh.classList.add('is-link-src');
         link.srcEl = fresh;
@@ -4742,9 +5029,14 @@ $('nodes').addEventListener('pointerleave', () => {
     c2.setAttribute('cx', x2); c2.setAttribute('cy', y2);
     const tgt = link.target;
     const tip = svg.querySelector('text');
+    const tipOk = (t) => {
+      if (t.kind === 'drawer') return '放開以放進結論抽屜';
+      if (t.kind === 'card') return `放開：把「${turnDisplayTitle(t.id, '結論').slice(0, 16)}」載入這個節點`;
+      return `放開以載入到「${turnDisplayTitle(t.id, '節點').slice(0, 18)}」`;
+    };
     tip.textContent = tgt
-      ? (tgt.ok ? `放開以載入到「${turnDisplayTitle(tgt.id, '節點').slice(0, 18)}」` : tgt.reason)
-      : '拖到對話節點上載入此摘要';
+      ? (tgt.ok ? tipOk(tgt) : tgt.reason)
+      : (link.mode === 'grip' ? '拖到上方結論抽屜（或抽屜裡的某張結論卡）' : (link.mode === 'card' ? '拖到對話節點上載入此結論' : '拖到對話節點上載入此摘要'));
     tip.setAttribute('x', x2 + 12);
     tip.setAttribute('y', y2 - 10);
     svg.classList.toggle('has-target', Boolean(tgt && tgt.ok));
@@ -4754,7 +5046,10 @@ $('nodes').addEventListener('pointerleave', () => {
     if (!link || !link.active) return;
     const c = elCanvas.getBoundingClientRect();
     let vx = 0, vy = 0;
-    if (link.x >= c.left && link.x <= c.right && link.y >= c.top && link.y <= c.bottom) {
+    // 拖往抽屜時不平移畫布；指標還在抽屜上時也不平移
+    const dr = $('conclDrawer').getBoundingClientRect();
+    const overDrawer = link.x >= dr.left && link.x <= dr.right && link.y >= dr.top && link.y <= dr.bottom;
+    if (link.mode !== 'grip' && !overDrawer && link.x >= c.left && link.x <= c.right && link.y >= c.top && link.y <= c.bottom) {
       if (link.x < c.left + EDGE) vx = (c.left + EDGE - link.x) / EDGE;
       else if (link.x > c.right - EDGE) vx = -(link.x - (c.right - EDGE)) / EDGE;
       if (link.y < c.top + EDGE) vy = (c.top + EDGE - link.y) / EDGE;
@@ -4776,10 +5071,15 @@ $('nodes').addEventListener('pointerleave', () => {
     stopSmoothPan();
     window.getSelection().removeAllRanges();
     document.body.classList.add('hud-linking');
+    // 拖曳期間把指標鎖在 body：來源元素若因重繪被換掉，後續 move／up 事件仍會送達
+    try { document.body.setPointerCapture(link.pid); } catch { /* 不支援就算了 */ }
+    if (link.mode !== 'card') $('conclDrawer').classList.add('drop-ready');
     link.srcEl.classList.add('is-link-src');
     const node = link.srcEl.closest('.node');
     if (node) node.classList.add('is-link-src-node');
-    ensureOverlay().style.display = '';
+    const ov = ensureOverlay();
+    ov.setAttribute('class', `hud-link-overlay ${link.mode === 'sum' ? 'kind-sum' : 'kind-concl'}`);
+    ov.style.display = '';
     link.raf = requestAnimationFrame(autoPan);
   };
 
@@ -4793,6 +5093,8 @@ $('nodes').addEventListener('pointerleave', () => {
       if (node) node.classList.remove('is-link-src-node');
     }
     document.body.classList.remove('hud-linking');
+    try { if (document.body.hasPointerCapture(link.pid)) document.body.releasePointerCapture(link.pid); } catch { /* 忽略 */ }
+    $('conclDrawer').classList.remove('drop-ready');
     if (overlay) overlay.style.display = 'none';
     window.removeEventListener('pointermove', onMove, true);
     window.removeEventListener('pointerup', onUp, true);
@@ -4823,17 +5125,22 @@ $('nodes').addEventListener('pointerleave', () => {
 
   function onUp(e) {
     if (!link || e.pointerId !== link.pid) return;
-    const { active, target, sumId } = link;
+    const { active, target, sumId, mode } = link;
     cleanup();
     swallowNextClick();
     if (!active) {
+      if (mode === 'grip') { toggleConclusion(sumId); return; }
+      if (mode === 'card') { toast('按住連結埠拖曳到畫布上的對話節點，即可把這個結論載入該節點', 2600); return; }
       // 單擊連結埠：選取摘要節點並提示操作方式
       selectTurn(sumId);
       toast('按住連結埠拖曳到對話節點，即可把這份摘要載入該節點', 2600);
       return;
     }
-    if (target && target.ok) setSummaryLink(sumId, target.id);
-    else if (target) toast(target.reason, 2200);
+    if (!target) return;
+    if (!target.ok) { toast(target.reason, 2200); return; }
+    if (target.kind === 'drawer') toggleConclusion(sumId, true);
+    else if (target.kind === 'card') setLoadLink(target.id, sumId);
+    else setLoadLink(sumId, target.id);
   }
 
   function onCancel(e) { if (link && e.pointerId === link.pid) cleanup(); }
@@ -4846,14 +5153,34 @@ $('nodes').addEventListener('pointerleave', () => {
     if (wasActive) swallowNextClick();
   }
 
+  const begin = (e, mode, id, el) => {
+    e.preventDefault();
+    e.stopPropagation();
+    link = {
+      mode, sumId: id, srcEl: el, srcRect: el.getBoundingClientRect(),
+      pid: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY,
+      active: false, target: null, raf: 0,
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKey, true);
+  };
+  $('conclList').addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || link) return;
+    const port = e.target.closest('.concl-port[data-concl-port]');
+    if (port) begin(e, 'card', port.dataset.conclPort, port);
+  });
   elNodes.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || link) return;
+    const grip = e.target.closest('.node-concl-btn[data-concl-grip]');
+    if (grip) { begin(e, 'grip', grip.dataset.conclGrip, grip); return; }
     const port = e.target.closest('.sum-link-port[data-link-port]');
     if (!port) return;
     e.preventDefault();
     e.stopPropagation();
     link = {
-      sumId: port.dataset.linkPort, srcEl: port, srcRect: port.getBoundingClientRect(),
+      mode: 'sum', sumId: port.dataset.linkPort, srcEl: port, srcRect: port.getBoundingClientRect(),
       pid: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY,
       active: false, target: null, raf: 0,
     };

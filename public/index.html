@@ -130,6 +130,12 @@
       <svg id="edges" class="edges" aria-hidden="true"></svg>
       <div id="nodes"></div>
     </div>
+    <section id="conclDrawer" class="concl-drawer hidden" aria-label="結論抽屜">
+      <button type="button" id="conclToggle" class="concl-tab" aria-expanded="false" aria-controls="conclBody" title="結論抽屜：把有價值的節點放進來，再從這裡拉 Path 載入到其他節點"></button>
+      <div id="conclBody" class="concl-body">
+        <div id="conclList" class="concl-list"></div>
+      </div>
+    </section>
     <div id="empty" class="empty">選擇左側的對話，或按「新對話」啟動終端機。</div>
     <div id="newSessionOverlay" class="new-session-overlay hidden" role="status" aria-live="polite">
       <div class="nso-card">
@@ -165,10 +171,10 @@
         <span class="hud-dot" aria-hidden="true"></span>
         <select id="tagFilter" aria-label="依 Tag 篩選節點"><option value="">Tag：全部</option></select>
       </label>
-      <label id="jumpWrap" class="hud-btn hud-overlay" title="跳至書籤或 AI 摘要節點">
+      <label id="jumpWrap" class="hud-btn hud-overlay" title="跳至書籤、結論或 AI 摘要節點">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/></svg>
         <span id="jumpCnt" class="hud-cnt" aria-hidden="true"></span>
-        <select id="jumpSelect" aria-label="跳至書籤或 AI 摘要節點"><option value="">跳至節點…</option></select>
+        <select id="jumpSelect" aria-label="跳至書籤、結論或 AI 摘要節點"><option value="">跳至節點…</option></select>
       </label>
       <label id="onlyActiveWrap" class="hud-btn hud-overlay" title="只看目前分支（隱藏不在目前分支上的節點）">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
@@ -347,6 +353,22 @@
       <span class="ann-state muted" data-ann-state></span>
       <span id="noteDialogCount" class="ann-dlg-hint muted"></span>
       <button type="submit" value="done" class="primary">完成</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="pastePreviewDialog" class="new-dialog ann-dialog ann-note-dialog" closedby="any" aria-labelledby="pastePreviewTitle">
+  <form id="pastePreviewForm" method="dialog">
+    <h1 id="pastePreviewTitle" class="nd-title">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19h8"/><path d="m4 17 6-6-6-6"/></svg>
+      <span>確認要貼入終端機的內容</span>
+    </h1>
+    <div id="pastePreviewInfo" class="ann-dlg-node muted"></div>
+    <textarea id="pastePreviewText" class="ann-note ann-dlg-field" rows="14" aria-label="要貼入終端機的內容（可先刪改）" spellcheck="false"></textarea>
+    <div class="nd-foot ann-dlg-foot">
+      <span id="pastePreviewCount" class="ann-dlg-hint muted"></span>
+      <button type="submit" value="cancel">取消</button>
+      <button type="submit" value="ok" class="primary">貼入終端機</button>
     </div>
   </form>
 </dialog>

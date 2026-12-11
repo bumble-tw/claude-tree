@@ -2430,6 +2430,82 @@ body.hud-linking * { cursor: crosshair !important; user-select: none !important;
 .node .acts button.node-pin-btn.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .node .acts button.node-pin-btn.on:hover { background: var(--accent-solid); color: #fff; border-color: var(--accent-solid); }
 .node-pin-mark { flex: none; display: inline-flex; color: var(--accent); }
+.node-concl-mark { flex: none; display: inline-flex; color: var(--b2); }
+.node .acts button.node-concl-btn {
+  width: 24px; height: 24px; padding: 0; cursor: grab; touch-action: none;
+  color: var(--muted); border-color: var(--line); background: var(--panel);
+}
+.node .acts button.node-concl-btn:hover { background: var(--b2); color: #fff; border-color: var(--b2); }
+.node .acts button.node-concl-btn.on { color: var(--b2); border-color: var(--b2); background: color-mix(in srgb, var(--b2) 14%, var(--panel)); }
+.node .acts button.node-concl-btn.is-link-src { opacity: 1; background: var(--b2); color: #fff; cursor: grabbing; }
+
+/* 結論抽屜：畫布頂部置中，收合時只剩一個頁籤 */
+.concl-drawer {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 5;
+  max-width: min(760px, calc(100% - 120px));
+  display: flex; flex-direction: column; align-items: center;
+  pointer-events: none;
+}
+.concl-drawer > * { pointer-events: auto; }
+.concl-tab {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: color-mix(in srgb, var(--panel-elev) 92%, transparent); backdrop-filter: blur(8px);
+  color: var(--text); box-shadow: var(--shadow-md);
+}
+.concl-tab .ico:first-child { color: var(--b2); }
+.concl-tab:hover { border-color: var(--b2); }
+.concl-cnt {
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; font-size: 10px; line-height: 16px; text-align: center;
+  background: var(--b2); color: var(--panel-elev);
+}
+.concl-cnt:empty { display: none; }
+.concl-body {
+  display: none; margin-top: 6px; max-width: 100%; padding: 6px;
+  background: color-mix(in srgb, var(--panel-elev) 94%, transparent); backdrop-filter: blur(8px);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-md);
+}
+.concl-drawer.open .concl-body, .concl-drawer.drop-ready .concl-body { display: block; }
+.concl-drawer.drop-ready .concl-body { border: 1.5px dashed var(--b2); }
+.concl-drawer.link-drop-target .concl-body { background: color-mix(in srgb, var(--b2) 14%, var(--panel-elev)); }
+.concl-drawer.link-drop-invalid .concl-body { border-color: var(--err, #c33); }
+.concl-list { display: flex; gap: 6px; overflow-x: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.concl-empty { font-size: 11.5px; color: var(--muted); padding: 4px 6px; white-space: normal; max-width: 460px; }
+.concl-empty .ico { vertical-align: -2px; }
+.concl-card {
+  --pin-c: var(--b2);
+  flex: none; display: inline-flex; align-items: center; max-width: 260px;
+  border: 1px solid var(--line); border-left: 3px solid var(--pin-c); border-radius: 8px; background: var(--panel);
+}
+.concl-card.on { border-color: var(--b2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--b2) 30%, transparent); }
+.concl-card.link-drop-target { background: color-mix(in srgb, var(--b2) 18%, var(--panel)); border-color: var(--b2); }
+.concl-card.link-drop-invalid { border-color: var(--err, #c33); }
+.concl-go {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0; min-height: 28px; padding: 0 6px 0 7px;
+  border: 0; background: transparent; color: var(--text); font-size: 12px;
+}
+.concl-kind { display: inline-flex; color: var(--muted); flex: none; }
+.concl-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.concl-links { display: inline-flex; align-items: center; gap: 2px; font-size: 10.5px; color: var(--b2); flex: none; }
+.concl-port, .concl-x {
+  flex: none; width: 24px; height: 24px; padding: 0; margin-right: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted);
+}
+.concl-port { cursor: grab; touch-action: none; color: var(--b2); }
+.concl-port:hover, .concl-port.is-link-src { background: var(--b2); color: #fff; }
+.concl-port.is-link-src { cursor: grabbing; }
+.concl-x:hover { background: var(--panel2); border-color: var(--line); color: var(--text); }
+@media (max-width: 640px) { .concl-drawer { max-width: calc(100% - 32px); } }
+
+/* 結論 → 已載入節點的連線、徽章（綠色，與摘要的琥珀色區隔） */
+.edges path.load-edge.concl { stroke: var(--b2); }
+.edges circle.load-dot.concl { fill: var(--b2); }
+.node-load-badge.concl { border-color: color-mix(in srgb, var(--b2) 55%, var(--line)); background: color-mix(in srgb, var(--b2) 14%, var(--panel-elev)); }
+button.node-load-badge.concl:hover { background: var(--b2); color: var(--bg); }
+.sum-badge.concl { background: color-mix(in srgb, var(--b2) 16%, var(--panel)); color: var(--b2); }
+.hud-link-overlay.kind-concl path { stroke: var(--b2); }
+.hud-link-overlay.kind-concl circle { fill: var(--b2); }
 .dm-item.is-on .ico { color: var(--accent); }
 
 /* 終端機切換鈕與下拉選單（原分頁列收進這裡） */
