@@ -463,10 +463,10 @@ test('窄螢幕響應式抽屜不擠壓畫布並支援互斥與遮罩收合', as
   await expect(page.locator('#side')).toHaveClass(/\bhidden\b/);
   await expect(page.locator('#drawerBackdrop')).toHaveClass(/\bhidden\b/);
 
-  // 點擊節點打開右側詳情抽屜
+  // 點擊節點打開右側詳情抽屜：不加遮罩，畫布與終端機維持清楚可操作
   await page.locator('#nodes .node', { hasText: '改用 CLI，Python' }).click();
   await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
-  await expect(page.locator('#drawerBackdrop')).not.toHaveClass(/\bhidden\b/);
+  await expect(page.locator('#drawerBackdrop')).toHaveClass(/\bhidden\b/);
   await page.locator('#closeDetail').click();
   await expect(page.locator('#detail')).toHaveClass(/\bhidden\b/);
 });

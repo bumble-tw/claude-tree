@@ -278,8 +278,8 @@ function syncDrawerBackdrop() {
   const narrow = isNarrow();
   document.body.classList.toggle('narrow', narrow);
   const sideOpen = !$('side').classList.contains('hidden');
-  const detailOpen = !$('detail').classList.contains('hidden');
-  $('drawerBackdrop').classList.toggle('hidden', !(narrow && (sideOpen || detailOpen)));
+  // 只有左側清單抽屜需要遮罩；右側詳情抽屜不加遮罩與模糊，讓畫布與終端機維持清楚可操作
+  $('drawerBackdrop').classList.toggle('hidden', !(narrow && sideOpen));
   if (narrow) {
     $('side').style.width = '';
     $('detail').style.width = '';
