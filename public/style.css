@@ -2420,3 +2420,26 @@ body.hud-linking * { cursor: crosshair !important; user-select: none !important;
 .term-switch-menu .term-tabs { flex-direction: column; align-items: stretch; overflow: visible; gap: 2px; }
 .term-switch-menu .term-tab-wrap { max-width: none; }
 .term-switch-menu .term-tab { flex: 1; padding-top: 6px; padding-bottom: 6px; }
+
+/* 分岔／續聊 Token 成本確認 */
+.cost-confirm-dialog { max-width: 460px; }
+.cost-title { color: var(--warn, #c98a12); }
+.cost-body { font-size: 12.5px; color: var(--text); line-height: 1.6; margin: 0 0 8px; }
+.cost-confirm-dialog [hidden] { display: none !important; }
+.cost-dismiss { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, inherit); margin: 4px 0 10px; cursor: pointer; }
+
+/* 「對話已壓縮」節點：建議從這裡分岔的被動提示，以及成本提示開啟時的高亮框 */
+.compact-fork-pill {
+  display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; white-space: nowrap;
+  color: var(--accent-solid); border: 1px solid color-mix(in srgb, var(--accent-solid) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-solid) 10%, transparent);
+}
+.node.fork-suggest {
+  outline: 2px solid var(--accent-solid);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent-solid) 22%, transparent);
+}
+.cost-confirm-dialog.suggesting { margin: auto auto 28px; }
+.cost-confirm-dialog.suggesting::backdrop { background: rgba(0, 0, 0, 0.12); backdrop-filter: none; }
+.node .compact-fork-pill { margin: 4px 0 2px; align-self: flex-start; }

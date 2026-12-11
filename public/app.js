@@ -1772,6 +1772,7 @@ function renderTree() {
       n.current ? 'current' : '',
       n.ann && n.ann.title ? 'named' : '',
       n.ann && n.ann.pinned ? 'is-pinned' : '',
+      state.forkSuggestId && state.forkSuggestId === n.id ? 'fork-suggest' : '',
       n.branches > 1 ? 'hub' : '',
       n.isBranchRoot ? 'branch-root' : '',
       n.isBranchStart ? 'branch-start' : '',
@@ -2040,6 +2041,9 @@ function renderTree() {
       const linkPort = (isSum && n.summaryStatus !== 'generating' && n.summaryStatus !== 'error')
         ? `<button type="button" class="sum-link-port" data-link-port="${esc(n.id)}" title="拖曳 Path 到對話節點，將此摘要載入該節點（接續／開分支時自動貼入終端機）" aria-label="拖曳以把摘要載入到其他節點">${ico('link', 'ico-xs')}</button>`
         : '';
+      const compactForkPill = (n.kind === 'compact' && canBranch)
+        ? `<span class="compact-fork-pill" title="壓縮後的節點適合拿來分岔：新分支帶的是壓縮摘要，可以共用主幹壓縮後的快取，比從壓縮前的節點分岔省 Token">${ico('git-branch', 'ico-xs')}<span>從這裡分岔較省</span></span>`
+        : '';
       const termActiveBadge = isTermActive
         ? `<span class="term-active-pill${(termActiveBusy || isRunning) ? ' is-busy' : ''}" title="目前下方終端機正從此節點接續對話"><span class="term-active-dot" aria-hidden="true"></span>${ico('terminal', 'ico-xs')}<span>${(termActiveBusy || isRunning) ? '輸出中' : '接續中'}</span></span>`
         : '';
@@ -2052,7 +2056,7 @@ function renderTree() {
           ${branchStartPill}
           ${branchPill}
         </div>
-        ${subMetaHtml}${cardBodyHtml}${acts}${collapseBtn}${linkPort}`;
+        ${compactForkPill}${subMetaHtml}${cardBodyHtml}${acts}${collapseBtn}${linkPort}`;
       rec.innerSig = innerSig;
       rec.w = 0;
       rec.h = 0;
@@ -2345,7 +2349,7 @@ function pulseTermActiveNode(turnId) {
 }
 
 // ---------- 在內嵌終端機開啟／分岔 ----------
-async function openTerminalAt({ from, branch = false, auto = false } = {}) {
+async function openTerminalAt({ from, branch = false, auto = false, ack = [] } = {}) {
   if (!state.current) { if (!auto) toast('請先選擇左側對話，或按「新對話」'); return; }
   const groupKey = state.current.key;
   const { cols, rows } = window.TermPanel.estimateSize();
@@ -2377,9 +2381,20 @@ async function openTerminalAt({ from, branch = false, auto = false } = {}) {
     renderTree();
   }
   try {
-    const d = await post(groupUrl('open'), { from, branch, auto, cols, rows });
+    const d = await post(groupUrl('open'), { from, branch, auto, cols, rows, ack, skipPostCompactHint: costHintOff('postcompact') });
     if (!state.current || state.current.key !== groupKey) {
       if (pendingKey) state.termPreviews.delete(pendingKey);
+      return;
+    }
+    if (d.needConfirm) {
+      if (pendingKey) state.termPreviews.delete(pendingKey);
+      state.resumedTarget = null;
+      state.lastTreeVisualSig = '';
+      renderTree();
+      const info = d.needConfirm;
+      const choice = await askCostConfirm(info, { highlightId: info.compactId || '' });
+      if (choice === 'alt' && info.compactId) return openTerminalAt({ from: info.compactId, branch: true, ack: [...ack, info.type] });
+      if (choice === 'ok') return openTerminalAt({ from, branch, auto, ack: [...ack, info.type] });
       return;
     }
     if (d.skipped) {
@@ -2438,13 +2453,6 @@ async function openTerminalAt({ from, branch = false, auto = false } = {}) {
       toast(d.reason === 'external'
         ? '這個 session 正在外部終端機開著，為避免兩邊同時寫入，已自動分岔成新 session 並在下方開啟'
         : '已從這個節點複製出新分支，直接在下方終端機輸入即可', 4500);
-    } else if (!auto && !branch && from && d.term && d.term.engine === 'claude') {
-      const targetTurn = findTurn(from);
-      const tsMs = targetTurn && targetTurn.ts ? Date.parse(targetTurn.ts) : 0;
-      const idleMin = tsMs ? Math.floor((Date.now() - tsMs) / 60000) : 0;
-      if (idleMin >= 60 && !d.reused) {
-        toast(`提示：此分支已超過 ${idleMin} 分鐘（Prompt Cache 可能已過期）；若只需整理重點，直接點「AI 整理」可省下主模型快取重寫費用`, 5500);
-      }
     }
   } catch (err) {
     if (pendingKey) state.termPreviews.delete(pendingKey);
@@ -2456,6 +2464,72 @@ async function openTerminalAt({ from, branch = false, auto = false } = {}) {
     }
   }
 }
+
+// 分岔／續聊前的 Token 成本提示（不強制）；回傳 'ok'（照原意繼續）、'alt'（改用建議節點）或 'cancel'
+const COST_HINT_OFF_KEY = 'smind.costHintOff';
+function costHintOff(key) {
+  try { return !!(JSON.parse(localStorage.getItem(COST_HINT_OFF_KEY) || '{}') || {})[key]; } catch { return false; }
+}
+function setCostHintOff(key) {
+  try {
+    const cur = JSON.parse(localStorage.getItem(COST_HINT_OFF_KEY) || '{}') || {};
+    cur[key] = true;
+    localStorage.setItem(COST_HINT_OFF_KEY, JSON.stringify(cur));
+  } catch { /* 無法儲存時下次仍會提示 */ }
+}
+function askCostConfirm(info, { highlightId = '' } = {}) {
+  const dlg = $('costConfirmDialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    return Promise.resolve(window.confirm(`${info.title}
+
+${info.body}
+
+${info.tip || ''}`) ? 'ok' : 'cancel');
+  }
+  $('costConfirmTitle').textContent = info.title || '';
+  $('costConfirmBody').textContent = info.body || '';
+  $('costConfirmTip').textContent = info.tip || '';
+  const okBtn = $('costConfirmOk');
+  const altBtn = $('costConfirmAlt');
+  okBtn.textContent = info.okLabel || '仍要繼續';
+  altBtn.hidden = !info.altLabel;
+  altBtn.textContent = info.altLabel || '';
+  // 建議選項用主要按鈕樣式；沒有偏好時維持「照原意繼續」為主要按鈕
+  okBtn.classList.toggle('primary', !(info.altLabel && info.preferAlt));
+  altBtn.classList.toggle('primary', !!(info.altLabel && info.preferAlt));
+  const dismissWrap = $('costConfirmDismissWrap');
+  const dismissChk = $('costConfirmDismiss');
+  dismissWrap.hidden = !info.dismissKey;
+  dismissChk.checked = false;
+  // 有建議節點時：對話框移到下方、背景只輕微變暗，並把畫布移到建議節點，讓使用者看得到亮框
+  dlg.classList.toggle('suggesting', !!highlightId);
+  if (highlightId) {
+    state.forkSuggestId = highlightId;
+    state.collapsed.delete(highlightId);
+    state.lastTreeVisualSig = '';
+    renderTree();
+    const target = state.lastNodes.find(n => n.id === highlightId);
+    if (target) focusNode(target);
+  }
+  return new Promise((resolve) => {
+    const onClose = () => {
+      dlg.removeEventListener('close', onClose);
+      const v = dlg.returnValue;
+      if (info.dismissKey && dismissChk.checked && (v === 'ok' || v === 'alt')) setCostHintOff(info.dismissKey);
+      if (state.forkSuggestId) {
+        state.forkSuggestId = '';
+        state.lastTreeVisualSig = '';
+        renderTree();
+      }
+      resolve(v === 'ok' || v === 'alt' ? v : 'cancel');
+    };
+    dlg.returnValue = '';
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+    (info.altLabel && info.preferAlt ? altBtn : $('costConfirmCancel')).focus();
+  });
+}
+window.askCostConfirm = askCostConfirm;
 
 let pendingDeleteTurnId = null;
 

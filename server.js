@@ -13,6 +13,7 @@ const { forkSession } = require('./lib/fork');
 const prune = require('./lib/prune');
 const { buildExportJson, sanitizeFilename } = require('./lib/export');
 const terminal = require('./lib/terminal');
+const { coldCheck, coldMessage, precompactMessage, postCompactMessage, compactThresholdOf, postCompactTurnOf, PRECOMPACT_WARN_RATIO } = require('./lib/cost-guard');
 const annotations = require('./lib/annotations');
 const wsl = require('./lib/wsl');
 const archify = require('./lib/archify');
@@ -1130,6 +1131,19 @@ function allowAction(req) {
     && String(req.headers['content-type'] || '').startsWith('application/json');
 }
 
+// 自動休眠的對話活動探針：以 session 檔最後寫入時間判斷是否真的在對話（終端機重繪不算）
+terminal.setActivityProbe(async (items) => {
+  const out = new Map();
+  const list = await listClaudeSessions();
+  const byId = new Map(list.map(s => [s.id, s]));
+  for (const it of items) {
+    const s = byId.get(it.sessionId);
+    if (!s) continue;
+    try { out.set(it.id, (await fs.promises.stat(s.file)).mtimeMs); } catch { /* ignore */ }
+  }
+  return out;
+});
+
 // 從群組中的某個節點開啟內嵌終端機（支援 Claude 與 Antigravity）
 async function openInGroup(key, body) {
   const { source, a, sts } = await buildGroup(key, { includePayload: false });
@@ -1162,6 +1176,7 @@ async function openInGroup(key, body) {
 
   const from = body.from || (a.latest && a.latest.leaf);
   if (!from || !a.turns.has(from)) throw Object.assign(new Error('找不到要接續的節點'), { code: 400 });
+  const confirmed = !!body.confirmed;
   if (from === 'root') throw Object.assign(new Error('要從頭開始請用「＋ 新對話」'), { code: 400 });
   const fromTurn = a.turns.get(from);
   if (fromTurn && (fromTurn.kind === 'subagent' || fromTurn.kind === 'diagram' || fromTurn.kind === 'artifact' || fromTurn.kind === 'summary')) {
@@ -1182,6 +1197,8 @@ async function openInGroup(key, body) {
       for (const s of atLeaf) {
         const hib = terminal.findBySession(s.id, false);
         if (hib && !hib.alive && hib.hibernated) {
+          const cold = !confirmed && !(Array.isArray(body.ack) && body.ack.includes('cold')) && coldCheck(s.lastCtx, s.lastCallTs);
+          if (cold) return { term: null, reused: false, forked: false, needConfirm: coldMessage(cold, '喚醒續聊') };
           const woke = terminal.restart(hib.id, { resume: true });
           if (woke) return { term: woke, reused: true, woke: true, forked: false };
         }
@@ -1196,6 +1213,25 @@ async function openInGroup(key, body) {
   // 自動載入（切換對話或點節點）時不自動複製分岔，避免瀏覽歷史或外部開啟的 session 時誤產多餘檔案
   if (auto && !target) {
     return { term: null, reused: false, forked: false, skipped: true, reason };
+  }
+
+  // 分岔前的 Token 成本防呆（不強制，使用者確認後可照原意繼續）：
+  // 節點後已有壓縮 → 建議改從「對話已壓縮」節點分岔；接近自動壓縮門檻 → 建議先 /compact；冷快取 → 提示重寫成本
+  const acked = new Set(Array.isArray(body.ack) ? body.ack.map(String) : []);
+  if (body.confirmed) acked.add('all');
+  const need = (type) => !acked.has('all') && !acked.has(type);
+  const ft = a.turns.get(from) || {};
+  const threshold = compactThresholdOf(a.turns);
+  if (!target && need('postcompact') && !body.skipPostCompactHint) {
+    const post = postCompactTurnOf(a.turns, from);
+    if (post) return { term: null, reused: false, forked: false, needConfirm: postCompactMessage(ft.ctx || 0, threshold, post) };
+  }
+  if (need('cold')) {
+    const cold = coldCheck(ft.ctx || 0, ft.lastCallTs);
+    if (cold) return { term: null, reused: false, forked: false, needConfirm: coldMessage(cold, target ? '續聊' : '分岔') };
+  }
+  if (!target && need('precompact') && !postCompactTurnOf(a.turns, from) && (ft.ctx || 0) >= threshold * PRECOMPACT_WARN_RATIO) {
+    return { term: null, reused: false, forked: false, needConfirm: precompactMessage(ft.ctx, threshold) };
   }
 
   let forked = false;
@@ -1538,11 +1574,19 @@ async function handleAction(req, res, action, key) {
     if (action === 'term-restart') {
       const t = terminal.get(key);
       if (!t) return json(res, 404, { error: '找不到這個終端機分頁' });
+      const claudeSess = t.engine === 'claude' ? (await listClaudeSessions()).find(s => s.id === t.sessionId) : null;
       const hasFile = t.engine === 'shell'
         ? false
         : (t.engine === 'agy'
           ? !!(t.sessionId && (await statAgyTranscript(t.sessionId)))
-          : !!(await listClaudeSessions()).find(s => s.id === t.sessionId));
+          : !!claudeSess);
+      if (claudeSess && !(body && body.confirmed)) {
+        try {
+          const st = await getClaudeState(claudeSess.file);
+          const cold = st && coldCheck(st.lastCtx, st.lastCallTs);
+          if (cold) return json(res, 200, { ok: true, term: null, needConfirm: coldMessage(cold, t.hibernated ? '喚醒續聊' : '重新啟動續聊') });
+        } catch { /* 讀不到就不提示 */ }
+      }
       return json(res, 200, { ok: true, term: terminal.restart(key, { resume: hasFile }) });
     }
   } catch (e) {

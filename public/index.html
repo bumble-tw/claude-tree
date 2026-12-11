@@ -404,6 +404,26 @@
   </form>
 </dialog>
 
+<dialog id="costConfirmDialog" class="new-dialog cost-confirm-dialog" closedby="any" aria-labelledby="costConfirmTitle">
+  <form method="dialog">
+    <h1 class="nd-title cost-title">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+      <span id="costConfirmTitle"></span>
+    </h1>
+    <p id="costConfirmBody" class="cost-body"></p>
+    <p id="costConfirmTip" class="nd-hint muted"></p>
+    <label id="costConfirmDismissWrap" class="cost-dismiss" hidden>
+      <input type="checkbox" id="costConfirmDismiss">
+      <span>不再提示（節點上的「從這裡分岔較省」標籤仍會保留）</span>
+    </label>
+    <div class="nd-foot">
+      <button type="submit" id="costConfirmCancel" value="cancel">取消</button>
+      <button type="submit" id="costConfirmOk" value="ok" class="primary">仍要繼續</button>
+      <button type="submit" id="costConfirmAlt" value="alt" hidden></button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="diagramDialog" class="diagram-dialog" closedby="any" aria-labelledby="diagModalTitle">
   <div class="diag-modal-head">
     <span class="diag-modal-ico" aria-hidden="true">

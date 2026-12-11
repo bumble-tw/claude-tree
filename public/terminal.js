@@ -687,12 +687,16 @@ ${meta.cwd || ''}
     }
   }
 
-  async function restartTab(id) {
+  async function restartTab(id, { confirmed = false } = {}) {
     if (!id || !postFn) return false;
     const entry = tabs.get(id);
     if (!entry || entry.meta.alive) return false;
     try {
-      const d = await postFn(`/api/terminals/${encodeURIComponent(id)}/restart`, {});
+      const d = await postFn(`/api/terminals/${encodeURIComponent(id)}/restart`, confirmed ? { confirmed: true } : {});
+      if (d.needConfirm) {
+        const choice = typeof window.askCostConfirm === 'function' ? await window.askCostConfirm(d.needConfirm) : 'ok';
+        return choice === 'ok' ? restartTab(id, { confirmed: true }) : false;
+      }
       if (d.term) Object.assign(entry.meta, d.term);
       renderTabs(true);
       if (id === activeId) {
