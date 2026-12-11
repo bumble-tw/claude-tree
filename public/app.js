@@ -501,6 +501,7 @@ async function loadGroups({ force = false } = {}) {
       g._hay = `${g.title} ${g.cwd || ''} ${p.name} ${p.full} ${src} ${g.wslDistro || ''}`.toLowerCase();
     }
     state.groups = groups;
+    state.groupsLoaded = true;
   } catch { return; }
   renderGroupList();
 }
@@ -666,7 +667,7 @@ function renderGroupList(force = false) {
   const collapsedSig = [...state.collapsedSections].sort().join(',');
   const batchSig = state.batchMode ? ('B:' + [...state.batchSelected].sort().join(',')) : '';
   const sig = [
-    curKey, state.srcFilter, state.groupMode, state.projFilter, state.statusFilter,
+    curKey, state.groupsLoaded ? 1 : 0, state.srcFilter, state.groupMode, state.projFilter, state.statusFilter,
     state.showArchived ? 1 : 0, state.sideCompact ? 1 : 0, forceExpand ? 1 : 0,
     collapsedSig, batchSig, $('filter').value,
     list.map(g => {
@@ -678,6 +679,15 @@ function renderGroupList(force = false) {
   state.lastGroupListSig = sig;
 
   if (!list.length) {
+    // 第一次使用、完全沒有對話紀錄：給出引導而不是「沒有符合條件」
+    if (state.groupsLoaded && !state.groups.length && !state.showArchived && !$('filter').value.trim() && !state.projFilter && !state.statusFilter) {
+      $('sessList').innerHTML = `<div class="muted empty-list onboarding">
+        <div class="ob-title">尚未偵測到任何對話紀錄</div>
+        <div>Session Mind 會自動讀取 <code>~/.claude/projects</code>（Claude Code）與 Antigravity CLI 的對話。</div>
+        <div>按上方「新對話」開始第一段對話，它會即時出現在這裡並長成心智圖。</div>
+      </div>`;
+      return;
+    }
     const emptyMsg = state.showArchived
       ? '目前沒有已封存的對話'
       : (state.groups.some(g => g.archived) && !$('filter').value.trim() && !state.projFilter && !state.statusFilter
@@ -1931,7 +1941,18 @@ function drawMinimap() {
 function renderTree() {
   syncDetailToggle();
   const tree = state.tree;
-  $('empty').style.display = (tree && tree.turns.length > 1) ? 'none' : 'flex';
+  const showEmpty = !(tree && tree.turns.length > 1);
+  $('empty').style.display = showEmpty ? 'flex' : 'none';
+  if (showEmpty) {
+    $('empty').innerHTML = tree && tree.formatWarning
+      ? `<div class="empty-warn">${ico('alert-circle', 'ico')}<div><b>無法辨識這段對話的紀錄格式</b><br>`
+        + `Claude Code 可能更新了對話紀錄格式，Session Mind 需要跟著更新。<br>`
+        + `請執行 <code>npm update -g session-mind</code>，若仍無法顯示，歡迎到 GitHub 回報 issue。</div></div>`
+      : '選擇左側的對話，或按「新對話」啟動終端機。';
+  } else if (tree.formatWarning && state.formatWarnedKey !== tree.key) {
+    state.formatWarnedKey = tree.key;
+    toast('這個對話有部分紀錄無法辨識，Claude Code 可能更新了格式；請嘗試 npm update -g session-mind', 6000);
+  }
   if (!tree) return;
   const onlyActive = $('onlyActive').checked;
   const isMM = state.layout === 'mindmap';

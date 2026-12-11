@@ -916,6 +916,8 @@ async function buildGroup(key, { includePayload = true, refreshFiles = includePa
     sessions: sts.map(s => ({ id: s.id, leaf: s.leaf, mtime: s.mtimeMs, title: s.title })),
     latestSession: a.latest ? a.latest.id : null,
     status,
+    // 檔案有內容卻完全辨識不出對話紀錄：多半是 Claude Code 改了 log 格式
+    formatWarning: sts.some(s => s.lineCount >= 5 && s.knownRecs === 0),
     turns: a.out.map(t => ({ ...t, ann: t.kind === 'root' ? null : annotations.get(t.id) })),
   };
   const jsonStr = JSON.stringify(payload);
