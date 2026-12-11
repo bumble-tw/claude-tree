@@ -2042,7 +2042,8 @@ function renderTree() {
       ? `${n.summaryStatus || ''}:${n.summaryLayout || ''}:${n.summarySource || ''}:${n.summaryError || ''}:${(n.summaryItems || []).map(x => `${x.icon}|${x.label}|${x.detail}`).join(';')}:${(n.summaryLinks || []).length}`
       : '';
     const nodeLoads = (!isSideCard && !isSub && !isGhost && n.kind !== 'root') ? (loadMap.get(n.id) || []) : [];
-    const loadBadgeSig = nodeLoads.map(sid => `${sid}:${turnDisplayTitle(sid, '')}`).join(',');
+    const nodeSkills = (!isSideCard && !isSub && !isGhost && n.kind !== 'root') ? skillsOfTurn(n) : [];
+    const loadBadgeSig = nodeLoads.map(sid => `${sid}:${turnDisplayTitle(sid, '')}`).join(',') + '|' + nodeSkills.join(',');
     const branchMetaSig = `${n.isBranchRoot ? n.branchChildColors.join(',') : ''}:${n.isBranchStart ? n.branchIndex : 0}`;
     const termBadgeSig = isTermActive ? (termActiveBusy || isRunning ? 'busy' : 'on') : (isTermLive ? 'live' : '');
     const ghostInnerSig = isGhost ? `${n.ghostMode}:${n.ghostActive ? 1 : 0}:${n.ghostBusy ? 1 : 0}:${n.ghostTermId || ''}` : '';
@@ -2285,8 +2286,11 @@ function renderTree() {
             </div>`;
         }
       }
-      const loadBadgesHtml = nodeLoads.length
-        ? `<span class="node-load-badges">${nodeLoads.slice(0, 2).map(sid => { const isS = String(sid).startsWith('sum-'); return `<button type="button" class="node-load-badge${isS ? '' : ' concl'}" data-load-jump="${esc(sid)}" title="已載入${isS ? ' AI 摘要' : '結論'}「${esc(turnDisplayTitle(sid, isS ? 'AI 摘要' : '節點'))}」，點擊跳至來源節點">${ico(isS ? 'sparkles' : 'flag', 'ico-xs')}</button>`; }).join('')}${nodeLoads.length > 2 ? `<span class="node-load-badge">+${nodeLoads.length - 2}</span>` : ''}</span>`
+      const skillBadgeHtml = nodeSkills.length
+        ? `<button type="button" class="node-load-badge skill" data-skill-badge="${esc(n.id)}" title="已套用技能：${esc(nodeSkills.map(x => '/' + x).join(' '))}（接續／開分支時帶入；點擊查看）">${ico('zap', 'ico-xs')}${nodeSkills.length > 1 ? `<span>${nodeSkills.length}</span>` : ''}</button>`
+        : '';
+      const loadBadgesHtml = (nodeLoads.length || nodeSkills.length)
+        ? `<span class="node-load-badges">${skillBadgeHtml}${nodeLoads.slice(0, 2).map(sid => { const isS = String(sid).startsWith('sum-'); return `<button type="button" class="node-load-badge${isS ? '' : ' concl'}" data-load-jump="${esc(sid)}" title="已載入${isS ? ' AI 摘要' : '結論'}「${esc(turnDisplayTitle(sid, isS ? 'AI 摘要' : '節點'))}」，點擊跳至來源節點">${ico(isS ? 'sparkles' : 'flag', 'ico-xs')}</button>`; }).join('')}${nodeLoads.length > 2 ? `<span class="node-load-badge">+${nodeLoads.length - 2}</span>` : ''}</span>`
         : '';
       const linkPort = (isSum && n.summaryStatus !== 'generating' && n.summaryStatus !== 'error')
         ? `<button type="button" class="sum-link-port" data-link-port="${esc(n.id)}" title="拖曳 Path 到對話節點，將此摘要載入該節點（接續／開分支時自動貼入終端機）" aria-label="拖曳以把摘要載入到其他節點">${ico('link', 'ico-xs')}</button>`
@@ -3054,6 +3058,12 @@ $('nodes').addEventListener('click', (e) => {
     return;
   }
   const id = el.dataset.id;
+  const skillBadge = e.target.closest('[data-skill-badge]');
+  if (skillBadge) {
+    e.stopPropagation();
+    selectTurn(skillBadge.dataset.skillBadge);
+    return;
+  }
   const loadJump = e.target.closest('[data-load-jump]');
   if (loadJump) {
     e.stopPropagation();
@@ -3688,6 +3698,22 @@ async function loadDetail(id, scrollTop) {
       </div>
     </div>`);
   }
+  const appliedSkills = skillsOfTurn(findTurn(d.id));
+  if (appliedSkills.length) {
+    parts.push(`<div class="detail-diagrams-bar detail-skills-bar">
+      <div class="detail-diagrams-label">${ico('zap', 'ico-xs')}<span>已套用的技能（${appliedSkills.length}）</span>
+        <button type="button" class="mini btn-ico" data-skill-paste="${esc(d.id)}" title="把技能指令貼入下方終端機輸入框（Claude 的 /技能 需位於訊息開頭；不自動送出）">${ico('terminal', 'ico-xs')}<span>貼入終端機</span></button>
+      </div>
+      <div class="detail-diagrams-list">${appliedSkills.map(name => {
+        const sk = skillState.byName.get(name);
+        const miss = skillState.loaded && !sk;
+        return `<span class="load-chip">
+        <span class="detail-diag-chip skill-chip${miss ? ' is-missing' : ''}" title="${esc(miss ? '找不到這個技能（可能已刪除或改名）' : (sk && sk.description) || '')}"><span class="sum-badge skill">技能</span><span class="diag-chip-title">/${esc(name)}${miss ? '（找不到）' : ''}</span></span>
+        <button type="button" class="load-chip-x" data-skill-unlink="${esc(name)}" data-skill-target="${esc(d.id)}" title="移除此技能" aria-label="移除技能 ${esc(name)}">${ico('x', 'ico-xs')}</button>
+      </span>`;
+      }).join('')}</div>
+    </div>`);
+  }
   const loadedSums = loadedSummariesFor(d.id);
   if (loadedSums.length) {
     parts.push(`<div class="detail-diagrams-bar detail-loaded-bar">
@@ -3747,7 +3773,7 @@ function sideCardTreeSig(t) {
   if (t.kind === 'artifact') return `a:${t.id}:${t.exists ? 1 : 0}:${Math.floor(t.mtimeMs || 0)}:${t.text || ''}`;
   if (t.kind === 'summary') return `s:${t.id}:${t.summaryStatus || ''}:${t.updatedAt || ''}:${t.summaryError || ''}:${(t.summaryItems || []).length}:${(t.summaryLinks || []).join(',')}`;
   // 對話節點：已載入的摘要清單變動時也要刷新詳情
-  return `l:${t.id}:${loadedSummariesFor(t.id).join(',')}`;
+  return `l:${t.id}:${loadedSummariesFor(t.id).join(',')}:${skillsOfTurn(t).join(',')}`;
 }
 function refreshDetailIfLive() {
   if ($('detail').classList.contains('hidden') || !state.selected) return;
@@ -4422,6 +4448,19 @@ $('detailBody').addEventListener('click', async (e) => {
     })();
     return;
   }
+  const skillUnlink = e.target.closest('[data-skill-unlink]');
+  if (skillUnlink) {
+    setSkillLink(skillUnlink.dataset.skillUnlink, skillUnlink.dataset.skillTarget, { unlink: true });
+    return;
+  }
+  const skillPaste = e.target.closest('[data-skill-paste]');
+  if (skillPaste) {
+    (async () => {
+      const text = await buildSkillPrompt(skillsOfTurn(findTurn(skillPaste.dataset.skillPaste)));
+      if (text) pasteToTerminalOrCopy(text, '技能');
+    })();
+    return;
+  }
   const loadUnlink = e.target.closest('[data-load-unlink]');
   if (loadUnlink) {
     setLoadLink(loadUnlink.dataset.loadUnlink, loadUnlink.dataset.loadTarget, { unlink: true });
@@ -4693,14 +4732,130 @@ function conclLinksOf(t) {
 }
 
 const CONCL_OPEN_KEY = 'sm.conclDrawerOpen';
+const DRAWER_TAB_KEY = 'sm.drawerTab';
 let conclOpen = true;
+let drawerTab = 'concl'; // 'concl'＝結論、'skill'＝技能（共用同一個抽屜與輪播）
 const CONCL_PER_VIEW = 3; // 結論列一次顯示的卡片數
 try { conclOpen = localStorage.getItem(CONCL_OPEN_KEY) !== '0'; } catch { /* 預設展開 */ }
+try { if (localStorage.getItem(DRAWER_TAB_KEY) === 'skill') drawerTab = 'skill'; } catch { /* 預設結論 */ }
 function setConclDrawerOpen(open) {
   conclOpen = !!open;
   try { localStorage.setItem(CONCL_OPEN_KEY, conclOpen ? '1' : '0'); } catch { /* 忽略 */ }
   $('conclDrawer').classList.toggle('open', conclOpen);
-  $('conclToggle').setAttribute('aria-expanded', String(conclOpen));
+  $('conclToggle').setAttribute('aria-expanded', String(conclOpen && drawerTab === 'concl'));
+  $('skillToggle').setAttribute('aria-expanded', String(conclOpen && drawerTab === 'skill'));
+}
+// 點目前的頁籤＝收合／展開；點另一個頁籤＝切換並展開
+function onDrawerTabClick(tab) {
+  if (tab === drawerTab) {
+    setConclDrawerOpen(!conclOpen);
+  } else {
+    drawerTab = tab;
+    try { localStorage.setItem(DRAWER_TAB_KEY, tab); } catch { /* 忽略 */ }
+    conclIdx = 0;
+    setConclDrawerOpen(true);
+  }
+  if (drawerTab === 'skill') loadSkills();
+  lastConclSig = null;
+  renderConclDrawer();
+}
+
+// ---------- 技能（Claude Code Skill）：唯讀列出 ~/.claude/skills，拉 Path 套用到對話節點 ----------
+const skillState = { list: [], byName: new Map(), loaded: false, loading: null, at: 0, dir: '' };
+async function loadSkills({ force = false } = {}) {
+  if (skillState.loading) return skillState.loading;
+  if (!force && skillState.loaded && Date.now() - skillState.at < 5000) return skillState.list;
+  skillState.loading = (async () => {
+    try {
+      const r = await fetch('/api/skills', { cache: 'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      skillState.list = Array.isArray(d.skills) ? d.skills : [];
+      skillState.byName = new Map(skillState.list.map(s => [s.name, s]));
+      skillState.dir = d.dir || '';
+      skillState.loaded = true;
+      skillState.at = Date.now();
+    } catch { /* 讀不到就維持舊清單 */ }
+    skillState.loading = null;
+    lastConclSig = null;
+    renderConclDrawer();
+    return skillState.list;
+  })();
+  return skillState.loading;
+}
+function skillsOfTurn(t) {
+  return (t && t.ann && Array.isArray(t.ann.skills)) ? t.ann.skills : [];
+}
+function skillUsageCount(name) {
+  if (!state.tree) return 0;
+  return state.tree.turns.reduce((n, t) => n + (skillsOfTurn(t).includes(name) ? 1 : 0), 0);
+}
+const SKILL_MAX_PER_NODE = 6; // Claude Code 一則訊息開頭最多連續載入 6 個技能
+
+async function setSkillLink(name, turnId, { unlink = false } = {}) {
+  if (!state.current || !name || !turnId) return false;
+  const title = turnDisplayTitle(turnId, '節點').slice(0, 24);
+  try {
+    const res = await post(groupUrl('skill'), { turnId, skill: name, unlink });
+    const cur = findTurn(turnId);
+    if (cur && res) cur.ann = res.ann;
+    state.lastTreeVisualSig = '';
+    lastConclSig = null;
+    renderTree();
+    refreshDetailIfLive();
+    if (unlink) {
+      toast(`已從「${title}」移除技能 /${name}`, 2200);
+    } else if (res && res.changed === false) {
+      toast('這個節點已套用此技能', 2000);
+    } else {
+      const activeId = state.tree ? resolveTermActiveNodeId(state.tree) : null;
+      if (activeId === turnId && state.activeTerm && state.activeTerm.alive) {
+        // 該節點的終端機已開著：直接貼入（Claude 的 /技能 只在訊息開頭才生效，請確認輸入列原本是空的）
+        const text = await buildSkillPrompt([name]);
+        if (text) await pasteToTerminalOrCopy(text, '技能');
+      } else {
+        toast(`已把 /${name} 套用到「${title}」：在該節點接續或開新分支時會自動帶入`, 3400);
+      }
+    }
+    return true;
+  } catch (err) {
+    toast((unlink ? '移除技能失敗：' : '套用技能失敗：') + err.message, 3500);
+    return false;
+  }
+}
+
+// 依目前對話的引擎組出要貼入的技能文字（設計見 docs/skills-design.md）
+// - Claude：「/a /b 」排在訊息最前面；context: fork 的技能會中斷後續連續載入，所以排到最後
+// - agy：沒有斜線呼叫，嵌入 SKILL.md 本文並以分隔標記包起來
+async function buildSkillPrompt(names, { engine } = {}) {
+  const list = (names || []).filter(Boolean);
+  if (!list.length) return '';
+  await loadSkills();
+  const src = engine || (state.current && state.current.source) || 'claude';
+  const known = list.filter(n => skillState.byName.has(n));
+  const missing = list.filter(n => !skillState.byName.has(n));
+  if (missing.length) toast(`找不到技能：${missing.map(n => '/' + n).join('、')}（可能已刪除或改名），已略過`, 4200);
+  if (!known.length) return '';
+  if (src !== 'agy') {
+    const forks = known.filter(n => skillState.byName.get(n).fork);
+    if (forks.length > 1) toast(`${forks.map(n => '/' + n).join('、')} 都是分支子代理技能，Claude 只會載入第一個`, 4600);
+    const ordered = known.filter(n => !skillState.byName.get(n).fork).concat(forks);
+    return ordered.map(n => '/' + n).join(' ') + ' ';
+  }
+  const bodies = await Promise.all(known.map(async (n) => {
+    try {
+      const r = await fetch(`/api/skills/content?name=${encodeURIComponent(n)}`, { cache: 'no-store' });
+      return r.ok ? await r.json() : null;
+    } catch { return null; }
+  }));
+  const ok = bodies.filter(Boolean);
+  if (ok.some(b => b.hasFiles)) toast('部分技能含附件檔，Antigravity 以文字嵌入時讀不到附件，結果可能與 Claude 不同', 4800);
+  if (!ok.length) return '';
+  const blocks = ok.map(b => `===== 技能：${b.name} =====\n${String(b.body || '').trim()}\n===== 技能 ${b.name} 結束 =====`);
+  const head = ok.length > 1
+    ? `請依序套用以下 ${ok.length} 個技能的做法；若規則互相衝突，輸出格式以後面的技能為準：`
+    : '請套用以下技能的做法：';
+  return `${head}\n\n${blocks.join('\n\n')}\n\n`;
 }
 
 let lastConclSig = null;
@@ -4709,34 +4864,44 @@ function renderConclDrawer() {
   if (!box) return;
   box.classList.toggle('hidden', !state.tree);
   if (!state.tree) return;
-  const items = conclusionTurns();
+  const isSkill = drawerTab === 'skill';
+  const concls = conclusionTurns();
+  const skillsList = skillState.list;
   const colorOf = (id) => {
     const n = state.lastNodes.find(x => x.id === id);
     return n && n.branchColor !== undefined && n.branchColor !== '' ? n.branchColor : '';
   };
-  const sig = (state.current ? state.current.key : '') + '|' + state.selected + '|' + conclOpen + '|' + (state.loadHoverSumId || '') + '|'
-    + items.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${conclLinksOf(t).length}:${colorOf(t.id)}`).join('|');
+  const sig = (state.current ? state.current.key : '') + '|' + drawerTab + '|' + state.selected + '|' + conclOpen + '|' + (state.loadHoverSumId || '') + '|'
+    + concls.map(t => `${t.id}:${turnDisplayTitle(t.id, '')}:${conclLinksOf(t).length}:${colorOf(t.id)}`).join('|') + '#'
+    + (isSkill ? `${skillState.loaded ? 1 : 0}:` + skillsList.map(s => `${s.name}:${skillUsageCount(s.name)}:${s.mtimeMs}`).join('|') : skillsList.length);
   if (sig === lastConclSig) return;
   lastConclSig = sig;
   box.classList.toggle('open', conclOpen);
+  box.classList.toggle('tab-skill', isSkill);
+  const items = isSkill ? skillsList : concls;
   box.classList.toggle('is-empty', !items.length);
-  $('conclToggle').setAttribute('aria-expanded', String(conclOpen));
-  $('conclToggle').innerHTML = `${ico('flag', 'ico-xs')}<span>結論</span><span class="concl-cnt">${items.length || ''}</span>${ico(conclOpen ? 'chevron-up' : 'chevron-down', 'ico-xs')}`;
+  $('conclToggle').setAttribute('aria-expanded', String(conclOpen && !isSkill));
+  $('skillToggle').setAttribute('aria-expanded', String(conclOpen && isSkill));
+  $('conclToggle').classList.toggle('is-active', !isSkill);
+  $('skillToggle').classList.toggle('is-active', isSkill);
+  const chev = (active) => (active ? ico(conclOpen ? 'chevron-up' : 'chevron-down', 'ico-xs') : '');
+  $('conclToggle').innerHTML = `${ico('flag', 'ico-xs')}<span>結論</span><span class="concl-cnt">${concls.length || ''}</span>${chev(!isSkill)}`;
+  $('skillToggle').innerHTML = `${ico('zap', 'ico-xs')}<span>技能</span><span class="concl-cnt">${skillState.loaded ? (skillsList.length || '') : ''}</span>${chev(isSkill)}`;
   const overflow = items.length > CONCL_PER_VIEW;
-  const cardHtml = (t, i, clone) => {
+  // 超過一頁（3 張）時，在第一張／最後一張卡上直接標示頭尾（循環時頭尾相接處一目了然）
+  const edgeOf = (i) => (overflow ? (i === 0 ? ' is-head' : (i === items.length - 1 ? ' is-tail' : '')) : '');
+  const conclCardHtml = (t, i, clone) => {
     const isSum = t.kind === 'summary';
     const title = turnDisplayTitle(t.id, '') || (isSum ? 'AI 摘要' : '（未命名節點）');
     const links = conclLinksOf(t).length;
     const color = colorOf(t.id);
     const style = color !== '' ? ` style="--pin-c:var(--b${color})"` : '';
     const on = state.selected === t.id || state.loadHoverSumId === t.id;
-    // 超過一頁（3 張）時，在第一張／最後一張卡上直接標示頭尾（循環時頭尾相接處一目了然）
-    const edge = overflow ? (i === 0 ? ' is-head' : (i === items.length - 1 ? ' is-tail' : '')) : '';
     // 循環用的複本：外觀與互動同原卡，但不進入鍵盤 Tab 順序、對輔助技術隱藏，避免重複朗讀
     const cloneAttr = clone ? ' aria-hidden="true" data-concl-clone="1"' : '';
     const tab = clone ? ' tabindex="-1"' : '';
     // 標題長度由卡片固定寬度＋CSS「…」截斷，完整標題見 title 提示
-    return `<div class="concl-card${on ? ' on' : ''}${edge}${clone ? ' is-clone' : ''}" data-concl-id="${esc(t.id)}"${style}${cloneAttr}>
+    return `<div class="concl-card${on ? ' on' : ''}${edgeOf(i)}${clone ? ' is-clone' : ''}" data-concl-id="${esc(t.id)}"${style}${cloneAttr}>
           <button type="button" class="concl-go" data-concl-go="${esc(t.id)}" title="跳至節點：${esc(title)}"${tab}>
             <span class="concl-kind${isSum ? ' is-sum' : ''}" aria-hidden="true">${isSum ? ico('sparkles', 'ico-xs') : '<span class="concl-dot"></span>'}</span>
             <span class="concl-lbl">${esc(title)}</span>
@@ -4746,11 +4911,35 @@ function renderConclDrawer() {
           <button type="button" class="concl-x" data-concl-off="${esc(t.id)}" title="移出結論抽屜" aria-label="移出結論抽屜：${esc(title)}"${tab}>${ico('x', 'ico-xs')}</button>
         </div>`;
   };
+  const skillCardHtml = (s, i, clone) => {
+    const used = skillUsageCount(s.name);
+    const notes = [];
+    if (s.fork) notes.push('以分支子代理執行（context: fork），組合時會排在最後');
+    if (!s.modelInvocable) notes.push('只能手動呼叫（Claude 不會自動觸發）');
+    if (s.hasFiles) notes.push('含附件檔');
+    const tip = `/${s.name}${s.argumentHint ? ' ' + s.argumentHint : ''}\n${s.description || '（沒有描述）'}${notes.length ? '\n\n' + notes.join('；') : ''}`;
+    const cloneAttr = clone ? ' aria-hidden="true" data-concl-clone="1"' : '';
+    const tab = clone ? ' tabindex="-1"' : '';
+    return `<div class="concl-card skill-card${edgeOf(i)}${clone ? ' is-clone' : ''}" data-skill-name="${esc(s.name)}"${cloneAttr}>
+          <button type="button" class="concl-go" data-skill-info="${esc(s.name)}" title="${esc(tip)}"${tab}>
+            <span class="concl-kind is-skill" aria-hidden="true">${ico('zap', 'ico-xs')}</span>
+            <span class="concl-lbl">${esc(s.name)}</span>
+            ${used ? `<span class="concl-links" title="此對話中已套用到 ${used} 個節點">${ico('link', 'ico-xs')}${used}</span>` : ''}
+          </button>
+          <button type="button" class="concl-port skill-port" data-skill-port="${esc(s.name)}" title="按住拖曳 Path 到對話節點，接續或開新分支時會以 /${esc(s.name)} 帶入" aria-label="拖曳以把技能 ${esc(s.name)} 套用到對話節點"${tab}>${ico('link', 'ico-xs')}</button>
+        </div>`;
+  };
+  const cardHtml = isSkill ? skillCardHtml : conclCardHtml;
+  const emptyHtml = isSkill
+    ? `<div class="concl-empty">${skillState.loaded
+      ? `在 <code>${esc(skillState.dir || '~/.claude/skills')}</code> 中沒有可用的技能。建立 <code>技能名稱/SKILL.md</code> 後就會出現在這裡`
+      : '讀取技能中…'}</div>`
+    : `<div class="concl-empty">按節點卡片上的 ${ico('flag', 'ico-xs')}（或按住拖到這裡）就會放進結論抽屜，之後從卡片右側的 ${ico('link', 'ico-xs')} 拉 Path 到其他節點即可載入</div>`;
   // 無縫循環：在最後一張後面接上前 3 張的複本，滑過尾端時畫面自然接回開頭
   const clones = overflow ? items.slice(0, CONCL_PER_VIEW).map((t, i) => cardHtml(t, i, true)).join('') : '';
   $('conclList').innerHTML = items.length
     ? `<div class="concl-track" id="conclTrack">${items.map((t, i) => cardHtml(t, i, false)).join('')}${clones}</div>`
-    : `<div class="concl-empty">按節點卡片上的 ${ico('flag', 'ico-xs')}（或按住拖到這裡）就會放進結論抽屜，之後從卡片右側的 ${ico('link', 'ico-xs')} 拉 Path 到其他節點即可載入</div>`;
+    : emptyHtml;
   if (!$('conclPrev').firstChild) {
     $('conclPrev').innerHTML = ico('chevron-left', 'ico-xs');
     $('conclNext').innerHTML = ico('chevron-right', 'ico-xs');
@@ -4871,10 +5060,18 @@ async function toggleConclusion(id, force) {
   }
 }
 
-$('conclToggle').addEventListener('click', () => { setConclDrawerOpen(!conclOpen); lastConclSig = null; renderConclDrawer(); });
+$('conclToggle').addEventListener('click', () => onDrawerTabClick('concl'));
+$('skillToggle').addEventListener('click', () => onDrawerTabClick('skill'));
+loadSkills();
 $('conclList').addEventListener('click', (e) => {
   const off = e.target.closest('[data-concl-off]');
   if (off) { e.stopPropagation(); toggleConclusion(off.dataset.conclOff, false); return; }
+  const info = e.target.closest('[data-skill-info]');
+  if (info) {
+    const s = skillState.byName.get(info.dataset.skillInfo);
+    if (s) toast(`/${s.name}：${(s.description || '（沒有描述）').slice(0, 160)}　· 按住右側連結埠拖到對話節點即可套用`, 5200);
+    return;
+  }
   const go = e.target.closest('[data-concl-go]');
   if (go) jumpToPinned(go.dataset.conclGo);
 });
@@ -4942,19 +5139,25 @@ async function setSummaryLink(sumId, targetTurnId, { unlink = false } = {}) {
 // 從節點接續／開分支時，把已載入的摘要貼入新終端機（等 CLI 啟用 bracketed paste 後才貼，避免換行被當成送出）
 async function pasteLoadedSummariesOnOpen(turnId, term, { reused = false } = {}) {
   const cnt = loadedSummariesFor(turnId).length;
-  if (!cnt || !term || !term.id) return;
+  const skillNames = skillsOfTurn(findTurn(turnId));
+  if ((!cnt && !skillNames.length) || !term || !term.id) return;
+  const what = [cnt ? `${cnt} 份摘要／結論` : '', skillNames.length ? `${skillNames.length} 個技能` : ''].filter(Boolean).join('與');
   if (reused) {
-    toast(`此節點已載入 ${cnt} 份摘要／結論；終端機沿用既有分頁，如需再次帶入請在詳情頁按「貼入終端機」`, 4200);
+    toast(`此節點已載入 ${what}；終端機沿用既有分頁，如需再次帶入請在詳情頁按「貼入終端機」`, 4200);
     return;
   }
   if (!window.TermPanel || typeof window.TermPanel.pasteWhenReady !== 'function') return;
-  const built = await buildLoadedPrompt(turnId);
-  const text = await confirmLongPaste(built, `「${turnDisplayTitle(turnId, '節點').slice(0, 24)}」已載入的 ${cnt} 份摘要／結論`);
+  // 技能一定要排在最前面：Claude 的 /技能 只在訊息開頭才會載入
+  const [skillText, built] = await Promise.all([
+    buildSkillPrompt(skillNames),
+    cnt ? buildLoadedPrompt(turnId) : Promise.resolve(''),
+  ]);
+  const text = await confirmLongPaste(skillText + built, `「${turnDisplayTitle(turnId, '節點').slice(0, 24)}」已載入的 ${what}`);
   if (!text) return;
-  toast(`已載入 ${cnt} 份摘要／結論，終端機就緒後會自動貼入…`, 2600);
+  toast(`已載入 ${what}，終端機就緒後會自動貼入…`, 2600);
   const res = await window.TermPanel.pasteWhenReady(term.id, text);
   if (res && res.ok) {
-    toast(`已把 ${cnt} 份載入的摘要貼入終端機（尚未送出，確認後按 Enter）`, 3200);
+    toast(`已把載入的 ${what} 貼入終端機（尚未送出，確認後按 Enter）`, 3200);
   } else {
     try {
       await navigator.clipboard.writeText(text);
@@ -5065,6 +5268,7 @@ $('nodes').addEventListener('pointerleave', () => {
   const SRC_SEL = {
     sum: (id) => `#nodes .sum-link-port[data-link-port="${CSS.escape(id)}"]`,
     card: (id) => `#conclList .concl-port[data-concl-port="${CSS.escape(id)}"]`,
+    skill: (name) => `#conclList .skill-port[data-skill-port="${CSS.escape(name)}"]`,
     grip: (id) => `#nodes .node-concl-btn[data-concl-grip="${CSS.escape(id)}"]`,
   };
   const drawerTarget = (hit, srcId) => {
@@ -5101,6 +5305,15 @@ $('nodes').addEventListener('pointerleave', () => {
     const el = hit.closest('#nodes .node[data-id]');
     if (!el) return null;
     const turn = findTurn(el.dataset.id);
+    if (link.mode === 'skill') {
+      // 技能模式：link.sumId 是技能名稱
+      let ok = Boolean(turn && isConvTurn(turn) && !/\bghost-/.test(el.className));
+      let reason = ok ? '' : '只能把技能套用到對話回合節點';
+      const cur = skillsOfTurn(turn);
+      if (ok && cur.includes(link.sumId)) { ok = false; reason = '這個節點已套用此技能'; }
+      if (ok && cur.length >= SKILL_MAX_PER_NODE) { ok = false; reason = `每個節點最多套用 ${SKILL_MAX_PER_NODE} 個技能`; }
+      return { el, id: el.dataset.id, kind: 'node', ok, reason };
+    }
     let ok = Boolean(turn && isConvTurn(turn) && !/\bghost-/.test(el.className));
     let reason = ok ? '' : '只能載入到對話回合節點';
     if (ok && turn.id === link.sumId) { ok = false; reason = '不能載入到它自己'; }
@@ -5151,11 +5364,14 @@ $('nodes').addEventListener('pointerleave', () => {
     const tipOk = (t) => {
       if (t.kind === 'drawer') return '放開以放進結論抽屜';
       if (t.kind === 'card') return `放開：把「${turnDisplayTitle(t.id, '結論').slice(0, 16)}」載入這個節點`;
+      if (link.mode === 'skill') return `放開以把 /${link.sumId} 套用到「${turnDisplayTitle(t.id, '節點').slice(0, 16)}」`;
       return `放開以載入到「${turnDisplayTitle(t.id, '節點').slice(0, 18)}」`;
     };
     tip.textContent = tgt
       ? (tgt.ok ? tipOk(tgt) : tgt.reason)
-      : (link.mode === 'grip' ? '拖到上方結論抽屜（或抽屜裡的某張結論卡）' : (link.mode === 'card' ? '拖到對話節點上載入此結論' : '拖到對話節點上載入此摘要'));
+      : (link.mode === 'grip' ? '拖到上方結論抽屜（或抽屜裡的某張結論卡）'
+        : (link.mode === 'skill' ? `拖到對話節點上套用 /${link.sumId}`
+          : (link.mode === 'card' ? '拖到對話節點上載入此結論' : '拖到對話節點上載入此摘要')));
     tip.setAttribute('x', x2 + 12);
     tip.setAttribute('y', y2 - 10);
     svg.classList.toggle('has-target', Boolean(tgt && tgt.ok));
@@ -5192,12 +5408,12 @@ $('nodes').addEventListener('pointerleave', () => {
     document.body.classList.add('hud-linking');
     // 拖曳期間把指標鎖在 body：來源元素若因重繪被換掉，後續 move／up 事件仍會送達
     try { document.body.setPointerCapture(link.pid); } catch { /* 不支援就算了 */ }
-    if (link.mode !== 'card') $('conclDrawer').classList.add('drop-ready');
+    if (link.mode !== 'card' && link.mode !== 'skill') $('conclDrawer').classList.add('drop-ready');
     link.srcEl.classList.add('is-link-src');
     const node = link.srcEl.closest('.node');
     if (node) node.classList.add('is-link-src-node');
     const ov = ensureOverlay();
-    ov.setAttribute('class', `hud-link-overlay ${link.mode === 'sum' ? 'kind-sum' : 'kind-concl'}`);
+    ov.setAttribute('class', `hud-link-overlay ${link.mode === 'sum' ? 'kind-sum' : (link.mode === 'skill' ? 'kind-skill' : 'kind-concl')}`);
     ov.style.display = '';
     link.raf = requestAnimationFrame(autoPan);
   };
@@ -5250,6 +5466,7 @@ $('nodes').addEventListener('pointerleave', () => {
     if (!active) {
       if (mode === 'grip') { toggleConclusion(sumId); return; }
       if (mode === 'card') { toast('按住連結埠拖曳到畫布上的對話節點，即可把這個結論載入該節點', 2600); return; }
+      if (mode === 'skill') { toast(`按住連結埠拖曳到對話節點，即可套用 /${sumId}`, 2600); return; }
       // 單擊連結埠：選取摘要節點並提示操作方式
       selectTurn(sumId);
       toast('按住連結埠拖曳到對話節點，即可把這份摘要載入該節點', 2600);
@@ -5257,6 +5474,7 @@ $('nodes').addEventListener('pointerleave', () => {
     }
     if (!target) return;
     if (!target.ok) { toast(target.reason, 2200); return; }
+    if (mode === 'skill') { setSkillLink(sumId, target.id); return; }
     if (target.kind === 'drawer') toggleConclusion(sumId, true);
     else if (target.kind === 'card') setLoadLink(target.id, sumId);
     else setLoadLink(sumId, target.id);
@@ -5287,6 +5505,8 @@ $('nodes').addEventListener('pointerleave', () => {
   };
   $('conclList').addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || link) return;
+    const sport = e.target.closest('.skill-port[data-skill-port]');
+    if (sport) { begin(e, 'skill', sport.dataset.skillPort, sport); return; }
     const port = e.target.closest('.concl-port[data-concl-port]');
     if (port) begin(e, 'card', port.dataset.conclPort, port);
   });

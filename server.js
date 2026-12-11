@@ -15,6 +15,7 @@ const { buildExportJson, sanitizeFilename } = require('./lib/export');
 const terminal = require('./lib/terminal');
 const { coldCheck, coldMessage, precompactMessage, postCompactMessage, compactThresholdOf, postCompactTurnOf, PRECOMPACT_WARN_RATIO } = require('./lib/cost-guard');
 const annotations = require('./lib/annotations');
+const skills = require('./lib/skills');
 const wsl = require('./lib/wsl');
 const archify = require('./lib/archify');
 const artifacts = require('./lib/artifacts');
@@ -1523,6 +1524,24 @@ async function handleAction(req, res, action, key) {
       notifyGroupStreams(key);
       return json(res, 200, payload);
     }
+    if (action === 'skill') {
+      // 技能套用：{ turnId, skill, unlink? }，存在目標對話節點的標註上（見 docs/skills-design.md）
+      const turnId = String((body && body.turnId) || '').trim();
+      if (!turnId || !ID_RE.test(turnId)) throw Object.assign(new Error('節點 id 不正確'), { code: 400 });
+      const name = String((body && body.skill) || '').trim();
+      const unlink = !!(body && body.unlink);
+      const { a } = await buildGroup(key, { includePayload: false });
+      const t = (Array.isArray(a.out) ? a.out : []).find(x => x.id === turnId);
+      if (!t || !(t.kind === 'prompt' || t.kind === 'command' || t.kind === 'compact')) {
+        throw Object.assign(new Error('只能把技能套用到對話回合節點'), { code: 400 });
+      }
+      // 解除時不要求 skill 仍存在（可能已被刪除或改名）
+      if (!unlink && !skills.get(name)) throw Object.assign(new Error(`找不到技能「${name}」`), { code: 404 });
+      const r = annotations.setSkillLink(turnId, name, { unlink, groupKey: key });
+      groupPayloadCache.delete(key);
+      notifyGroupStreams(key);
+      return json(res, 200, { ok: true, changed: r.changed, ann: r.ann });
+    }
     if (action === 'group-meta') {
       const overrideNative = body && body.archived === false && key.startsWith('agy-') && agyArchivedSet.has(key.slice(4));
       const meta = annotations.setGroup(key, { ...(body || {}), overrideNative });
@@ -1876,6 +1895,17 @@ const server = http.createServer(async (req, res) => {
       setImmediate(shutdown);
       return;
     }
+    if (p === '/api/skills') {
+      if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
+      return json(res, 200, { dir: skills.personalDir(), skills: skills.list() });
+    }
+    if (p === '/api/skills/content') {
+      // agy 尚未連結 skill 目錄時，接續會把 SKILL.md 本文嵌入貼上的文字
+      if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });
+      const s = skills.get(url.searchParams.get('name') || '');
+      if (!s) return json(res, 404, { error: 'skill not found' });
+      return json(res, 200, { name: s.name, description: s.description, hasFiles: s.hasFiles, body: s.body });
+    }
     if (p === '/api/groups') {
       const src = url.searchParams.get('source') || '';
       const valid = (src === 'claude' || src === 'agy') ? src : '';
@@ -1954,7 +1984,7 @@ const server = http.createServer(async (req, res) => {
       if (!ID_RE.test(id)) return json(res, 400, { error: 'bad id' });
       return await handleAction(req, res, `term-${tm[2]}`, id);
     }
-    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|conclusion|delete-turn)$/);
+    const m = p.match(/^\/api\/group\/([^/]+)\/(stream|turn|open|rename|export|meta|diagram|artifact|summarize|summary|conclusion|skill|delete-turn)$/);
     if (m) {
       const key = decodeURIComponent(m[1]);
       if (!ID_RE.test(key)) return json(res, 400, { error: 'bad key' });
@@ -1965,6 +1995,7 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'summarize') return await handleAction(req, res, 'summarize', key);
       if (m[2] === 'summary') return await handleAction(req, res, 'summary', key);
       if (m[2] === 'conclusion') return await handleAction(req, res, 'conclusion', key);
+      if (m[2] === 'skill') return await handleAction(req, res, 'skill', key);
       if (m[2] === 'stream') return streamGroup(req, res, key);
       if (m[2] === 'artifact') {
         if (!isLocalOrigin(req, false)) return json(res, 403, { error: 'forbidden' });

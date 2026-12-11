@@ -131,7 +131,10 @@
       <div id="nodes"></div>
     </div>
     <section id="conclDrawer" class="concl-drawer hidden" aria-label="結論抽屜">
-      <button type="button" id="conclToggle" class="concl-tab" aria-expanded="false" aria-controls="conclBody" title="結論抽屜：把有價值的節點放進來，再從這裡拉 Path 載入到其他節點"></button>
+      <div class="concl-tabs" role="group" aria-label="抽屜內容">
+        <button type="button" id="conclToggle" class="concl-tab" aria-expanded="false" aria-controls="conclBody" title="結論抽屜：把有價值的節點放進來，再從這裡拉 Path 載入到其他節點"></button>
+        <button type="button" id="skillToggle" class="concl-tab skill-tab" aria-expanded="false" aria-controls="conclBody" title="技能：從這裡拉 Path 到對話節點，接續或開新分支時會以 /技能名稱 帶入（讀取 ~/.claude/skills）"></button>
+      </div>
       <div id="conclBody" class="concl-body">
         <button type="button" id="conclPrev" class="concl-nav prev" aria-label="結論列向左捲動" title="向左捲動" tabindex="-1"></button>
         <div id="conclList" class="concl-list"></div>
