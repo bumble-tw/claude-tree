@@ -604,6 +604,41 @@ button.mini { font-size: 12px; padding: 3px 9px; }
   background: var(--accent); box-shadow: 0 0 0 2px var(--panel-elev); display: none; pointer-events: none;
 }
 .hud-overlay.on .hud-dot { display: block; }
+/* 跳轉選單右上角的數量徽章 */
+.hud-cnt {
+  position: absolute; top: 1px; right: 0; min-width: 13px; height: 13px; padding: 0 3px;
+  border-radius: 999px; background: var(--accent); color: var(--panel-elev);
+  font-size: 9px; font-weight: 700; line-height: 13px; text-align: center; pointer-events: none;
+}
+.hud-cnt:empty { display: none; }
+#jumpWrap.is-empty { opacity: .55; }
+
+/* 畫布小地圖（右下角 HUD 上方）：拖動時浮現、停止後淡出；固定時常駐 */
+.minimap {
+  position: absolute; right: 14px; bottom: 56px; z-index: 4;
+  width: 200px; height: 128px; padding: 0;
+  background: color-mix(in srgb, var(--panel-elev) 90%, transparent);
+  backdrop-filter: blur(8px); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: var(--shadow-md); overflow: hidden;
+  opacity: 0; visibility: hidden; transform: translateY(4px);
+  transition: opacity .18s ease, transform .18s ease, visibility 0s linear .18s;
+}
+.minimap.has-nodes.show, .minimap.has-nodes.pinned {
+  opacity: 1; visibility: visible; transform: none;
+  transition: opacity .18s ease, transform .18s ease, visibility 0s;
+}
+.minimap canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.minimap-pin {
+  position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted);
+  opacity: 0; transition: opacity .15s ease;
+}
+.minimap:hover .minimap-pin, .minimap-pin:focus-visible, .minimap-pin[aria-pressed="true"] { opacity: 1; }
+.minimap-pin:hover { background: var(--panel2); border-color: var(--line); color: var(--accent); }
+.minimap-pin[aria-pressed="true"] { color: var(--accent); }
+@media (max-width: 640px) { .minimap { width: 150px; height: 96px; } }
+@media (prefers-reduced-motion: reduce) { .minimap { transition: none; } }
 
 /* ---- 心智圖／樹狀圖節點卡片（極簡只留標題） ---- */
 .node {

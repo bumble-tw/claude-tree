@@ -179,7 +179,7 @@ test('新對話可選擇「單純 CLI」啟動系統終端機，返回對話後�
   await expect(page.locator('#termSwitchBtn')).toBeHidden();
 });
 
-test('節點釘選：釘選後出現在終端機上方釘選列，點擊可跳回並展開被摺疊的節點，重新整理後仍保留', async ({ page }) => {
+test('節點書籤：加入後出現在終端機上方書籤列與 HUD 跳轉選單，點擊可跳回並展開被摺疊的節點，重新整理後仍保留', async ({ page }) => {
   await waitForDemoTree(page);
   await expect(page.locator('#pinList .pin-empty')).toBeVisible();
 
@@ -206,10 +206,22 @@ test('節點釘選：釘選後出現在終端機上方釘選列，點擊可跳�
   await expect(page.locator('#nodes .node.is-pinned')).toHaveClass(/\bsel\b/);
   await expect(page.locator('#pinList .pin-chip.on')).toHaveCount(1);
 
-  // 取消釘選
+  // HUD 跳轉選單：書籤分組列出該節點；摺疊後從選單選取同樣會展開並選取
+  const pinnedId = await page.locator('#nodes .node.is-pinned').getAttribute('data-id');
+  await expect(page.locator('#jumpSelect optgroup[label^="書籤"] option')).toHaveCount(1);
+  await expect(page.locator('#jumpCnt')).toHaveText('1');
+  await hub.hover();
+  await hub.locator('[data-toggle-collapse]').click();
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(0);
+  await page.locator('#jumpSelect').selectOption(pinnedId);
+  await expect(page.locator('#nodes .node.is-pinned')).toHaveClass(/\bsel\b/);
+  await expect(page.locator('#jumpSelect')).toHaveValue('');
+
+  // 移除書籤：書籤列與跳轉選單同步清空
   await page.locator('#pinList .pin-x').click();
   await expect(page.locator('#pinList .pin-chip')).toHaveCount(0);
   await expect(page.locator('#nodes .node.is-pinned')).toHaveCount(0);
+  await expect(page.locator('#jumpSelect optgroup[label^="書籤"]')).toHaveCount(0);
 
   // 卡片動作列：釘選鈕緊鄰在垃圾桶左側
   await target.hover();
@@ -220,13 +232,59 @@ test('節點釘選：釘選後出現在終端機上方釘選列，點擊可跳�
   await target.click();
   await page.locator('#detailMoreBtn').click();
   await expect(page.locator('#detailPinBtn')).toBeVisible();
-  await expect(page.locator('#detailPinLbl')).toHaveText('釘選節點');
+  await expect(page.locator('#detailPinLbl')).toHaveText('加入書籤');
   await page.locator('#detailPinBtn').click();
   await expect(page.locator('#pinList .pin-chip')).toHaveCount(1);
   await page.locator('#detailMoreBtn').click();
-  await expect(page.locator('#detailPinLbl')).toHaveText('取消釘選');
+  await expect(page.locator('#detailPinLbl')).toHaveText('移除書籤');
   await page.locator('#detailPinBtn').click();
   await expect(page.locator('#pinList .pin-chip')).toHaveCount(0);
+});
+
+test('畫布小地圖：拖動畫布時浮現、停止後淡出；點擊可移動檢視；可固定顯示並在重新整理後保留', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await waitForDemoTree(page);
+  const mm = page.locator('#minimap');
+  await expect(mm).toBeHidden();
+
+  // 拖動畫布 → 浮現
+  const canvas = await page.locator('#canvas').boundingBox();
+  const sx = canvas.x + 40, sy = canvas.y + canvas.height / 2;
+  await page.mouse.move(sx, sy);
+  await page.mouse.down();
+  await page.mouse.move(sx + 60, sy + 20, { steps: 4 });
+  await page.mouse.up();
+  await expect(mm).toBeVisible();
+  // 停止約 2 秒後淡出
+  await expect(mm).toBeHidden({ timeout: 4000 });
+
+  // 再次拖動後點擊小地圖角落，畫布檢視會移動
+  await page.mouse.move(sx, sy);
+  await page.mouse.down();
+  await page.mouse.move(sx + 30, sy, { steps: 3 });
+  await page.mouse.up();
+  await expect(mm).toBeVisible();
+  const before = await page.locator('#world').evaluate(el => el.style.transform);
+  const box = await mm.boundingBox();
+  await page.mouse.click(box.x + 10, box.y + box.height - 10);
+  await expect.poll(() => page.locator('#world').evaluate(el => el.style.transform)).not.toBe(before);
+
+  // 固定顯示：滑過後才出現的固定鈕，按下後常駐，重新整理仍保留
+  await mm.hover();
+  await page.locator('#minimapPinBtn').click();
+  await expect(page.locator('#minimapPinBtn')).toHaveAttribute('aria-pressed', 'true');
+  await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + 20);
+  await page.waitForTimeout(2600);
+  await expect(mm).toBeVisible();
+  await page.reload();
+  await waitForDemoTree(page);
+  await expect(mm).toBeVisible();
+  await mm.hover();
+  await page.locator('#minimapPinBtn').click();
+  await expect(page.locator('#minimapPinBtn')).toHaveAttribute('aria-pressed', 'false');
+
+  expect(errors).toEqual([]);
 });
 
 test('內嵌終端機按 Ctrl+Enter 與 Shift+Enter 應送出換行（LF），按 Enter 才送出（CR）', async ({ page }) => {
@@ -1436,14 +1494,14 @@ test('AI 整理以分支新增摘要節點，從連結埠拖拉 Path 載入到�
     await removeSummaryCards(page);
   }
 });
-test('畫布操作集中於右下角 HUD；右欄單列命名＋「⋯」選單，tag 與備註以獨立視窗編輯', async ({ page }) => {
+test('畫布操作集中於右下角 HUD；右欄單列命名＋「⋯」選單，備註以獨立視窗編輯（全域 tag 介面已隱藏）', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
   await waitForDemoTree(page);
   const hud = page.locator('.canvas-hud');
 
   // 1. 心智圖／樹狀、Tag、只看目前分支、縮小卡片都在畫布 HUD 內，頂列不再出現
-  for (const sel of ['#layoutSwitch', '#tagFilterWrap', '#onlyActiveWrap', '#toggleMinCardsBtn']) {
+  for (const sel of ['#layoutSwitch', '#jumpWrap', '#onlyActiveWrap', '#toggleMinCardsBtn']) {
     await expect(hud.locator(sel)).toHaveCount(1);
     await expect(page.locator(`header.bar ${sel}`)).toHaveCount(0);
   }
@@ -1475,30 +1533,15 @@ test('畫布操作集中於右下角 HUD；右欄單列命名＋「⋯」選單�
   await expect(menu).toHaveClass(/\bhidden\b/);
   await page.locator('#detailMoreBtn').click();
   await expect(menu).toBeVisible();
-  for (const sel of ['#detailMemExtractBtn', '#detailBranchBtn', '#detailTagBtn', '#detailNoteBtn', '#detailDeleteTurnBtn']) {
+  for (const sel of ['#detailMemExtractBtn', '#detailBranchBtn', '#detailNoteBtn', '#detailDeleteTurnBtn']) {
     await expect(menu.locator(sel)).toBeVisible();
   }
+  // 全域 tag 介面已隱藏（資料保留）
+  await expect(menu.locator('#detailTagBtn')).toBeHidden();
+  await expect(page.locator('#tagFilterWrap')).toBeHidden();
   await page.keyboard.press('Escape');
   await expect(menu).toHaveClass(/\bhidden\b/);
   await expect(page.locator('#detail')).not.toHaveClass(/\bhidden\b/);
-
-  // 3. 新增 tag：獨立視窗，Enter 新增後關閉，摘要列與 HUD tag 篩選都會出現
-  await page.locator('#detailMoreBtn').click();
-  await page.locator('#detailTagBtn').click();
-  const tagDlg = page.locator('#tagDialog');
-  await expect(tagDlg).toBeVisible();
-  await expect(page.locator('#annTagInput')).toBeFocused();
-  await page.locator('#annTagInput').fill('hud-test');
-  await page.locator('#annTagInput').press('Enter');
-  await expect(tagDlg).toBeVisible();
-  await expect(page.locator('#annTags .chip-tag')).toContainText('hud-test');
-  await tagDlg.locator('button[type="submit"]').click();
-  await expect(tagDlg).toBeHidden();
-  await expect(page.locator('#annMeta .chip-tag-btn')).toContainText('hud-test');
-  await expect(page.locator('#tagFilter option[value="hud-test"]')).toHaveCount(1, { timeout: 5000 });
-  await page.locator('#tagFilter').selectOption('hud-test');
-  await expect(page.locator('#tagFilterWrap')).toHaveClass(/\bon\b/);
-  await page.locator('#tagFilter').selectOption('');
 
   // 4. 寫下備註：獨立視窗，Ctrl+Enter 完成並存檔，摘要列顯示預覽
   await page.locator('#detailMoreBtn').click();
@@ -1512,12 +1555,7 @@ test('畫布操作集中於右下角 HUD；右欄單列命名＋「⋯」選單�
   expect((await saveReq).postDataJSON().note).toBe('HUD 測試備註內容');
   await expect(page.locator('#annMeta .ann-note-peek')).toContainText('HUD 測試備註內容');
 
-  // 點摘要列的 tag 可重新開啟 tag 視窗並移除，清掉測試資料
-  await page.locator('#annMeta .chip-tag-btn').click();
-  await expect(tagDlg).toBeVisible();
-  await page.locator('#annTags .chip-tag button').click();
-  await page.keyboard.press('Escape');
-  await expect(tagDlg).toBeHidden();
+  // 清掉測試備註
   await page.locator('#annMeta .ann-note-peek').click();
   await page.locator('#annNote').fill('');
   await page.locator('#annNote').press('Control+Enter');

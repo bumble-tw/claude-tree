@@ -1603,7 +1603,7 @@ function computeTreeVisualSig(tree, onlyActive, isMM) {
   return parts.join('\x1e');
 }
 
-// ---------- 釘選節點列（終端機面板上方）：點擊釘選的節點即可在畫布上快速跳轉 ----------
+// ---------- 書籤列（終端機面板上方）：點擊書籤即可在畫布上快速跳轉（資料欄位沿用 ann.pinned） ----------
 let lastPinBarSig = null;
 function pinnedTurns() {
   const tree = state.tree;
@@ -1612,6 +1612,7 @@ function pinnedTurns() {
 }
 
 function renderPinBar() {
+  renderJumpMenu();
   const list = $('pinList');
   if (!list) return;
   const pins = pinnedTurns();
@@ -1625,7 +1626,7 @@ function renderPinBar() {
   lastPinBarSig = sig;
   if (!pins.length) {
     list.innerHTML = state.tree
-      ? `<span class="pin-empty">尚無釘選節點 · 在節點卡片按 ${ico('pin', 'ico-xs')} 釘選後，可在此一鍵跳回</span>`
+      ? `<span class="pin-empty">尚無書籤 · 在節點卡片按 ${ico('bookmark', 'ico-xs')} 加入書籤後，可在此一鍵跳回</span>`
       : '';
     return;
   }
@@ -1640,7 +1641,7 @@ function renderPinBar() {
         <button type="button" class="pin-go" data-pin-go="${esc(t.id)}" aria-current="${isSel ? 'true' : 'false'}" title="跳至節點${keyHint}：${esc(title)}">
           <span class="pin-dot" aria-hidden="true"></span><span class="pin-lbl">${esc(short)}</span>
         </button>
-        <button type="button" class="pin-x" data-pin-off="${esc(t.id)}" aria-label="取消釘選 ${esc(short)}" title="取消釘選">${ico('x', 'ico-xs')}</button>
+        <button type="button" class="pin-x" data-pin-off="${esc(t.id)}" aria-label="移除書籤 ${esc(short)}" title="移除書籤">${ico('x', 'ico-xs')}</button>
       </span>`;
   }).join('');
 }
@@ -1660,13 +1661,13 @@ async function toggleNodePin(id, force) {
     if (cur) cur.ann = d.ann;
     state.lastTreeVisualSig = '';
     renderTree();
-    toast(next ? '已釘選，可從終端機上方的釘選列一鍵跳回' : '已取消釘選', 2200);
+    toast(next ? '已加入書籤，可從終端機上方的書籤列或畫布右下角的跳轉選單一鍵跳回' : '已移除書籤', 2200);
   } catch (err) {
     const cur = findTurn(id);
     if (cur) cur.ann = prevAnn;
     state.lastTreeVisualSig = '';
     renderTree();
-    toast('釘選失敗：' + err.message, 3500);
+    toast('書籤更新失敗：' + err.message, 3500);
   }
 }
 
@@ -1680,14 +1681,15 @@ function jumpToPinned(id) {
     if (state.collapsed.delete(p.id)) changed = true;
     p = p.parent ? findTurn(p.parent) : null;
   }
-  if (!t.active && $('onlyActive').checked) {
+  if (changed) { state.lastTreeVisualSig = ''; renderTree(); changed = false; }
+  if (!state.lastNodes.some(n => n.id === id) && $('onlyActive').checked) {
     $('onlyActive').checked = false;
     syncOnlyActiveHud();
     changed = true;
   }
   if (changed) { state.lastTreeVisualSig = ''; renderTree(); }
   const node = state.lastNodes.find(n => n.id === id);
-  if (!node) { toast('找不到這個釘選節點（可能已被刪除）', 2600); return; }
+  if (!node) { toast('找不到這個節點（可能已被刪除）', 2600); return; }
   state.followLive = false;
   focusNode(node, { exactCenter: true, smooth: true });
   highlightNode(id);
@@ -1702,7 +1704,7 @@ $('pinList').addEventListener('click', (e) => {
   const go = e.target.closest('[data-pin-go]');
   if (go) jumpToPinned(go.dataset.pinGo);
 });
-// Alt+1~9：跳至第 N 個釘選節點（終端機或輸入框有焦點時不攔截）
+// Alt+1~9：跳至第 N 個書籤（終端機或輸入框有焦點時不攔截）
 document.addEventListener('keydown', (e) => {
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
   if (!/^[1-9]$/.test(e.key)) return;
@@ -1713,6 +1715,207 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault();
   jumpToPinned(t.id);
 });
+
+// ---------- 畫布 HUD「跳至節點」選單：書籤、AI 摘要分組列出，選了就跳過去 ----------
+let lastJumpSig = null;
+function jumpMenuGroups() {
+  const tree = state.tree;
+  if (!tree || !Array.isArray(tree.turns)) return [];
+  const label = (t, fb) => {
+    const raw = turnDisplayTitle(t.id, '') || (t.summaryItems && t.summaryItems[0] && t.summaryItems[0].label) || fb;
+    return raw.length > 40 ? raw.slice(0, 40) + '…' : raw;
+  };
+  const bookmarks = pinnedTurns().map(t => ({ id: t.id, label: label(t, '（未命名節點）') }));
+  const sums = tree.turns
+    .filter(t => t.kind === 'summary' && t.summaryStatus !== 'generating' && t.summaryStatus !== 'error')
+    .map(t => ({ id: t.id, label: label(t, 'AI 摘要') }));
+  return [
+    { key: 'bookmark', label: '書籤', items: bookmarks },
+    { key: 'summary', label: 'AI 摘要', items: sums },
+  ];
+}
+function renderJumpMenu() {
+  const sel = $('jumpSelect');
+  if (!sel) return;
+  const groups = jumpMenuGroups();
+  const total = groups.reduce((n, g) => n + g.items.length, 0);
+  const sig = (state.current ? state.current.key : '') + '|' + groups.map(g => g.key + ':' + g.items.map(i => i.id + '=' + i.label).join(',')).join('|');
+  if (sig === lastJumpSig) return;
+  lastJumpSig = sig;
+  sel.innerHTML = '<option value="">' + (total ? '跳至節點…' : '尚無書籤或 AI 摘要') + '</option>'
+    + groups.filter(g => g.items.length).map(g => '<optgroup label="' + esc(g.label) + '（' + g.items.length + '）">'
+      + g.items.map(i => '<option value="' + esc(i.id) + '">' + esc(i.label) + '</option>').join('') + '</optgroup>').join('');
+  sel.value = '';
+  $('jumpCnt').textContent = total ? String(total) : '';
+  $('jumpWrap').classList.toggle('is-empty', !total);
+}
+$('jumpSelect').addEventListener('change', () => {
+  const id = $('jumpSelect').value;
+  $('jumpSelect').value = '';
+  if (id) jumpToPinned(id);
+});
+
+// ---------- 畫布小地圖：拖動／縮放時浮現，停 2 秒後淡出；可固定顯示；點擊或拖曳移動檢視 ----------
+// 用 var：applyView 可能在這段之前就被呼叫，避免 let 的 TDZ 錯誤
+var minimap = null;
+(function initMinimap() {
+  const box = $('minimap');
+  const cv = $('minimapCanvas');
+  if (!box || !cv) return;
+  const PIN_KEY = 'sm.minimapPinned';
+  let pinned = false;
+  try { pinned = localStorage.getItem(PIN_KEY) === '1'; } catch { /* 無法存取就用預設 */ }
+  const mm = { box, cv, pinned, hover: false, timer: 0, map: null, drag: null };
+  minimap = mm;
+
+  const syncPin = () => {
+    box.classList.toggle('pinned', mm.pinned);
+    const btn = $('minimapPinBtn');
+    btn.setAttribute('aria-pressed', String(mm.pinned));
+    const t = mm.pinned ? '取消固定（拖動畫布時才顯示）' : '固定顯示小地圖';
+    btn.title = t;
+    btn.setAttribute('aria-label', t);
+  };
+  syncPin();
+  $('minimapPinBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    mm.pinned = !mm.pinned;
+    try { localStorage.setItem(PIN_KEY, mm.pinned ? '1' : '0'); } catch { /* 忽略 */ }
+    syncPin();
+    if (mm.pinned) drawMinimap(); else minimapPoke();
+  });
+  box.addEventListener('pointerenter', () => { mm.hover = true; });
+  box.addEventListener('pointerleave', () => { mm.hover = false; if (!mm.drag) minimapPoke(); });
+
+  const toWorld = (e) => {
+    const m = mm.map;
+    if (!m) return null;
+    const r = cv.getBoundingClientRect();
+    return { x: (e.clientX - r.left - m.ox) / m.s + m.minX, y: (e.clientY - r.top - m.oy) / m.s + m.minY };
+  };
+  const centerAt = (p) => {
+    if (!p) return;
+    const c = elCanvas.getBoundingClientRect();
+    stopSmoothPan();
+    state.followLive = false;
+    state.view.x = c.width / 2 - p.x * state.view.k;
+    state.view.y = c.height / 2 - p.y * state.view.k;
+    scheduleView();
+  };
+  cv.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    mm.drag = { pid: e.pointerId };
+    try { cv.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    centerAt(toWorld(e));
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (!mm.drag || e.pointerId !== mm.drag.pid) return;
+    centerAt(toWorld(e));
+  });
+  const end = (e) => {
+    if (!mm.drag || e.pointerId !== mm.drag.pid) return;
+    mm.drag = null;
+    if (!mm.hover) minimapPoke();
+  };
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+  // 小地圖上的滾輪不要捲動畫布
+  box.addEventListener('wheel', (e) => { e.preventDefault(); e.stopPropagation(); }, { passive: false });
+})();
+
+// 使用者拖動／縮放畫布時呼叫：顯示小地圖並重設 2 秒淡出計時
+function minimapPoke() {
+  const mm = minimap;
+  if (!mm || !state.lastNodes || !state.lastNodes.length) return;
+  mm.box.classList.add('show');
+  drawMinimap();
+  clearTimeout(mm.timer);
+  mm.timer = setTimeout(() => {
+    if (mm.hover || mm.drag) return;
+    mm.box.classList.remove('show');
+  }, 2000);
+}
+
+function drawMinimap() {
+  const mm = minimap;
+  if (!mm) return;
+  const nodes = state.lastNodes || [];
+  mm.box.classList.toggle('has-nodes', nodes.length > 0);
+  const visible = mm.pinned || mm.box.classList.contains('show');
+  if (!visible || !nodes.length) return;
+  const cssW = mm.box.clientWidth, cssH = mm.box.clientHeight;
+  if (cssW < 20 || cssH < 20) return;
+  const dpr = window.devicePixelRatio || 1;
+  const pw = Math.round(cssW * dpr), ph = Math.round(cssH * dpr);
+  if (mm.cv.width !== pw || mm.cv.height !== ph) { mm.cv.width = pw; mm.cv.height = ph; }
+  const ctx = mm.cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + (n.w || NODE_W));
+    maxY = Math.max(maxY, n.y + (n.h || 72));
+  }
+  // 範圍取「節點 ∪ 目前檢視」，檢視框跑出節點範圍時也能完整畫出，知道自己在哪個角落
+  const c = elCanvas.getBoundingClientRect();
+  const k = state.view.k;
+  const viewX = -state.view.x / k, viewY = -state.view.y / k, viewW = c.width / k, viewH = c.height / k;
+  minX = Math.min(minX, viewX);
+  minY = Math.min(minY, viewY);
+  maxX = Math.max(maxX, viewX + viewW);
+  maxY = Math.max(maxY, viewY + viewH);
+  const pad = 8;
+  const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+  const s = Math.min((cssW - pad * 2) / bw, (cssH - pad * 2) / bh);
+  const ox = (cssW - bw * s) / 2, oy = (cssH - bh * s) / 2;
+  mm.map = { minX, minY, s, ox, oy };
+
+  const css = getComputedStyle(document.documentElement);
+  const v = (name, fb) => (css.getPropertyValue(name) || '').trim() || fb;
+  const muted = v('--muted', '#888');
+  const accent = v('--accent', '#c50');
+  const branch = (i) => v('--b' + i, muted);
+  const tree = state.tree;
+  const turnOf = new Map(tree && Array.isArray(tree.turns) ? tree.turns.map(t => [t.id, t]) : []);
+  const marks = [];
+  for (const n of nodes) {
+    const x = ox + (n.x - minX) * s, y = oy + (n.y - minY) * s;
+    const w = Math.max(2, (n.w || NODE_W) * s), h = Math.max(1.5, (n.h || 72) * s);
+    const color = n.branchColor !== undefined && n.branchColor !== '' ? branch(n.branchColor) : muted;
+    ctx.globalAlpha = n.kind === 'ghost' ? 0.25 : 0.55;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+    const t = turnOf.get(n.id);
+    const cx = x + w / 2, cy = y + h / 2;
+    if (t && t.ann && t.ann.pinned) marks.push({ x: cx, y: cy, c: accent });
+    else if (n.kind === 'summary') marks.push({ x: cx, y: cy, c: branch(4) });
+    if (n.id === state.selected) marks.push({ x: cx, y: cy, c: accent, ring: true });
+  }
+  ctx.globalAlpha = 1;
+  for (const m of marks) {
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, m.ring ? 4.5 : 3, 0, Math.PI * 2);
+    if (m.ring) { ctx.strokeStyle = m.c; ctx.lineWidth = 1.5; ctx.stroke(); }
+    else { ctx.fillStyle = m.c; ctx.fill(); }
+  }
+
+  // 目前檢視範圍
+  const vx = ox + (viewX - minX) * s, vy = oy + (viewY - minY) * s;
+  const vw = viewW * s, vh = viewH * s;
+  ctx.fillStyle = accent;
+  ctx.globalAlpha = 0.08;
+  ctx.fillRect(vx, vy, vw, vh);
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(vx, vy, vw, vh);
+  ctx.globalAlpha = 1;
+}
 
 function renderTree() {
   syncDetailToggle();
@@ -1905,10 +2108,10 @@ function renderTree() {
         ? `<button type="button" class="card-min-btn" data-act="toggle-min" aria-label="${isMin ? '展開卡片' : '縮小卡片'}" aria-pressed="${isMin ? 'true' : 'false'}" title="${isMin ? '展開卡片內容' : '縮小為精簡單行'}">${ico(isMin ? 'maximize-2' : 'minimize-2', 'ico-xs')}</button>`
         : '';
       const pinMark = (canPin && isPinned)
-        ? `<span class="node-pin-mark" title="已釘選" aria-label="已釘選">${ico('pin', 'ico-xs')}</span>`
+        ? `<span class="node-pin-mark" title="已加入書籤" aria-label="已加入書籤">${ico('bookmark', 'ico-xs')}</span>`
         : '';
       const pinBtn = canPin
-        ? `<button type="button" class="node-pin-btn${isPinned ? ' on' : ''}" data-act="toggle-pin" aria-pressed="${isPinned ? 'true' : 'false'}" aria-label="${isPinned ? '取消釘選此節點' : '釘選此節點'}" title="${isPinned ? '取消釘選（從下方釘選列移除）' : '釘選到下方釘選列，之後可一鍵跳回此節點'}">${ico('pin', 'ico-xs')}</button>`
+        ? `<button type="button" class="node-pin-btn${isPinned ? ' on' : ''}" data-act="toggle-pin" aria-pressed="${isPinned ? 'true' : 'false'}" aria-label="${isPinned ? '移除此節點的書籤' : '將此節點加入書籤'}" title="${isPinned ? '移除書籤（從下方書籤列移除）' : '加入書籤：之後可從下方書籤列或跳轉選單一鍵跳回'}">${ico('bookmark', 'ico-xs')}</button>`
         : '';
       let acts = '';
       if (isDiag) {
@@ -2212,6 +2415,7 @@ function renderTree() {
   state.lastNodes = nodes;
   syncMinCardsToolbarBtn();
   renderPinBar();
+  drawMinimap();
 
   const cur = nodes.find(n => n.current) || nodes[nodes.length - 1];
   if (cur && state.autoSelectLatest && cur.id !== 'root') {
@@ -2340,6 +2544,7 @@ function zoomBy(factor) {
   state.view.y = my - (my - state.view.y) * (k / k0);
   state.view.k = k;
   applyView();
+  minimapPoke();
 }
 
 function pulseTermActiveNode(turnId) {
@@ -3014,6 +3219,7 @@ function applyView() {
     lastZoomPct = pct;
     elZoomReset.textContent = `${pct}%`;
   }
+  drawMinimap();
 }
 
 function scheduleView() {
@@ -3023,7 +3229,7 @@ function scheduleView() {
 
 let drag = null, dragMoved = false;
 elCanvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .new-session-overlay, button')) return;
+  if (e.button !== 0 || state.pendingNew || e.target.closest('.canvas-hud, .minimap, .new-session-overlay, button')) return;
   stopSmoothPan();
   drag = { sx: e.clientX, sy: e.clientY, x: state.view.x, y: state.view.y };
   dragMoved = false;
@@ -3041,6 +3247,7 @@ window.addEventListener('pointermove', (e) => {
   state.view.x = drag.x + dx;
   state.view.y = drag.y + dy;
   scheduleView();
+  minimapPoke();
 });
 window.addEventListener('pointerup', () => {
   if (!drag) return;
@@ -3065,6 +3272,7 @@ elCanvas.addEventListener('wheel', (e) => {
     state.view.y -= e.shiftKey ? 0 : e.deltaY;
   }
   scheduleView();
+  minimapPoke();
 }, { passive: false });
 
 function ensureVisible(el) {
@@ -3568,7 +3776,8 @@ function renderAnnTags() {
 function renderAnnMeta() {
   const tags = annState.tags;
   const note = $('annNote').value.trim();
-  let html = tags.map(t => `<button type="button" class="chip-tag chip-tag-btn" data-ann-open="tag" title="編輯標籤">#${esc(t)}</button>`).join('');
+  // 全域 tag 介面已隱藏（資料仍保留在 annotations.json），摘要列只顯示備註
+  let html = '';
   if (note) {
     const oneLine = note.replace(/\s+/g, ' ');
     html += `<button type="button" class="ann-note-peek" data-ann-open="note" title="${esc(note.slice(0, 400))}">${ico('sticky-note', 'ico-xs')}<span>${esc(oneLine.slice(0, 120))}</span></button>`;
@@ -3687,8 +3896,8 @@ function syncDetailPinBtn() {
   const pinned = !!(t && t.ann && t.ann.pinned);
   btn.setAttribute('aria-pressed', String(pinned));
   btn.classList.toggle('is-on', pinned);
-  $('detailPinLbl').textContent = pinned ? '取消釘選' : '釘選節點';
-  btn.title = pinned ? '從終端機上方的釘選列移除此節點' : '釘選到終端機上方的釘選列，之後可一鍵跳回此節點';
+  $('detailPinLbl').textContent = pinned ? '移除書籤' : '加入書籤';
+  btn.title = pinned ? '從終端機上方的書籤列移除此節點' : '加入終端機上方的書籤列，之後可一鍵跳回此節點';
 }
 function detailMoreItems() {
   return [...$('detailMoreMenu').querySelectorAll('button')].filter(b => b.offsetParent !== null);

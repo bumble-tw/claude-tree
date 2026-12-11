@@ -144,6 +144,12 @@
       </div>
     </div>
     <div class="legend muted">拖曳平移 · Ctrl+滾輪縮放 · 點連線跳躍節點 · 點分支鈕摺疊</div>
+    <div id="minimap" class="minimap" aria-label="畫布小地圖：點擊或拖曳以移動檢視範圍">
+      <canvas id="minimapCanvas"></canvas>
+      <button type="button" id="minimapPinBtn" class="minimap-pin" aria-pressed="false" title="固定顯示小地圖" aria-label="固定顯示小地圖">
+        <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+    </div>
     <div class="canvas-hud" role="group" aria-label="畫布檢視控制">
       <div id="layoutSwitch" class="hud-seg" role="group" aria-label="切換節點排版模式">
         <button type="button" data-layout="mindmap" class="hud-btn on" aria-pressed="true" aria-label="心智圖模式" title="心智圖模式（由左向右展開）">
@@ -154,10 +160,15 @@
         </button>
       </div>
       <span class="hud-sep" aria-hidden="true"></span>
-      <label id="tagFilterWrap" class="hud-btn hud-overlay" title="依 Tag 篩選：只突顯有這個 tag 的節點">
+      <label id="tagFilterWrap" class="hud-btn hud-overlay hidden" title="依 Tag 篩選：只突顯有這個 tag 的節點">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
         <span class="hud-dot" aria-hidden="true"></span>
         <select id="tagFilter" aria-label="依 Tag 篩選節點"><option value="">Tag：全部</option></select>
+      </label>
+      <label id="jumpWrap" class="hud-btn hud-overlay" title="跳至書籤或 AI 摘要節點">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/></svg>
+        <span id="jumpCnt" class="hud-cnt" aria-hidden="true"></span>
+        <select id="jumpSelect" aria-label="跳至書籤或 AI 摘要節點"><option value="">跳至節點…</option></select>
       </label>
       <label id="onlyActiveWrap" class="hud-btn hud-overlay" title="只看目前分支（隱藏不在目前分支上的節點）">
         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
@@ -187,8 +198,8 @@
   <section id="termPanel" class="term-panel" aria-label="內嵌終端機">
     <div id="termResizer" class="hresizer" title="拖拉調整終端機高度（雙擊恢復預設）"></div>
     <div class="term-bar">
-      <div id="pinBar" class="pin-bar" role="toolbar" aria-label="釘選節點：點擊跳至畫布上的節點">
-        <span class="pin-bar-lbl" aria-hidden="true"><svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg></span>
+      <div id="pinBar" class="pin-bar" role="toolbar" aria-label="書籤：點擊跳至畫布上的節點">
+        <span class="pin-bar-lbl" aria-hidden="true"><svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg></span>
         <div id="pinList" class="pin-list"></div>
       </div>
       <div class="term-actions">
@@ -280,7 +291,7 @@
     <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>
     <span>開新分支</span>
   </button>
-  <button type="button" role="menuitem" id="detailTagBtn" class="dm-item" title="開啟標籤視窗新增或移除 tag">
+  <button type="button" role="menuitem" id="detailTagBtn" class="dm-item hidden" title="開啟標籤視窗新增或移除 tag">
     <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
     <span>新增 tag</span>
     <span id="detailTagCnt" class="dm-cnt"></span>
@@ -290,9 +301,9 @@
     <span>寫下備註</span>
     <span id="detailNoteCnt" class="dm-cnt"></span>
   </button>
-  <button type="button" role="menuitem" id="detailPinBtn" class="dm-item hidden" title="釘選到終端機上方的釘選列，之後可一鍵跳回此節點" aria-pressed="false">
-    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
-    <span id="detailPinLbl">釘選節點</span>
+  <button type="button" role="menuitem" id="detailPinBtn" class="dm-item hidden" title="加入終端機上方的書籤列，之後可一鍵跳回此節點" aria-pressed="false">
+    <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+    <span id="detailPinLbl">加入書籤</span>
   </button>
   <div id="detailDangerSep" class="dm-sep" role="separator"></div>
   <button type="button" role="menuitem" id="detailDeleteTurnBtn" class="dm-item dm-danger hidden" title="刪除此節點及其後續子節點與對話記憶" aria-label="刪除節點與記憶">
