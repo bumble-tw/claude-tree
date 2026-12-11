@@ -1462,11 +1462,13 @@ function renderTermContextBar() {
   const bar = $('termContextBar');
   if (!bar) return;
   const ctx = getActiveTermContext();
+  const locBtn = $('termCtxLocateBtn');
+  // 訊息列暫時隱藏（測試終端機加大的效果）；定位按鈕已移到終端機標題列
+  bar.classList.add('hidden');
   if (!ctx) {
-    bar.classList.add('hidden');
+    locBtn?.classList.add('hidden');
     return;
   }
-  bar.classList.remove('hidden');
   const badge = $('termCtxBadge');
   badge.textContent = ctx.badge;
   badge.className = `term-ctx-badge ${ctx.badgeCls || ''}`;
@@ -1484,9 +1486,10 @@ function renderTermContextBar() {
   diffEl.textContent = diffText;
   diffEl.classList.toggle('hidden', !diffText);
 
-  const locBtn = $('termCtxLocateBtn');
   locBtn.classList.toggle('hidden', !ctx.canLocate);
-  locBtn.querySelector('span').textContent = ctx.kind === 'other-group' ? '切回該對話' : '定位節點';
+  const locLbl = ctx.kind === 'other-group' ? '切回該對話' : '定位節點';
+  locBtn.setAttribute('aria-label', locLbl);
+  locBtn.title = ctx.kind === 'other-group' ? '切回該對話：畫布切換到這個終端機所屬的對話' : '定位節點：在畫布定位並高亮這個終端機對應的節點';
 }
 
 function locateActiveTermOnCanvas() {
