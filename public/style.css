@@ -2475,26 +2475,51 @@ body.hud-linking * { cursor: crosshair !important; user-select: none !important;
   background: color-mix(in srgb, var(--panel-elev) 94%, transparent); backdrop-filter: blur(8px);
   border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-md);
 }
-.concl-drawer.open .concl-body, .concl-drawer.drop-ready .concl-body { display: block; }
+.concl-drawer.open .concl-body, .concl-drawer.drop-ready .concl-body { display: flex; align-items: center; gap: 4px; }
+.concl-body { position: relative; --concl-w: 176px; --concl-gap: 6px; }
 .concl-drawer.drop-ready .concl-body { border: 1.5px dashed var(--b2); }
 .concl-drawer.link-drop-target .concl-body { background: color-mix(in srgb, var(--b2) 14%, var(--panel-elev)); }
 .concl-drawer.link-drop-invalid .concl-body { border-color: var(--err, #c33); }
-.concl-list { display: flex; gap: 6px; overflow-x: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.concl-list {
+  overflow: hidden; padding: 3px; /* 留出選取外框的空間，避免被裁切 */
+  /* 一次顯示 3 張：寬度剛好容納 3 張卡與 2 個間距，逐張對齊 */
+  /* 空間足夠時每張 --concl-w；畫布變窄時整列縮小，卡片仍平分成 3 等份，不會切到半張 */
+  width: calc(var(--concl-w) * 3 + var(--concl-gap) * 2); min-width: 0; flex: 0 1 auto;
+}
+/* 輪播軌道：以 transform 平移，循環時用複本卡無縫接回開頭 */
+.concl-track {
+  display: flex; gap: var(--concl-gap); width: 100%;
+  transition: transform .32s cubic-bezier(.25, .8, .3, 1); will-change: transform;
+}
+.concl-track.no-anim { transition: none; }
+@media (prefers-reduced-motion: reduce) { .concl-track { transition: none; } }
+.concl-nav {
+  flex: none; width: 24px; height: 24px; padding: 0; display: none; align-items: center; justify-content: center;
+  border: 1px solid var(--line); border-radius: 999px; color: var(--text); background: var(--panel);
+}
+.concl-nav:hover { border-color: var(--b2); color: var(--b2); }
+.concl-body.has-overflow .concl-nav { display: inline-flex; }
 .concl-empty { font-size: 11.5px; color: var(--muted); padding: 4px 6px; white-space: normal; max-width: 460px; }
 .concl-empty .ico { vertical-align: -2px; }
 .concl-card {
   --pin-c: var(--b2);
-  flex: none; display: inline-flex; align-items: center; max-width: 260px;
-  border: 1px solid var(--line); border-left: 3px solid var(--pin-c); border-radius: 8px; background: var(--panel);
+  flex: 0 0 calc((100% - var(--concl-gap) * 2) / 3); min-width: 0; display: inline-flex; align-items: center;
+  border: 1px solid var(--line-soft, var(--line)); border-radius: 999px; background: var(--panel);
 }
+/* 頭尾直接標在卡片上：第一張左端、最後一張右端改成方角加粗邊，像一組 [ … ] 的括號 */
+.concl-card.is-head { border-left: 3px solid var(--muted); border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+.concl-card.is-tail { border-right: 3px solid var(--muted); border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+.concl-card:hover { border-color: var(--line); }
 .concl-card.on { border-color: var(--b2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--b2) 30%, transparent); }
 .concl-card.link-drop-target { background: color-mix(in srgb, var(--b2) 18%, var(--panel)); border-color: var(--b2); }
 .concl-card.link-drop-invalid { border-color: var(--err, #c33); }
 .concl-go {
-  display: inline-flex; align-items: center; gap: 5px; min-width: 0; min-height: 28px; padding: 0 6px 0 7px;
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex: 1 1 auto; min-height: 28px; padding: 0 6px 0 7px;
   border: 0; background: transparent; color: var(--text); font-size: 12px;
 }
 .concl-kind { display: inline-flex; color: var(--muted); flex: none; }
+.concl-kind.is-sum { color: var(--pin-c); }
+.concl-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--pin-c); }
 .concl-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .concl-links { display: inline-flex; align-items: center; gap: 2px; font-size: 10.5px; color: var(--b2); flex: none; }
 .concl-port, .concl-x {
@@ -2506,6 +2531,24 @@ body.hud-linking * { cursor: crosshair !important; user-select: none !important;
 .concl-port:hover, .concl-port.is-link-src { background: var(--b2); color: #fff; }
 .concl-port.is-link-src { cursor: grabbing; }
 .concl-x:hover { background: var(--panel2); border-color: var(--line); color: var(--text); }
+/* 有滑鼠的裝置：連結埠與移除鈕平時隱藏，滑到卡片或鍵盤聚焦時才出現（觸控裝置維持常駐） */
+@media (hover: hover) {
+  /* 浮在卡片右端、不佔寬度：平時卡片不會留一截空白，hover 時蓋住標題尾端 */
+  .concl-card { position: relative; }
+  .concl-go { padding-right: 12px; }
+  .concl-port, .concl-x {
+    position: absolute; top: 50%; transform: translateY(-50%); margin: 0;
+    background: var(--panel); box-shadow: -8px 0 8px -2px var(--panel);
+  }
+  .concl-x { right: 3px; }
+  .concl-port { right: 29px; }
+  .concl-card.on .concl-port, .concl-card.on .concl-x { background-color: var(--panel); }
+  .concl-port:hover, .concl-port.is-link-src { background: var(--b2); }
+  .concl-port, .concl-x { opacity: 0; transition: opacity .12s; }
+  .concl-card:hover .concl-port, .concl-card:hover .concl-x,
+  .concl-card:focus-within .concl-port, .concl-card:focus-within .concl-x,
+  .concl-port.is-link-src { opacity: 1; }
+}
 @media (max-width: 640px) { .concl-drawer { max-width: calc(100% - 32px); } }
 
 /* 結論 → 已載入節點的連線、徽章（綠色，與摘要的琥珀色區隔） */

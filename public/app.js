@@ -3310,9 +3310,8 @@ window.addEventListener('pointerup', () => {
 });
 elCanvas.addEventListener('wheel', (e) => {
   if (e.target.closest('.concl-drawer')) {
-    // 抽屜內滾輪改為橫向捲動卡片列
-    e.preventDefault();
-    $('conclList').scrollLeft += Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    // 抽屜內滾輪改為逐張切換結論卡（循環）
+    conclWheel(e);
     return;
   }
   if (state.pendingNew || e.target.closest('.know-hud-card, .mem-hud-card')) return;
@@ -4695,6 +4694,7 @@ function conclLinksOf(t) {
 
 const CONCL_OPEN_KEY = 'sm.conclDrawerOpen';
 let conclOpen = true;
+const CONCL_PER_VIEW = 3; // 結論列一次顯示的卡片數
 try { conclOpen = localStorage.getItem(CONCL_OPEN_KEY) !== '0'; } catch { /* 預設展開 */ }
 function setConclDrawerOpen(open) {
   conclOpen = !!open;
@@ -4722,27 +4722,123 @@ function renderConclDrawer() {
   box.classList.toggle('is-empty', !items.length);
   $('conclToggle').setAttribute('aria-expanded', String(conclOpen));
   $('conclToggle').innerHTML = `${ico('flag', 'ico-xs')}<span>結論</span><span class="concl-cnt">${items.length || ''}</span>${ico(conclOpen ? 'chevron-up' : 'chevron-down', 'ico-xs')}`;
-  $('conclList').innerHTML = items.length
-    ? items.map((t) => {
-      const isSum = t.kind === 'summary';
-      const title = turnDisplayTitle(t.id, '') || (isSum ? 'AI 摘要' : '（未命名節點）');
-      const short = title.length > 26 ? title.slice(0, 26) + '…' : title;
-      const links = conclLinksOf(t).length;
-      const color = colorOf(t.id);
-      const style = color !== '' ? ` style="--pin-c:var(--b${color})"` : '';
-      const on = state.selected === t.id || state.loadHoverSumId === t.id;
-      return `<div class="concl-card${on ? ' on' : ''}" data-concl-id="${esc(t.id)}"${style}>
-          <button type="button" class="concl-go" data-concl-go="${esc(t.id)}" title="跳至節點：${esc(title)}">
-            <span class="concl-kind" aria-hidden="true">${ico(isSum ? 'sparkles' : 'message-square', 'ico-xs')}</span>
-            <span class="concl-lbl">${esc(short)}</span>
+  const overflow = items.length > CONCL_PER_VIEW;
+  const cardHtml = (t, i, clone) => {
+    const isSum = t.kind === 'summary';
+    const title = turnDisplayTitle(t.id, '') || (isSum ? 'AI 摘要' : '（未命名節點）');
+    const links = conclLinksOf(t).length;
+    const color = colorOf(t.id);
+    const style = color !== '' ? ` style="--pin-c:var(--b${color})"` : '';
+    const on = state.selected === t.id || state.loadHoverSumId === t.id;
+    // 超過一頁（3 張）時，在第一張／最後一張卡上直接標示頭尾（循環時頭尾相接處一目了然）
+    const edge = overflow ? (i === 0 ? ' is-head' : (i === items.length - 1 ? ' is-tail' : '')) : '';
+    // 循環用的複本：外觀與互動同原卡，但不進入鍵盤 Tab 順序、對輔助技術隱藏，避免重複朗讀
+    const cloneAttr = clone ? ' aria-hidden="true" data-concl-clone="1"' : '';
+    const tab = clone ? ' tabindex="-1"' : '';
+    // 標題長度由卡片固定寬度＋CSS「…」截斷，完整標題見 title 提示
+    return `<div class="concl-card${on ? ' on' : ''}${edge}${clone ? ' is-clone' : ''}" data-concl-id="${esc(t.id)}"${style}${cloneAttr}>
+          <button type="button" class="concl-go" data-concl-go="${esc(t.id)}" title="跳至節點：${esc(title)}"${tab}>
+            <span class="concl-kind${isSum ? ' is-sum' : ''}" aria-hidden="true">${isSum ? ico('sparkles', 'ico-xs') : '<span class="concl-dot"></span>'}</span>
+            <span class="concl-lbl">${esc(title)}</span>
             ${links ? `<span class="concl-links" title="已載入到 ${links} 個節點">${ico('link', 'ico-xs')}${links}</span>` : ''}
           </button>
-          <button type="button" class="concl-port" data-concl-port="${esc(t.id)}" title="按住拖曳 Path 到畫布上的對話節點，把這個${isSum ? '摘要' : '結論'}載入該節點" aria-label="拖曳以載入到其他節點">${ico('link', 'ico-xs')}</button>
-          <button type="button" class="concl-x" data-concl-off="${esc(t.id)}" title="移出結論抽屜" aria-label="移出結論抽屜：${esc(short)}">${ico('x', 'ico-xs')}</button>
+          <button type="button" class="concl-port" data-concl-port="${esc(t.id)}" title="按住拖曳 Path 到畫布上的對話節點，把這個${isSum ? '摘要' : '結論'}載入該節點" aria-label="拖曳以載入到其他節點"${tab}>${ico('link', 'ico-xs')}</button>
+          <button type="button" class="concl-x" data-concl-off="${esc(t.id)}" title="移出結論抽屜" aria-label="移出結論抽屜：${esc(title)}"${tab}>${ico('x', 'ico-xs')}</button>
         </div>`;
-    }).join('')
+  };
+  // 無縫循環：在最後一張後面接上前 3 張的複本，滑過尾端時畫面自然接回開頭
+  const clones = overflow ? items.slice(0, CONCL_PER_VIEW).map((t, i) => cardHtml(t, i, true)).join('') : '';
+  $('conclList').innerHTML = items.length
+    ? `<div class="concl-track" id="conclTrack">${items.map((t, i) => cardHtml(t, i, false)).join('')}${clones}</div>`
     : `<div class="concl-empty">按節點卡片上的 ${ico('flag', 'ico-xs')}（或按住拖到這裡）就會放進結論抽屜，之後從卡片右側的 ${ico('link', 'ico-xs')} 拉 Path 到其他節點即可載入</div>`;
+  if (!$('conclPrev').firstChild) {
+    $('conclPrev').innerHTML = ico('chevron-left', 'ico-xs');
+    $('conclNext').innerHTML = ico('chevron-right', 'ico-xs');
+  }
+  conclCount = overflow ? items.length : 0;
+  $('conclBody').classList.toggle('has-overflow', overflow);
+  conclIdx = overflow ? ((conclIdx % items.length) + items.length) % items.length : 0;
+  conclAnimating = false;
+  applyConclTrack(false);
 }
+
+// 結論列：一次顯示 3 張卡，超過時顯示 ‹ › 箭頭；箭頭與滑鼠滾輪每次移動一張，並無縫循環。
+// 以 transform 移動卡片軌道（而非原生捲動），才能在滑過尾端時接續回開頭而不是「跳」回去。
+let conclIdx = 0;          // 目前最左邊那張卡的索引（0..n，n 代表停在第一張的複本上）
+let conclCount = 0;        // 真實卡片數（未溢出時為 0，代表不需輪播）
+let conclAnimating = false;
+function conclStepPx() {
+  const track = $('conclTrack');
+  const card = track && track.querySelector('.concl-card');
+  if (!card) return 0;
+  return card.offsetWidth + (parseFloat(getComputedStyle(track).columnGap) || 0);
+}
+function applyConclTrack(animate) {
+  const track = $('conclTrack');
+  if (!track) return;
+  track.classList.toggle('no-anim', !animate);
+  track.style.transform = `translateX(${-conclIdx * conclStepPx()}px)`;
+  if (!animate) void track.offsetWidth; // 立即套用，下一次移動才會重新帶動畫
+}
+function conclStep(dir) {
+  if (!conclCount || conclAnimating) return;
+  const track = $('conclTrack');
+  if (!track) return;
+  if (dir < 0 && conclIdx === 0) {
+    // 往前越過開頭：先瞬間移到外觀完全相同的「複本開頭」位置，再往前滑一張到最後一張
+    conclIdx = conclCount;
+    applyConclTrack(false);
+  }
+  conclIdx += dir > 0 ? 1 : -1;
+  conclAnimating = true;
+  applyConclTrack(true);
+  let timer = null;
+  const done = (e) => {
+    if (e && (e.target !== track || e.propertyName !== 'transform')) return; // 忽略卡片內按鈕等子元素冒泡上來的 transitionend
+    track.removeEventListener('transitionend', done);
+    clearTimeout(timer);
+    conclAnimating = false;
+    if (conclIdx >= conclCount) { conclIdx = 0; applyConclTrack(false); } // 停在複本開頭 → 瞬間換回真正的開頭（畫面不變）
+  };
+  if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) { done(); return; }
+  timer = setTimeout(done, 600);
+  track.addEventListener('transitionend', done);
+}
+// 滑鼠滾輪：各家滾輪每格的 delta 差異很大（一般滾輪約 100、高精度滾輪與觸控板是一連串小值），
+// 因此累積到門檻才切換一張；切換後的冷卻期內吞掉慣性滾動，避免輕輕一碰就連跳好幾張。
+const CONCL_WHEEL_THRESHOLD = 100; // 累積多少滾動量才切換一張
+const CONCL_WHEEL_IDLE_MS = 250;   // 停頓超過這段時間就把累積量歸零
+const CONCL_WHEEL_LOCK_MS = 420;   // 切換後至少冷卻這麼久
+const CONCL_WHEEL_GESTURE_GAP_MS = 180; // 事件流中斷超過這段時間，才算「新的一次滾動」
+const CONCL_WHEEL_LOCK_MAX_MS = 900;    // 持續不斷地滾（含慣性）時，最多每這麼久前進一張
+let conclWheelAcc = 0;
+let conclWheelLast = 0;
+let conclWheelStepAt = -Infinity;
+function conclWheel(e) {
+  e.preventDefault();
+  const now = performance.now();
+  let d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+  if (e.deltaMode === 1) d *= 16;                                  // 以「行」為單位
+  else if (e.deltaMode === 2) d *= $('conclList').clientWidth || 300; // 以「頁」為單位
+  const idle = now - conclWheelLast;
+  conclWheelLast = now;
+  // 冷卻：切換後的同一次滾動（含觸控板慣性）不再觸發，直到停頓或超過上限時間
+  const sinceStep = now - conclWheelStepAt;
+  if (sinceStep < CONCL_WHEEL_LOCK_MS || (idle < CONCL_WHEEL_GESTURE_GAP_MS && sinceStep < CONCL_WHEEL_LOCK_MAX_MS)) {
+    conclWheelAcc = 0;
+    return;
+  }
+  if (idle > CONCL_WHEEL_IDLE_MS || (conclWheelAcc && Math.sign(d) !== Math.sign(conclWheelAcc))) conclWheelAcc = 0;
+  conclWheelAcc += d;
+  if (Math.abs(conclWheelAcc) < CONCL_WHEEL_THRESHOLD) return;
+  conclStep(conclWheelAcc > 0 ? 1 : -1);
+  conclWheelAcc = 0;
+  conclWheelStepAt = now;
+}
+$('conclPrev').addEventListener('click', () => conclStep(-1));
+$('conclNext').addEventListener('click', () => conclStep(1));
+// 抽屜寬度隨左右面板變動時，卡片寬度跟著變，需重算軌道位移
+if (window.ResizeObserver) new ResizeObserver(() => applyConclTrack(false)).observe($('conclList'));
 
 async function toggleConclusion(id, force) {
   const t = findTurn(id);
